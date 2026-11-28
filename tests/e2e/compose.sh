@@ -2,7 +2,8 @@
 # The Docker Compose install end to end: tests/e2e/compose.sh [smoke|all], or CORRAL_E2E_PART.
 # smoke, the default, checks the stack comes up, sign-in, SSH, refusals, the setup,
 # corral-new, persistence across restarts and deletion. all adds, in the same stack, Herdr, the
-# installer on a terminal, the corral command inside a sandbox, and a slow wake.
+# installer on a terminal, the corral command inside a sandbox, a gate restart that leaves every
+# sandbox as it was, and a slow wake.
 # CORRAL_SERVER_IMAGE, CORRAL_SANDBOX_IMAGE and CORRAL_OVERLAY_IMAGE name prebuilt images; when
 # unset, this checkout's are built (tests/checkout.sh). The stack, its networks and its ports are
 # CORRAL_RUN_ID's, so runs with different ids share a Docker host.
@@ -527,6 +528,12 @@ expect "ssh after a gate restart" sandbox "$(as adam main.adam "id -un")"
 ok "after docker compose restart gate, the pinned host key still matches"
 
 if [[ "$part" == all ]]; then
+  CORRAL_E2E_URL=$base CORRAL_E2E_ADMIN_PASSWORD=$admin_password CORRAL_E2E_COMPOSE_DIR=$work \
+    cargo test --quiet --manifest-path "$repo/Cargo.toml" --all-features \
+    --package corral-frontdoor-gate --test stack >>"$log" 2>&1 \
+    || fail "a gate restart with a sandbox asleep: $(tail -n 40 "$log")"
+  ok "a gate restart left a sleeping sandbox asleep and a running one running for a minute"
+
   # A wake deadline a slow wake can exceed. The bind mount follows config.toml's inode, so it is
   # rewritten in place.
   awk '{ print } /^public_port = / { print "wake_deadline_secs = 2" }' config.toml >config.new
