@@ -289,8 +289,8 @@ the gate's. At `info`, the default, they have:
   removed, and per sign-in, a failed one at `warn`
 
 `logLevel` sets both, and takes `tracing` directives: a level, then `target=level` pairs.
-`info,corral_api=debug,corral_frontdoor_gate=debug` adds the requests for the web UI's files,
-probes and sandboxes' activity reports, and the SSH connections that fail or never authenticate.
+`info,corral_api=debug,corral_frontdoor_gate=debug` adds the requests for the web UI's files and
+probes, and the SSH connections that fail or never authenticate.
 `corral_engine_agent_sandbox=debug` shows each Kubernetes resource the engine applies or patches.
 
 Nothing in the logs is a secret or a member's value: no password, token, setup value, query
@@ -397,7 +397,7 @@ the pod CIDR of the one node the client is pinned to, exempts less.
   manifests against the Kubernetes schemas, checks the rendered config with
   `corral-server config check`, and runs the unit tests in `tests/`.
 - `deploy/helm/e2e.sh` installs the chart into a kind cluster with agent-sandbox and walks
-  through sign-in, SSH, port forwarding, idle sleep and wake; `deploy/helm/e2e.sh all` adds
+  through sign-in, SSH, port forwarding, sleep and wake; `deploy/helm/e2e.sh all` adds
   upgrade, uninstall and reinstall.
 
 `just chart` and `just e2e-kind` run them; [docs/testing.md](../../../docs/testing.md) has the

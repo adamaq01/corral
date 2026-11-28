@@ -15,7 +15,6 @@ use crate::backlog::{Backlog, Throttled};
 use crate::client::ServerClient;
 use crate::connection::{Connection, Watched};
 use crate::link::Reach;
-use crate::work::WorkLog;
 
 /// The SSH front door: it authenticates each connection with the server, and carries its
 /// channels into its sandbox.
@@ -54,7 +53,6 @@ impl Gate {
             reach: Reach {
                 server,
                 streams,
-                work: WorkLog::default(),
                 patience: limits.wake_patience,
             },
             config: Arc::new(config),
@@ -64,9 +62,6 @@ impl Gate {
 
     /// Serves connections from `listener` until `shutdown`.
     pub async fn serve(self, listener: TcpListener, shutdown: CancellationToken) {
-        self.reach
-            .work
-            .report_to(self.reach.server.clone(), shutdown.clone());
         let unauthenticated = Arc::new(Semaphore::new(self.limits.unauthenticated));
         loop {
             let accepted = tokio::select! {

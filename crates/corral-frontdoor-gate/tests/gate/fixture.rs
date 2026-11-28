@@ -178,7 +178,6 @@ impl Fixture {
         let api = router(
             world.access.clone(),
             world.lobby.clone(),
-            world.signals.clone(),
             GateConfig::default(),
             secret.clone(),
         );

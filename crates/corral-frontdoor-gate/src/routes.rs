@@ -14,13 +14,12 @@ use corral_core::app::{
     Arrival, Catalog, Choice, Entrance, FailureWindow, Lobby, Made, Network, Offer, SshAccess,
 };
 use corral_core::domain::{Repository, Sandbox, SandboxId, SshUsername, Target};
-use corral_core::ports::ActivitySignals;
 
 use crate::api::{
     self, ARRIVE, AUTHENTICATE, Arrive, Arrived, Authenticate, Authenticated, CHECK_IMAGE,
     CLIENT_STATE, CREATE, CheckImage, ClientState, Create, Created, Enter, Entered, EntryKind,
     ImageChecked, ImageChoice, LOBBY, MadeEntry, NamedImages, OfferedEntry, RepositorySpec,
-    SizeChoice, WORKED, Worked,
+    SizeChoice,
 };
 use crate::{GateConfig, GateSecret};
 
@@ -30,7 +29,6 @@ const LOCKOUT_WINDOW: Duration = Duration::from_mins(5);
 struct Gatekeeper {
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
-    activity: Arc<dyn ActivitySignals>,
     settings: GateConfig,
     failures: FailureWindow<Network>,
 }
@@ -39,21 +37,18 @@ struct Gatekeeper {
 pub fn router(
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
-    activity: Arc<dyn ActivitySignals>,
     settings: GateConfig,
     secret: GateSecret,
 ) -> Router {
     let gatekeeper = Gatekeeper {
         access,
         lobby,
-        activity,
         settings,
         failures: FailureWindow::new(MAX_FAILED_CONNECTIONS, LOCKOUT_WINDOW),
     };
     Router::new()
         .route(AUTHENTICATE, post(authenticate))
         .route(ARRIVE, post(arrive))
-        .route(WORKED, post(worked))
         .route(CLIENT_STATE, post(client_state))
         .route(LOBBY, post(enter))
         .route(CHECK_IMAGE, post(check_image))
@@ -167,18 +162,6 @@ async fn arrive(
         Ok(arrived) => Json(arrived).into_response(),
         Err(error) => internal_error(&error),
     }
-}
-
-async fn worked(
-    State(gatekeeper): State<Arc<Gatekeeper>>,
-    request: Result<Json<Worked>, JsonRejection>,
-) -> StatusCode {
-    let Ok(Json(Worked { sandboxes })) = request else {
-        return StatusCode::BAD_REQUEST;
-    };
-    let sandboxes: Vec<SandboxId> = sandboxes.into_iter().map(SandboxId).collect();
-    gatekeeper.activity.worked(&sandboxes);
-    StatusCode::NO_CONTENT
 }
 
 async fn client_state(

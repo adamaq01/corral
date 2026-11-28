@@ -43,7 +43,7 @@ async fn every_channel_kind_reaches_the_sandbox_as_through_openssh() {
     local_forwards_reach_tcp_and_unix_sockets_in_the_sandbox(&f).await;
     remote_forwards_reach_back_to_the_client(&f).await;
     agent_forwarding_reaches_the_clients_agent(&f).await;
-    a_session_shows_in_the_activity_probes_process_list(&f).await;
+    a_session_runs_sshd_session_in_the_sandbox(&f).await;
 }
 
 async fn exec_keeps_stdout_stderr_and_exit_status_apart(f: &Fixture) {
@@ -342,7 +342,7 @@ async fn agent_forwarding_reaches_the_clients_agent(f: &Fixture) {
     );
 }
 
-async fn a_session_shows_in_the_activity_probes_process_list(f: &Fixture) {
+async fn a_session_runs_sshd_session_in_the_sandbox(f: &Fixture) {
     let mut session = f.ssh_command("main.adam", &["sleep 60"]).spawn().unwrap();
     eventually(
         "the session in the process list",

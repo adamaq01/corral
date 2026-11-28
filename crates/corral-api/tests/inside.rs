@@ -10,7 +10,7 @@ use corral_api::testing::{Browser, Reply, api, trusting_provider};
 use corral_core::app::SANDBOX_FILE;
 use corral_core::domain::{Handle, HomePath, Role, Sandbox, SandboxStatus};
 use corral_core::fakes::{EngineCall, PROVIDER, World, sandbox_name};
-use corral_core::ports::{SandboxEngine, Usage, UserRepo};
+use corral_core::ports::{SandboxEngine, UserRepo};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
@@ -357,39 +357,6 @@ async fn a_deletion_from_inside_stops_the_sandbox_until_cancelled() {
         .call("DELETE", "/api/sandboxes/nope/deletion", None)
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn a_sandbox_reports_what_it_used_and_hears_when_to_report_again() {
-    let corral = Corral::new();
-    let mut adam = corral.member("adam").await;
-    adam.post("/api/sandboxes", json!({ "name": "main" })).await;
-    let token = corral.token("adam", "main").await;
-    let id = corral.sandbox("adam", "main").await.id;
-
-    let report = json!({ "intervalMs": 60_000, "cpuUs": 1_500_000, "networkBytes": 4096 });
-    let reply = corral
-        .inside_with("POST", "/api/sandbox/activity", Some(&token), Some(report))
-        .await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-    assert_eq!(reply.json(), json!({ "afterSecs": 60 }));
-    let usage = Usage {
-        interval: Duration::from_mins(1),
-        cpu: Duration::from_millis(1500),
-        network_bytes: 4096,
-    };
-    assert_eq!(corral.world.signals.reports(), [(id, usage)]);
-
-    let refused = corral
-        .inside_with(
-            "POST",
-            "/api/sandbox/activity",
-            Some("corral_sbx_nope"),
-            Some(json!({ "intervalMs": 0, "cpuUs": 0, "networkBytes": 0 })),
-        )
-        .await;
-    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(corral.world.signals.reports().len(), 1);
 }
 
 #[tokio::test]

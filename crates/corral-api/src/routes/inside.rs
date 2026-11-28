@@ -1,7 +1,6 @@
 //! What a sandbox may do to itself, with the token Corral issued it at its start.
 
 use std::future::Future;
-use std::time::Duration;
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::StatusCode;
@@ -11,17 +10,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{TimeDelta, Utc};
 use corral_core::app::CallingSandbox;
-use corral_core::ports::Usage;
 
-use crate::dto::{
-    ConfirmDeletion, KeepAwakeFor, ReportAgain, SandboxDto, ScheduledDeletion, UsageReport,
-};
+use crate::dto::{ConfirmDeletion, KeepAwakeFor, SandboxDto, ScheduledDeletion};
 use crate::error::ApiError;
 use crate::extract::JsonBody;
 use crate::state::{AppState, shared};
-
-/// Where a running sandbox reports what it used, about once a minute.
-pub(crate) const ACTIVITY: &str = "/api/sandbox/activity";
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -30,7 +23,6 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/sandbox/stop", post(stop))
         .route("/api/sandbox/delete", post(delete))
         .route("/api/sandbox/keep-awake", post(keep_awake))
-        .route(ACTIVITY, post(report_activity))
 }
 
 /// The sandbox whose current token the request carries as `Authorization: Bearer <token>`.
@@ -124,23 +116,6 @@ async fn keep_awake(
         .keep_awake(calling.owner(), calling.name(), until)
         .await?;
     Ok(Json(SandboxDto::new(view, &state.ssh)))
-}
-
-/// What the sandbox's reporter measured, for the idle sweep. The answer says when to report next.
-async fn report_activity(
-    CurrentSandbox(calling): CurrentSandbox,
-    State(state): State<AppState>,
-    JsonBody(report): JsonBody<UsageReport>,
-) -> Json<ReportAgain> {
-    let usage = Usage {
-        interval: Duration::from_millis(report.interval_ms),
-        cpu: Duration::from_micros(report.cpu_us),
-        network_bytes: report.network_bytes,
-    };
-    let again = state.activity.measured(calling.id(), usage);
-    Json(ReportAgain {
-        after_secs: again.as_secs(),
-    })
 }
 
 /// Runs `action` on its own: it ends the session that asked for it, whose connection may close

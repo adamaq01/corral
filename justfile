@@ -48,7 +48,7 @@ images:
     images/sandbox/test.sh
     images/overlay/test.sh
 
-# T2 compose: the Docker Compose install end to end; part=all adds Herdr, the installer on a terminal, idle sleep and the long checks.
+# T2 compose: the Docker Compose install end to end; part=all adds Herdr, the installer on a terminal and the long checks.
 e2e-compose part="smoke":
     tests/e2e/compose.sh {{ part }}
 

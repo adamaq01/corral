@@ -35,7 +35,6 @@ work=
 web_forward=
 ssh_forward=
 tunnel=
-held=
 
 ok() {
   passed=$((passed + 1))
@@ -74,7 +73,6 @@ stop_forwards() {
 
 cleanup() {
   local status=$?
-  stop "$held"
   stop "$tunnel"
   stop_forwards
   if ((status != 0)); then
@@ -129,10 +127,6 @@ catalog:
     - key: dev
       label: Local build
       reference: $CORRAL_SANDBOX_IMAGE
-idle:
-  timeoutSecs: 30
-  checkIntervalSecs: 5
-  reportIntervalSecs: 5
 keepOnUninstall: true
 gate:
   service:
@@ -295,9 +289,8 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 expect "ssh -L" forwarded "$body"
-# Traffic through the forward is work, an open forward alone is not.
-{ while curl -s -o /dev/null "http://127.0.0.1:$forward_port/"; do sleep 5; done; } &
-held=$!
+stop "$tunnel"
+tunnel=
 ok "ssh -L $forward_port:127.0.0.1:8000 reaches a server inside the sandbox"
 
 if [[ -z "${CORRAL_E2E_SKIP_NETWORK_POLICY:-}" ]]; then
@@ -308,25 +301,10 @@ if [[ -z "${CORRAL_E2E_SKIP_NETWORK_POLICY:-}" ]]; then
   ok "the NetworkPolicy keeps the sandbox off Corral's internal port (curl exit $code)"
 fi
 
-state() {
-  api GET api/sandboxes/main | jq -r .state
-}
-sleep 45
-expect "main's state with traffic through a forward" running "$(state)"
-ok "traffic through a forward every 5s keeps main awake 45s into a 30s idle timeout"
-
-stop "$held"
-stop "$tunnel"
-held=
-tunnel=
-waited=0
-until [[ "$(state)" == sleeping ]]; do
-  ((waited < 120)) || fail "main was still $(state) after ${waited}s"
-  sleep 5
-  waited=$((waited + 5))
-done
+api POST api/sandboxes/main/stop >/dev/null
+expect "main's state once put to sleep" sleeping "$(api GET api/sandboxes/main | jq -r .state)"
 kubectl --namespace "$sandboxes" wait --for=delete "pod/$sandbox_id" --timeout=60s >>"$log"
-ok "with the forward idle and then closed, main slept within ${waited}s"
+ok "main, put to sleep through the API, sleeps without its pod"
 
 woke_at=$SECONDS
 expect "the home after a wake" kept "$(as main.adam 'cat ~/marker')"

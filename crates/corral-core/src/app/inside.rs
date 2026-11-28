@@ -75,7 +75,7 @@ impl Sandboxes {
         let Some(sandbox) = self.repo.by_token(&TokenHash::of(presented)).await? else {
             return Ok(None);
         };
-        // An idle sleep stops a sandbox without Corral, so a token is only good while it runs.
+        // An engine can stop a sandbox without Corral, so a token is only good while it runs.
         if !matches!(
             self.engine.status(&sandbox.id).await,
             Ok(SandboxStatus::Running)

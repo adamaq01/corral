@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const AUTHENTICATE: &str = "/gate/authenticate";
 pub(crate) const ARRIVE: &str = "/gate/arrive";
-pub(crate) const WORKED: &str = "/gate/worked";
 pub(crate) const CLIENT_STATE: &str = "/gate/client-state";
 pub(crate) const LOBBY: &str = "/gate/lobby";
 pub(crate) const CHECK_IMAGE: &str = "/gate/check-image";
@@ -64,13 +63,6 @@ pub enum Arrived {
     },
     #[serde(rename_all = "camelCase")]
     Refused { reason: String },
-}
-
-/// Sandboxes a person or a client worked in through the gate since its last report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Worked {
-    pub sandboxes: Vec<String>,
 }
 
 /// What a client adapter keeps for a sandbox, in place of what it kept before.

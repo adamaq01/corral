@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use super::{
     FakeEngine, FakeProvider, FakeRegistry, MemoryKeyRepo, MemorySandboxRepo, MemorySecretStore,
-    MemorySettingsRepo, MemorySetupRepo, MemoryUserRepo, RecordedSignals,
+    MemorySettingsRepo, MemorySetupRepo, MemoryUserRepo,
 };
 use crate::app::{
     Accounts, Catalog, CatalogChange, CatalogDefaults, Configured, CreateSandbox, EntryChange,
@@ -233,7 +233,6 @@ pub struct World {
     pub sandboxes: Sandboxes,
     pub access: Arc<SshAccess>,
     pub lobby: Arc<Lobby>,
-    pub signals: Arc<RecordedSignals>,
 }
 
 impl World {
@@ -324,7 +323,6 @@ impl World {
             provider,
             access,
             lobby,
-            signals: Arc::default(),
         }
     }
 

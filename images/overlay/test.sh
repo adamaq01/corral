@@ -184,21 +184,6 @@ MANIFEST
     fail "$base: the notice of an unwritten file"
   echo "ok - $base: corral status reads the notices corral-init writes"
 
-  check "the activity reporter runs as the sandbox user" sandbox \
-    "$(docker exec "$server" /opt/corral/bin/busybox ps -o user,args |
-      awk '$2 == "/opt/corral/bin/corral" && $3 == "report-activity" { print $1 }')"
-  check "the sandbox's own cgroup and network counters are readable as uid 1000" "1 yes" \
-    "$(docker exec --user 1000 "$server" /opt/corral/bin/sh -c \
-      'echo $(/opt/corral/bin/busybox grep -c ^usage_usec /sys/fs/cgroup/cpu.stat) $(/opt/corral/bin/busybox grep -q lo: /proc/net/dev && echo yes)')"
-  for _ in $(seq 25); do
-    docker logs "$server" 2>&1 | grep -q 'corral report-activity: ' && break
-    sleep 0.2
-  done
-  [[ "$(docker logs "$server" 2>&1)" == *"corral report-activity: "*"sandbox.json"* ]] ||
-    fail "$base: the reporter did not say it has no sandbox file to report with"
-  echo "ok - $base: with no sandbox file, the reporter says so and keeps trying"
-
-
   ssh_run 'echo kept > ~/kept && echo "edited inside" > ~/".config/corral test/secret"'
   stage_home_files second <<'MANIFEST'
 0 0600 .config/corral test/secret

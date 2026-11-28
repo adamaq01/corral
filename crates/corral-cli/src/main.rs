@@ -1,7 +1,6 @@
 //! `corral`, in a sandbox: acts on that sandbox through Corral's API, with the token Corral wrote
 //! into the home at the sandbox's start.
 
-mod activity;
 mod agents;
 mod client;
 mod command;
@@ -34,7 +33,6 @@ fn main() -> ExitCode {
     };
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
     match command {
-        Command::ReportActivity => activity::run(&home),
         Command::FirstStart(part) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
             first_start::run(part, &home, &path, first_start::TIMEOUT);
@@ -122,9 +120,7 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
                 file.web.trim_end_matches('/')
             ))
         }
-        Command::Help | Command::ReportActivity | Command::FirstStart(_) | Command::AgentsApply => {
-            Ok(USAGE.to_owned())
-        }
+        Command::Help | Command::FirstStart(_) | Command::AgentsApply => Ok(USAGE.to_owned()),
     }
 }
 

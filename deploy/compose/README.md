@@ -319,8 +319,8 @@ default, they have:
 
 `RUST_LOG` in `.env` sets both, and takes `tracing` directives: a level, then `target=level`
 pairs. `info,corral_api=debug,corral_frontdoor_gate=debug` adds the requests for the web UI's
-files, probes and sandboxes' activity reports, and the SSH connections that fail or never
-authenticate. `corral_engine_docker=debug` shows each container operation.
+files and probes, and the SSH connections that fail or never authenticate.
+`corral_engine_docker=debug` shows each container operation.
 
 Nothing in the logs is a secret or a member's value: no password, token, setup value, query
 string, request body, or anything an SSH session carries.

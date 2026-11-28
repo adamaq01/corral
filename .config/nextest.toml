@@ -49,6 +49,6 @@ test-group = "kind-namespace"
 inherits = "ci"
 default-filter = "package(corral-secrets-vault) and test(/::vault$/)"
 
-# The cluster tests share one namespace, and capacity checks and the idle reaper span all of it.
+# The cluster tests share one namespace, and capacity checks span all of it.
 [test-groups.kind-namespace]
 max-threads = 1

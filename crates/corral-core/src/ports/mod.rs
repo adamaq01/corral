@@ -1,4 +1,3 @@
-mod activity;
 mod engine;
 pub mod home_staging;
 mod identity;
@@ -12,7 +11,6 @@ pub mod session_env;
 mod settings;
 mod setup;
 
-pub use activity::{ActivitySignals, Usage};
 pub use engine::{Boot, Readiness, SandboxEngine, SandboxSpec, Started, VariableMap};
 pub use identity::{Identity, IdentityProvider};
 pub use inspection::{EngineEvent, EventKind, Fact, Inspection, utc};

@@ -27,8 +27,8 @@ impl Requester {
 pub(crate) struct Failure(pub(crate) String);
 
 /// Logs each request once answered, with its route rather than its path where it has one: the
-/// API's at info, the web UI's files, probes and a sandbox's activity reports at debug, and a
-/// failure at error with its cause. Never a query string, a header or a body.
+/// API's at info, the web UI's files and probes at debug, and a failure at error with its cause.
+/// Never a query string, a header or a body.
 pub async fn access_log(mut request: Request, next: Next) -> Response {
     let began = Instant::now();
     let method = request.method().clone();

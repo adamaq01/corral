@@ -5,14 +5,12 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::middleware::from_fn;
 use axum::routing::get;
-use corral_activity::{Busy, Settings, Signals, Sweepable};
 use corral_api::{Api, ProviderRoutes, SshEndpoint};
 use corral_core::app::{
     Accounts, Keys, Lobby, SandboxLinks, Sandboxes, Setup, SshAccess, Timeouts,
 };
 use corral_core::ports::{
-    ActivitySignals, IdentityProvider, RegistryLogins, RunningLimit, SandboxEngine, SandboxRepo,
-    SecretStore,
+    IdentityProvider, RegistryLogins, RunningLimit, SandboxEngine, SecretStore,
 };
 use corral_engine_agent_sandbox::AgentSandboxEngine;
 use corral_engine_docker::DockerEngine;
@@ -36,7 +34,6 @@ use crate::ui::Ui;
 pub struct App {
     pub public: Router,
     pub internal: Router,
-    pub lifecycle: JoinHandle<()>,
     pub deletions: JoinHandle<()>,
 }
 
@@ -62,19 +59,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
     let logins = Arc::new(EnvRegistryLogins::new(settings.clone(), |name: &str| {
         std::env::var(name).ok()
     }));
-    let Started {
-        engine,
-        lifecycle,
-        signals,
-    } = start_engine(
-        config,
-        engine,
-        Arc::new(settings.clone()),
-        logins.clone(),
-        store.clone(),
-        shutdown.clone(),
-    )
-    .await?;
+    let engine = start_engine(engine, Arc::new(settings.clone()), logins.clone()).await?;
     let sandboxes = Sandboxes::new(
         store.clone(),
         store.clone(),
@@ -95,7 +80,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         providers.clone(),
     );
     let lobby = Lobby::new(store.clone(), sandboxes.clone(), setup.clone());
-    let internal = front_door(config, access, lobby, signals.clone(), gate_secret);
+    let internal = front_door(config, access, lobby, gate_secret);
     let api = Api {
         accounts: Accounts::new(
             store.clone(),
@@ -116,7 +101,6 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         session_key,
         secure_cookies: config.http.base_url.is_https(),
         trust_forwarded_for: config.http.trust_forwarded_for,
-        activity: signals,
     };
     let mut public = corral_api::router(api, provider_routes).route("/healthz", get(healthz));
     if let Some(ui) = Ui::find(config.http.ui_dir.as_deref())? {
@@ -125,7 +109,6 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
     Ok(App {
         public: public.layer(from_fn(corral_api::access_log)),
         internal: internal.route("/healthz", get(healthz)),
-        lifecycle,
         deletions,
     })
 }
@@ -206,79 +189,31 @@ async fn providers(
     Ok((providers, routes))
 }
 
-/// The engine, the idle sweep it runs under, and where the signals of work go.
 /// The internal API the front door asks.
-fn front_door(
-    config: &Config,
-    access: SshAccess,
-    lobby: Lobby,
-    signals: Arc<dyn ActivitySignals>,
-    secret: GateSecret,
-) -> Router {
+fn front_door(config: &Config, access: SshAccess, lobby: Lobby, secret: GateSecret) -> Router {
     match &config.frontdoor {
-        FrontDoor::Gate(gate) => corral_frontdoor_gate::router(
-            Arc::new(access),
-            Arc::new(lobby),
-            signals,
-            gate.clone(),
-            secret,
-        ),
+        FrontDoor::Gate(gate) => {
+            corral_frontdoor_gate::router(Arc::new(access), Arc::new(lobby), gate.clone(), secret)
+        }
     }
 }
 
-struct Started {
-    engine: Arc<dyn SandboxEngine>,
-    lifecycle: JoinHandle<()>,
-    signals: Arc<dyn ActivitySignals>,
-}
-
 async fn start_engine(
-    config: &Config,
     choice: EngineChoice,
     running: Arc<dyn RunningLimit>,
     logins: Arc<dyn RegistryLogins>,
-    sandboxes: Arc<dyn SandboxRepo>,
-    shutdown: CancellationToken,
-) -> Result<Started> {
-    let idle = &config.idle;
-    let settings = Settings {
-        limits: idle.limits(),
-        check_every: Duration::from_secs(idle.check_interval_secs.get()),
-        report_every: Duration::from_secs(idle.report_interval_secs.get()),
-    };
-    let busy = Busy {
-        cpu_percent: idle.busy_cpu_percent,
-        network_bytes_per_sec: idle.busy_network_bytes_per_sec,
-    };
-    match choice {
+) -> Result<Arc<dyn SandboxEngine>> {
+    Ok(match choice {
         EngineChoice::Docker(config) => {
-            let docker = Arc::new(DockerEngine::connect(config, running, logins).await?);
-            Ok(sweep(docker, sandboxes, settings, busy, shutdown))
+            Arc::new(DockerEngine::connect(config, running, logins).await?)
         }
         EngineChoice::AgentSandbox(config) => {
             let client = kube::Client::try_default()
                 .await
                 .context("connecting to Kubernetes")?;
-            let agent = Arc::new(AgentSandboxEngine::new(client, config, running));
-            Ok(sweep(agent, sandboxes, settings, busy, shutdown))
+            Arc::new(AgentSandboxEngine::new(client, config, running))
         }
-    }
-}
-
-/// Runs the idle sweep over `engine`, which the signals of work feed.
-fn sweep<E: Sweepable + SandboxEngine>(
-    engine: Arc<E>,
-    sandboxes: Arc<dyn SandboxRepo>,
-    settings: Settings,
-    busy: Busy,
-    shutdown: CancellationToken,
-) -> Started {
-    let signals = Signals::new(engine.activity().clone(), busy, settings.report_every);
-    Started {
-        lifecycle: corral_activity::spawn(engine.clone(), sandboxes, settings, shutdown),
-        engine,
-        signals: Arc::new(signals),
-    }
+    })
 }
 
 async fn healthz() -> &'static str {

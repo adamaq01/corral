@@ -209,20 +209,18 @@ pub(crate) async fn run(link: Arc<Link>, outer: Channel<server::Msg>) {
         Ok(bridge) => bridge,
         Err(reason) => return refuse(&link, id, on_terminal, &reason, from_client).await,
     };
-    let Ok(inner) = bridge.sandbox.channel_open_session().await else {
+    let Ok(inner) = bridge.sshd.channel_open_session().await else {
         let reason = "the sandbox's sshd refused another session".to_owned();
         return refuse(&link, id, on_terminal, &reason, from_client).await;
     };
-    let _session = Carried::open(&link, bridge.work.sandbox(), request.kind());
+    let _session = Carried::open(&link, &bridge.sandbox, request.kind());
     let (inner_read, inner_write) = inner.split();
     let (replies, mut reply) = mpsc::unbounded_channel();
-    bridge.work.note();
     let back = tokio::spawn(relay::to_client(
         inner_read,
         link.client.clone(),
         id,
         Some(replies),
-        None,
     ));
     if let Some(terminal) = asked.terminal {
         let _ = inner_write
@@ -254,7 +252,7 @@ pub(crate) async fn run(link: Arc<Link>, outer: Channel<server::Msg>) {
         let _ = link.client.channel_failure(id).await;
     }
     while let Some(mut taken) = from_client.next().await {
-        if !relay::to_sandbox(&inner_write, taken.message(), &bridge.work).await {
+        if !relay::to_sandbox(&inner_write, taken.message()).await {
             break;
         }
     }

@@ -70,7 +70,6 @@ async fn app(databases: &Databases) -> Router {
         session_key: Key::generate(),
         secure_cookies: false,
         trust_forwarded_for: false,
-        activity: std::sync::Arc::new(corral_core::fakes::RecordedSignals::default()),
     };
     router(api, vec![trusting_provider("test")])
 }

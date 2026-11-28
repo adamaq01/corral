@@ -25,8 +25,6 @@ pub enum Command {
     Delete(Option<String>),
     /// For so long, or with `None` no longer.
     KeepAwake(Option<Duration>),
-    /// Run by the sandbox itself at its start.
-    ReportActivity,
     /// Run by `corral-init` at the sandbox's first start, one part at a time.
     FirstStart(Part),
     /// Run by `corral-init` at each start, after the home files.
@@ -60,7 +58,6 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["stop"] => Ok(Command::Stop),
         ["keep-awake", "off"] => Ok(Command::KeepAwake(None)),
         ["keep-awake", time] => duration(time).map(|time| Command::KeepAwake(Some(time))),
-        ["report-activity"] => Ok(Command::ReportActivity),
         ["first-start", "dotfiles"] => Ok(Command::FirstStart(Part::Dotfiles)),
         ["first-start", "repository"] => Ok(Command::FirstStart(Part::Repository)),
         ["agents-apply"] => Ok(Command::AgentsApply),
@@ -114,7 +111,6 @@ mod tests {
             Ok(Command::KeepAwake(Some(Duration::from_hours(48))))
         );
         assert_eq!(parsed("keep-awake off"), Ok(Command::KeepAwake(None)));
-        assert_eq!(parsed("report-activity"), Ok(Command::ReportActivity));
         assert_eq!(
             parsed("first-start dotfiles"),
             Ok(Command::FirstStart(Part::Dotfiles))

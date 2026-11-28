@@ -137,16 +137,8 @@ impl Connection {
             match opening(bridge.clone()).await {
                 Ok(inner) => {
                     reply.accept().await;
-                    let _session = Carried::open(&link, bridge.work.sandbox(), "forward");
-                    let work = bridge.work.clone();
-                    relay::bytes(
-                        channel,
-                        link.client.clone(),
-                        inner,
-                        link.backlog.clone(),
-                        work,
-                    )
-                    .await;
+                    let _session = Carried::open(&link, &bridge.sandbox, "forward");
+                    relay::bytes(channel, link.client.clone(), inner, link.backlog.clone()).await;
                 }
                 Err(_) => reply.reject(ChannelOpenFailure::ConnectFailed).await,
             }
@@ -173,7 +165,6 @@ impl Connection {
         };
         match ask(&bridge).await {
             Ok(port) => {
-                bridge.work.note();
                 self.remote_forwards += 1;
                 Ok(Some(port))
             }
@@ -276,7 +267,7 @@ impl russh::server::Handler for Connection {
         let (host, originator) = (host_to_connect.to_owned(), originator_address.to_owned());
         self.open_in_sandbox(channel, reply, move |bridge| async move {
             bridge
-                .sandbox
+                .sshd
                 .channel_open_direct_tcpip(host, port_to_connect, originator, originator_port)
                 .await
         })
@@ -291,7 +282,7 @@ impl russh::server::Handler for Connection {
     ) -> Result<(), Self::Error> {
         let path = socket_path.to_owned();
         self.open_in_sandbox(channel, reply, move |bridge| async move {
-            bridge.sandbox.channel_open_direct_streamlocal(path).await
+            bridge.sshd.channel_open_direct_streamlocal(path).await
         })
     }
 
@@ -345,7 +336,7 @@ impl russh::server::Handler for Connection {
         let (address, asked) = (address.to_owned(), *port);
         let bound = self
             .forward(session, async move |bridge| {
-                bridge.sandbox.tcpip_forward(address, asked).await
+                bridge.sshd.tcpip_forward(address, asked).await
             })
             .await?;
         match bound {
@@ -369,7 +360,7 @@ impl russh::server::Handler for Connection {
             return Ok(false);
         };
         let cancelled = bridge
-            .sandbox
+            .sshd
             .cancel_tcpip_forward(address, port)
             .await
             .is_ok();
@@ -387,7 +378,7 @@ impl russh::server::Handler for Connection {
         let path = socket_path.to_owned();
         let bound = self
             .forward(session, async move |bridge| {
-                bridge.sandbox.streamlocal_forward(path).await.map(|()| 0)
+                bridge.sshd.streamlocal_forward(path).await.map(|()| 0)
             })
             .await?;
         Ok(bound.is_some())
@@ -402,7 +393,7 @@ impl russh::server::Handler for Connection {
             return Ok(false);
         };
         let cancelled = bridge
-            .sandbox
+            .sshd
             .cancel_streamlocal_forward(socket_path)
             .await
             .is_ok();

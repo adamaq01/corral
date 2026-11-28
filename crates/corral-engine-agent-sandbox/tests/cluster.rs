@@ -4,15 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use corral_activity::{ActivityLock, Busy, Settings, Signals, Sweepable};
 use corral_core::domain::{
     Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Resources, SandboxId, SandboxName,
     SandboxStatus, UserId, VariableName,
 };
 use corral_core::ports::labels::SANDBOX_ID;
 use corral_core::ports::{
-    ActivitySignals, Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine,
-    SandboxSpec, SandboxStreams, Usage, VariableMap,
+    Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec,
+    SandboxStreams, VariableMap,
 };
 use corral_core::{Error, Result};
 use corral_engine_agent_sandbox::{AgentSandboxConfig, AgentSandboxEngine, PodStreams};
@@ -30,13 +29,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Barrier, Mutex};
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tokio_util::sync::CancellationToken;
 
 const READY_WITHIN: Duration = Duration::from_secs(180);
 const GONE_WITHIN: Duration = Duration::from_secs(120);
-const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
-const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(10);
-const ASLEEP_WITHIN: Duration = Duration::from_secs(120);
 
 struct Fixed(usize);
 
@@ -47,7 +42,7 @@ impl RunningLimit for Fixed {
     }
 }
 
-// The tests share one namespace, and capacity checks and the idle reaper span all of it.
+// The tests share one namespace, and capacity checks span all of it.
 static NAMESPACE: Mutex<()> = Mutex::const_new(());
 
 struct Cluster {
@@ -721,97 +716,6 @@ fn fact<'a>(inspection: &'a Inspection, label: &str) -> Option<&'a str> {
         .iter()
         .find(|fact| fact.label == label)
         .and_then(|fact| fact.value.as_deref())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn idle_sandboxes_sleep_and_ones_at_work_stay_awake() {
-    let _namespace = NAMESPACE.lock().await;
-    let Some(cluster) = Cluster::connect(3).await else {
-        return;
-    };
-    let cluster = Arc::new(cluster);
-    let mut ids = Vec::new();
-    for name in ["worked", "busy", "idle"] {
-        ids.push(cluster.create(name).await);
-    }
-    let scenario = tokio::spawn(idle_lifecycle(cluster.clone(), ids.clone())).await;
-    for id in &ids {
-        cluster.engine.delete(id).await.unwrap();
-    }
-    if let Err(failure) = scenario {
-        std::panic::resume_unwind(failure.into_panic());
-    }
-}
-
-/// Signals as the gate and each sandbox's reporter send them: work through the front door for
-/// one, a busy report for another, idle reports for the last.
-async fn idle_lifecycle(cluster: Arc<Cluster>, ids: Vec<SandboxId>) {
-    let [worked, busy, idle] = <[SandboxId; 3]>::try_from(ids).unwrap();
-    for id in [&worked, &busy, &idle] {
-        cluster.wake(id, &[]).await;
-    }
-    let settings = Settings {
-        limits: corral_core::domain::IdleLimits {
-            default_timeout: IDLE_TIMEOUT,
-            max_timeout: IDLE_TIMEOUT,
-            max_keep_awake: IDLE_TIMEOUT,
-        },
-        check_every: LIFECYCLE_INTERVAL,
-        report_every: LIFECYCLE_INTERVAL,
-    };
-    let lock: ActivityLock = cluster.engine.activity().clone();
-    let busy_above = Busy {
-        cpu_percent: 5.0,
-        network_bytes_per_sec: 4096,
-    };
-    let signals = Signals::new(lock, busy_above, LIFECYCLE_INTERVAL);
-    let shutdown = CancellationToken::new();
-    let feeding = {
-        let (worked, busy, idle) = (worked.clone(), busy.clone(), idle.clone());
-        shutdown.clone().run_until_cancelled_owned(async move {
-            loop {
-                let usage = |cpu_secs| Usage {
-                    interval: LIFECYCLE_INTERVAL,
-                    cpu: Duration::from_secs(cpu_secs),
-                    network_bytes: 0,
-                };
-                signals.worked(std::slice::from_ref(&worked));
-                for id in [&worked, &idle] {
-                    signals.measured(id, usage(0));
-                }
-                signals.measured(&busy, usage(5));
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        })
-    };
-    let feeding = tokio::spawn(feeding);
-    let lifecycle = corral_activity::spawn(
-        cluster.engine.clone(),
-        Arc::new(corral_core::fakes::MemorySandboxRepo::default()),
-        settings,
-        shutdown.clone(),
-    );
-    let started = tokio::time::Instant::now();
-    let at_work = [&worked, &busy];
-    wait_until("the idle sandbox to sleep", ASLEEP_WITHIN, || async {
-        for id in at_work {
-            assert_eq!(cluster.state(id).await, SandboxStatus::Running, "{}", id.0);
-        }
-        cluster.state(&idle).await == SandboxStatus::Sleeping
-    })
-    .await;
-    eprintln!("idle sandbox asleep after {:?}", started.elapsed());
-    tokio::time::sleep(2 * LIFECYCLE_INTERVAL).await;
-    for id in at_work {
-        assert_eq!(cluster.state(id).await, SandboxStatus::Running, "{}", id.0);
-    }
-
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), lifecycle)
-        .await
-        .expect("the lifecycle stops on shutdown")
-        .unwrap();
-    feeding.await.unwrap();
 }
 
 async fn wait_until<F, Fut>(what: &str, within: Duration, mut done: F)

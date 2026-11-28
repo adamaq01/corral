@@ -2,7 +2,7 @@
 # The Docker Compose install end to end: tests/e2e/compose.sh [smoke|all], or CORRAL_E2E_PART.
 # smoke, the default, checks the stack comes up, sign-in, SSH, refusals, the setup,
 # corral-new, persistence across restarts and deletion. all adds, in the same stack, Herdr, the
-# installer on a terminal, the corral command inside a sandbox, a slow wake, and idle sleep.
+# installer on a terminal, the corral command inside a sandbox, and a slow wake.
 # CORRAL_SERVER_IMAGE, CORRAL_SANDBOX_IMAGE and CORRAL_OVERLAY_IMAGE name prebuilt images; when
 # unset, this checkout's are built (tests/checkout.sh). The stack, its networks and its ports are
 # CORRAL_RUN_ID's, so runs with different ids share a Docker host.
@@ -116,10 +116,6 @@ public_port = $ssh_port
 kind = "docker"
 network = "$sandbox_network"
 overlay_image = "$overlay_image"
-
-[idle]
-check_interval_secs = 1
-report_interval_secs = 1
 
 [limits]
 max_sandboxes_per_member = 2
@@ -559,71 +555,18 @@ if [[ "$part" == all ]]; then
   ((took >= 2)) || fail "ssh got in after ${took}s, within the wake deadline"
   ok "a wake past the deadline: the gate waits on with a progress line, and gets in once main is up (${took}s)"
 
-  # A quick idle timeout for the rest, longer than the gate's 5 s between reports of work.
-  awk '{ print } /^check_interval_secs = / { print "timeout_secs = 10" }' config.toml >config.new
-  cat config.new >config.toml
-  docker compose restart corral >>"$log" 2>&1
-  docker compose up -d --wait >>"$log" 2>&1
-  login adam "$admin_password"
-  api adam POST api/sandboxes '{"name":"idle"}' >/dev/null
-  idle=$(docker ps --format '{{.Names}}' --filter "network=$sandbox_network" \
-    --filter label=corral.adamaq01.fr/sandbox=idle)
-  idle_home=$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$idle")
-  ok "restarted corral with wake_deadline_secs = 2 and timeout_secs = 10, created sandbox idle"
-
+  # Herdr's line to a machine stays open, talks every 3 s, and redials at once when it drops.
+  api adam POST api/sandboxes '{"name":"herdr"}' >/dev/null
+  herdr=$(docker ps --format '{{.Names}}' --filter "network=$sandbox_network" \
+    --filter label=corral.adamaq01.fr/sandbox=herdr)
+  herdr_home=$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$herdr")
   state() {
-    docker inspect --format '{{.State.Status}}' "$idle"
+    docker inspect --format '{{.State.Status}}' "$herdr"
   }
-
-  sleeps_within() {
-    local waited=0
-    while [[ "$(state)" != exited ]]; do
-      ((waited < $1)) || fail "$idle was still $(state) after ${1}s"
-      sleep 1
-      waited=$((waited + 1))
-    done
-    echo "$waited"
-  }
-
-  wake_idle() {
-    api adam POST api/sandboxes/idle/wake >/dev/null
-    expect "idle after a wake" running "$(state)"
-  }
-
-  as adam idle.adam 'sleep 40' >/dev/null 2>&1 &
-  session=$!
-  slept=$(sleeps_within 30)
-  wait "$session" || true
-  ok "an open SSH session with nothing happening in it lets idle sleep, ${slept}s in"
-
-  wake_idle
-  { for _ in $(seq 25); do echo true; sleep 1; done; } |
-    ssh -T -F ssh_config -i keys/adam idle.adam@corral-e2e sh >/dev/null 2>&1
-  expect "idle after 25 s of commands typed into a session" running "$(state)"
-  ok "commands typed into a session keep idle awake past its idle timeout"
-
-  as adam idle.adam 'timeout 25 sh -c "while :; do :; done"; true'
-  expect "idle after 25 s of a busy command with no input" running "$(state)"
-  ok "a busy command keeps idle awake through the sandbox's own processor use, with no input"
-  slept=$(sleeps_within 30)
-  ok "with nothing running, idle slept ${slept}s after the busy command ended"
-
-  wake_idle
-  expect "corral keep-awake 1h inside idle" "idle stays awake until" \
-    "$(as adam idle.adam 'corral keep-awake 1h' | cut -d' ' -f1-4)"
-  sleep 20
-  expect "idle 20 s into a keep-awake" running "$(state)"
-  expect "corral status inside idle" 1 "$(as adam idle.adam 'corral status' | grep -c '^Awake    until')"
-  api adam PUT api/sandboxes/idle/keep-awake '{"until":null}' >/dev/null
-  slept=$(sleeps_within 30)
-  ok "corral keep-awake 1h kept idle awake; once the owner let it go, it slept ${slept}s later"
-
-  # Herdr's line to a machine stays open and talks every 3 s; it is not work.
-  wake_idle
-  hc_local machine add --name idle \
-    --via "ssh -F $work/ssh_config -i $work/keys/adam idle.adam@corral-e2e" >>"$log"
+  hc_local machine add --name herdr \
+    --via "ssh -F $work/ssh_config -i $work/keys/adam herdr.adam@corral-e2e" >>"$log"
   machine_state() {
-    hc_local machine ls --json | jq -r '(.machines? // .)[] | select(.name == "idle") | .state'
+    hc_local machine ls --json | jq -r '(.machines? // .)[] | select(.name == "herdr") | .state'
   }
   # Once added, Herdr dials the machine again and holds that line.
   connects() {
@@ -631,47 +574,37 @@ if [[ "$part" == all ]]; then
       [[ "$(machine_state)" == connected ]] && return
       sleep 1
     done
-    fail "the Herdr machine idle $1 is $(machine_state): $(hc_local machine ls --json)"
+    fail "the Herdr machine herdr $1 is $(machine_state): $(hc_local machine ls --json)"
   }
   connects "once added"
-  slept=$(sleeps_within 40)
-  ok "with Herdr connected to it and nothing else, idle slept ${slept}s in"
+  ok "created sandbox herdr, and Herdr holds a line to it"
+
+  api adam POST api/sandboxes/herdr/stop >/dev/null
+  expect "herdr once put to sleep under a Herdr line" exited "$(state)"
   sleep 20
-  expect "idle 20 s after it slept under a Herdr line" exited "$(state)"
-  expect "the Herdr machine idle while idle sleeps" connected "$(machine_state)"
-  expect "Herdr's terminals on idle while it sleeps" 0 \
-    "$(hc_local ls --json | jq '[.terminals[] | select(.address | startswith("idle/"))] | length')"
-  ok "Herdr stays connected to sleeping idle, shows no terminals, and neither redials nor wakes it"
+  expect "herdr 20 s after it went to sleep under a Herdr line" exited "$(state)"
+  expect "the Herdr machine herdr while it sleeps" connected "$(machine_state)"
+  expect "Herdr's terminals on herdr while it sleeps" 0 \
+    "$(hc_local ls --json | jq '[.terminals[] | select(.address | startswith("herdr/"))] | length')"
+  ok "Herdr stays connected to sleeping herdr, shows no terminals, and neither redials nor wakes it"
 
-  hc_local run --on idle --bg --name woke sleep 60 >>"$log"
-  expect "idle after hc run --on idle" running "$(state)"
-  expect "hc exec --on idle once woken" ok "$(hc_local exec --on idle echo ok)"
-  expect "the terminal hc run started on idle" live \
+  hc_local run --on herdr --bg --name woke sleep 60 >>"$log"
+  expect "herdr after hc run --on herdr" running "$(state)"
+  expect "hc exec --on herdr once woken" ok "$(hc_local exec --on herdr echo ok)"
+  expect "the terminal hc run started on herdr" live \
     "$(hc_local ls --json | jq -r '.terminals[] | select(.name == "woke") | .state')"
-  ok "hc run --on idle woke idle through the same line and runs there"
+  ok "hc run --on herdr woke herdr through the same line and runs there"
 
-  hc_local kill idle/woke >>"$log" 2>&1 || true
-  slept=$(sleeps_within 40)
+  hc_local kill herdr/woke >>"$log" 2>&1 || true
+  api adam POST api/sandboxes/herdr/stop >/dev/null
   docker compose restart gate >>"$log" 2>&1
   docker compose up -d --wait >>"$log" 2>&1
   connects "after the gate restarted"
   sleep 10
-  expect "idle after the gate restarted under Herdr" exited "$(state)"
-  expect "hc exec --on idle after the gate restarted" ok "$(hc_local exec --on idle echo ok)"
+  expect "herdr after the gate restarted under Herdr" exited "$(state)"
+  expect "hc exec --on herdr after the gate restarted" ok "$(hc_local exec --on herdr echo ok)"
   hc_local server stop >>"$log"
-  ok "idle slept ${slept}s after its terminal ended; a gate restart reconnects Herdr to it asleep, and it wakes on use"
-
-  # A sandbox that reports nothing, as one started on an overlay without the reporter, is never
-  # put to sleep at work: it stays awake, and Corral says why.
-  wake_idle
-  docker exec "$idle" /opt/corral/bin/busybox pkill -f "corral report-activity"
-  sleep 25
-  expect "idle 25 s after its reporter stopped" running "$(state)"
-  docker compose logs --no-color corral 2>&1 | grep "reports no activity" | grep -qF "${idle#corral-}" \
-    || fail "no log line for idle reporting no activity"
-  api adam POST api/sandboxes/idle/restart >/dev/null
-  slept=$(sleeps_within 40)
-  ok "a sandbox that reports no activity stays awake and is logged; restarted, it reports and slept ${slept}s later"
+  ok "put to sleep again, herdr stays asleep across a gate restart that reconnects Herdr, and wakes on use"
 fi
 
 api adam POST "api/admin/users/$bob_id/enable" >/dev/null
@@ -713,8 +646,8 @@ ok "after 5 wrong passwords, POST /auth/local/login answers 429 even to the righ
 api adam DELETE api/sandboxes/main >/dev/null
 homes=("$adam_home")
 if [[ "$part" == all ]]; then
-  api adam DELETE api/sandboxes/idle >/dev/null
-  homes+=("$idle_home")
+  api adam DELETE api/sandboxes/herdr >/dev/null
+  homes+=("$herdr_home")
 fi
 expect "sandbox containers after the deletes" "" \
   "$(docker ps --all --quiet --filter "network=$sandbox_network" --filter label=app.kubernetes.io/managed-by=corral)"

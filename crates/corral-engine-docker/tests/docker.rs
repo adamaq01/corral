@@ -5,15 +5,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use corral_activity::{Busy, Settings, Signals, Sweepable};
 use corral_core::domain::{
-    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, IdleLimits, Resources, SandboxId,
-    SandboxName, SandboxStatus, UserId, VariableName,
+    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Resources, SandboxId, SandboxName,
+    SandboxStatus, UserId, VariableName,
 };
-use corral_core::fakes::{FakeRegistry, Logs, MemorySandboxRepo};
+use corral_core::fakes::{FakeRegistry, Logs};
 use corral_core::ports::{
-    ActivitySignals, Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine,
-    SandboxSpec, SandboxStreams, Usage, VariableMap,
+    Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec,
+    SandboxStreams, VariableMap,
 };
 use corral_core::{Error, Result};
 use corral_engine_docker::{DockerConfig, DockerEngine, DockerStreams};
@@ -21,7 +20,6 @@ use secrecy::{SecretSlice, SecretString};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tokio_util::sync::CancellationToken;
 
 const WAKE: Duration = Duration::from_secs(60);
 
@@ -942,88 +940,6 @@ async fn concurrent_starts_never_exceed_max_running() {
         .await
         .unwrap();
     assert_eq!(state(&engine, asleep).await, SandboxStatus::Running);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_sandboxes_sleep_and_ones_at_work_stay_awake() {
-    let Some(lab) = Lab::open("reaper") else {
-        return;
-    };
-    let timeout = Duration::from_secs(3);
-    let engine = lab.engine(10).await;
-    let idle = lab.create(&engine, "idle").await;
-    let worked = lab.create(&engine, "worked").await;
-    let busy = lab.create(&engine, "busy").await;
-    for id in [&idle, &worked, &busy] {
-        wake(&engine, id, VariableMap::new()).await;
-    }
-
-    let every = Duration::from_secs(1);
-    let busy_above = Busy {
-        cpu_percent: 5.0,
-        network_bytes_per_sec: 4096,
-    };
-    let signals = Signals::new(engine.activity().clone(), busy_above, every);
-    let shutdown = CancellationToken::new();
-    let feeding = {
-        let (idle, worked, busy) = (idle.clone(), worked.clone(), busy.clone());
-        tokio::spawn(shutdown.clone().run_until_cancelled_owned(async move {
-            loop {
-                let usage = |cpu_millis| Usage {
-                    interval: every,
-                    cpu: Duration::from_millis(cpu_millis),
-                    network_bytes: 0,
-                };
-                signals.worked(std::slice::from_ref(&worked));
-                for id in [&idle, &worked] {
-                    signals.measured(id, usage(0));
-                }
-                signals.measured(&busy, usage(500));
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }))
-    };
-    let settings = Settings {
-        limits: IdleLimits {
-            default_timeout: timeout,
-            max_timeout: timeout,
-            max_keep_awake: timeout,
-        },
-        check_every: every,
-        report_every: every,
-    };
-    let lifecycle = corral_activity::spawn(
-        engine.clone(),
-        Arc::new(MemorySandboxRepo::default()),
-        settings,
-        shutdown.clone(),
-    );
-    let started = Instant::now();
-    while state(&engine, &idle).await != SandboxStatus::Sleeping {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the idle sandbox never slept"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    tokio::time::sleep(timeout + Duration::from_secs(3)).await;
-    assert_eq!(
-        state(&engine, &worked).await,
-        SandboxStatus::Running,
-        "work through the front door keeps it awake"
-    );
-    assert_eq!(
-        state(&engine, &busy).await,
-        SandboxStatus::Running,
-        "a busy report keeps it awake"
-    );
-
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), lifecycle)
-        .await
-        .expect("the lifecycle stops on shutdown")
-        .unwrap();
-    feeding.await.unwrap();
 }
 
 #[tokio::test]

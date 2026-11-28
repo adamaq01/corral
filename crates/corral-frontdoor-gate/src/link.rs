@@ -13,7 +13,6 @@ use crate::api::{Arrive, Arrived};
 use crate::backlog::Backlog;
 use crate::bridge::Bridge;
 use crate::client::ServerClient;
-use crate::work::WorkLog;
 
 /// Between two answers that the sandbox still wakes, should the server answer at once.
 const WAKE_POLL: Duration = Duration::from_secs(1);
@@ -26,7 +25,6 @@ pub(crate) struct Link {
     streams: Arc<dyn SandboxStreams>,
     pub(crate) client: server::Handle,
     pub(crate) backlog: Arc<Backlog>,
-    pub(crate) work: WorkLog,
     patience: Duration,
     bridge: AsyncMutex<Option<Arc<Bridge>>>,
     reaching: Mutex<Option<Instant>>,
@@ -51,7 +49,7 @@ impl Looked {
     /// The sandbox the connection arrives at, if any.
     pub(crate) fn sandbox(&self) -> Option<&SandboxId> {
         match self {
-            Self::Awake { bridge, .. } => Some(bridge.work.sandbox()),
+            Self::Awake { bridge, .. } => Some(&bridge.sandbox),
             Self::Asleep { sandbox, .. } => Some(sandbox),
             Self::Refused(_) => None,
         }
@@ -63,7 +61,6 @@ impl Looked {
 pub(crate) struct Reach {
     pub(crate) server: ServerClient,
     pub(crate) streams: Arc<dyn SandboxStreams>,
-    pub(crate) work: WorkLog,
     pub(crate) patience: Duration,
 }
 
@@ -79,7 +76,6 @@ impl Link {
             username,
             server: reach.server,
             streams: reach.streams,
-            work: reach.work,
             patience: reach.patience,
             client,
             backlog,
@@ -92,7 +88,7 @@ impl Link {
     /// The bridge into the sandbox, waking it, or why the connection reaches none.
     pub(crate) async fn bridge(&self) -> Result<Arc<Bridge>, String> {
         let mut held = self.bridge.lock().await;
-        if let Some(bridge) = held.as_ref().filter(|bridge| !bridge.sandbox.is_closed()) {
+        if let Some(bridge) = held.as_ref().filter(|bridge| !bridge.sshd.is_closed()) {
             return Ok(bridge.clone());
         }
         self.set_reaching(Some(Instant::now()));
@@ -132,7 +128,7 @@ impl Link {
                 name,
                 client_state,
             } => {
-                let live = held.as_ref().filter(|bridge| !bridge.sandbox.is_closed());
+                let live = held.as_ref().filter(|bridge| !bridge.sshd.is_closed());
                 let bridge = match live {
                     Some(bridge) => bridge.clone(),
                     None => match self.open((SandboxId(sandbox), name)).await {
@@ -170,7 +166,7 @@ impl Link {
     pub(crate) fn made(&self) -> Option<Arc<Bridge>> {
         let held = self.bridge.try_lock().ok()?;
         held.as_ref()
-            .filter(|bridge| !bridge.sandbox.is_closed())
+            .filter(|bridge| !bridge.sshd.is_closed())
             .cloned()
     }
 
@@ -251,7 +247,6 @@ impl Link {
             &id,
             self.client.clone(),
             self.backlog.clone(),
-            self.work.of(&id),
         )
         .await
         .map_err(|error| {
@@ -268,7 +263,7 @@ impl Link {
         tokio::spawn(async move {
             ended.cancelled().await;
             let _ = closing
-                .sandbox
+                .sshd
                 .disconnect(Disconnect::ByApplication, "", "")
                 .await;
         });

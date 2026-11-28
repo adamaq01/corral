@@ -2,7 +2,6 @@ mod config;
 mod crd;
 mod engine;
 mod error;
-mod idle;
 mod inspection;
 mod manifest;
 mod status;

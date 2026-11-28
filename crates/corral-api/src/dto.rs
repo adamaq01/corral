@@ -344,24 +344,6 @@ pub(crate) struct KeepAwakeFor {
     pub for_secs: Option<u64>,
 }
 
-/// What a sandbox used since its last report, as its reporter measures it. The first report of
-/// a boot covers no time.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct UsageReport {
-    pub interval_ms: u64,
-    /// Processor time across its processes, in microseconds.
-    pub cpu_us: u64,
-    /// Bytes in and out over its network interfaces, loopback left out.
-    pub network_bytes: u64,
-}
-
-#[derive(Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ReportAgain {
-    pub after_secs: u64,
-}
-
 /// What `corral delete` sends: the sandbox's name, typed to confirm.
 #[derive(Deserialize, TS)]
 pub(crate) struct ConfirmDeletion {
