@@ -193,7 +193,7 @@ pub(crate) async fn run(
             carried.identity = client_state.as_deref().and_then(identity_of);
             bridge
         }
-        Looked::Asleep { client_state } => {
+        Looked::Asleep { client_state, .. } => {
             let Ok(hello) = &hello else {
                 let reason = format!(
                     "{} is asleep, and this line did not start with a Herdr hello",
