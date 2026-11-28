@@ -2,10 +2,10 @@ use std::num::NonZeroU64;
 
 use super::seed_user;
 use crate::app::{
-    Allowance, CatalogChange, CatalogDefaults, ImageOption, LimitsChange, NamedImages, Registry,
-    SizePreset, Source,
+    Allowance, AllowedPorts, CatalogChange, CatalogDefaults, ImageOption, LimitsChange,
+    NamedImages, ReachChange, Registry, SizePreset, Source,
 };
-use crate::domain::{ImageKey, SizeKey};
+use crate::domain::{ImageKey, Port, SizeKey};
 use crate::fakes::{image_option, size_preset};
 use crate::ports::{SettingsRepo, UserRepo};
 
@@ -14,6 +14,7 @@ pub async fn settings_repo(users: &dyn UserRepo, settings: &dyn SettingsRepo) {
     nothing_is_stored_before_a_write(settings).await;
     the_catalog_round_trips_as_database_entries(settings).await;
     limits_round_trip_and_a_write_replaces_them(settings).await;
+    reach_settings_round_trip(settings).await;
     registries_round_trip_and_a_write_replaces_them(settings).await;
     allowances_are_set_replaced_and_cleared(users, settings).await;
 }
@@ -123,6 +124,34 @@ async fn limits_round_trip_and_a_write_replaces_them(settings: &dyn SettingsRepo
     ] {
         settings.set_limits(&limits).await.expect("set limits");
         assert_eq!(settings.limits().await.expect("read limits"), limits);
+    }
+}
+
+async fn reach_settings_round_trip(settings: &dyn SettingsRepo) {
+    assert_eq!(settings.reach().await.expect("read reach"), None);
+    let only = |ports: &[&str]| {
+        AllowedPorts::Only(
+            ports
+                .iter()
+                .map(|port| Port::parse(port).expect("valid port"))
+                .collect(),
+        )
+    };
+    for reach in [
+        ReachChange {
+            enabled: Some(true),
+            max_per_member: Some(3),
+            ports: Some(only(&["8080/tcp", "53/udp"])),
+        },
+        ReachChange {
+            enabled: Some(false),
+            max_per_member: None,
+            ports: Some(AllowedPorts::Any),
+        },
+        ReachChange::default(),
+    ] {
+        settings.set_reach(&reach).await.expect("set reach");
+        assert_eq!(settings.reach().await.expect("read reach"), Some(reach));
     }
 }
 

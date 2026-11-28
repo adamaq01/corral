@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use tracing::info;
 
 use super::{Catalog, CatalogDefaults, ImageOption, NamedImages, SizePreset, Source};
-use crate::domain::{Admin, ImageKey, Sandbox, SandboxImage, SizeKey, User, UserId};
+use crate::domain::{
+    Admin, ImageKey, Port, Sandbox, SandboxImage, SizeKey, User, UserId, refuse_repeated,
+};
 use crate::ports::{RunningLimit, SandboxRepo, SettingsRepo, UserRepo};
 use crate::{Error, Result};
 
@@ -58,6 +60,43 @@ pub struct Allowance {
     pub max_sandboxes: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllowedPorts {
+    Any,
+    Only(Vec<Port>),
+}
+
+impl AllowedPorts {
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Self::Any => Ok(()),
+            Self::Only(ports) if ports.is_empty() => {
+                Err(Error::Invalid("reach.ports lists no port".to_owned()))
+            }
+            Self::Only(ports) => refuse_repeated(ports),
+        }
+    }
+}
+
+/// Whether members may ask for an address on the home network, for how many of their sandboxes
+/// at once, and on which ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachSettings {
+    pub enabled: bool,
+    pub max_per_member: usize,
+    pub ports: AllowedPorts,
+}
+
+impl Default for ReachSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_per_member: 1,
+            ports: AllowedPorts::Any,
+        }
+    }
+}
+
 /// What the config file sets, which settings show locked.
 #[derive(Clone, Debug, Default)]
 pub struct Configured {
@@ -68,6 +107,9 @@ pub struct Configured {
     pub max_sandboxes_per_member: Option<usize>,
     pub max_running: Option<usize>,
     pub registries: Vec<Registry>,
+    pub reach_enabled: Option<bool>,
+    pub reach_max_per_member: Option<usize>,
+    pub reach_ports: Option<AllowedPorts>,
 }
 
 /// The database part of the catalog, as the admin saves it.
@@ -110,6 +152,21 @@ pub struct LimitsView {
 pub struct LimitsChange {
     pub max_sandboxes_per_member: Option<usize>,
     pub max_running: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachView {
+    pub enabled: Locked<bool>,
+    pub max_per_member: Locked<usize>,
+    pub ports: Locked<AllowedPorts>,
+}
+
+/// The database part of the reach settings. `None` leaves the built-in default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReachChange {
+    pub enabled: Option<bool>,
+    pub max_per_member: Option<usize>,
+    pub ports: Option<AllowedPorts>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,12 +284,64 @@ impl Settings {
             if changed == Some(0) {
                 return Err(Error::Invalid("limits must be at least 1".to_owned()));
             }
-            if configured.is_some() && changed.is_some() {
-                return Err(Error::Invalid(format!("{name} is set in config")));
-            }
+            refuse_locked(name, configured.as_ref(), changed.as_ref())?;
         }
         self.repo.set_limits(&change).await?;
         changed(admin, "limits");
+        Ok(())
+    }
+
+    pub async fn reach(&self) -> Result<ReachSettings> {
+        let view = self.reach_view().await?;
+        Ok(ReachSettings {
+            enabled: view.enabled.value,
+            max_per_member: view.max_per_member.value,
+            ports: view.ports.value,
+        })
+    }
+
+    pub async fn reach_view(&self) -> Result<ReachView> {
+        let stored = self.repo.reach().await?.unwrap_or_default();
+        let builtin = ReachSettings::default();
+        let configured = &self.configured;
+        Ok(ReachView {
+            enabled: locked(configured.reach_enabled, stored.enabled, builtin.enabled),
+            max_per_member: locked(
+                configured.reach_max_per_member,
+                stored.max_per_member,
+                builtin.max_per_member,
+            ),
+            ports: locked(configured.reach_ports.clone(), stored.ports, builtin.ports),
+        })
+    }
+
+    pub async fn set_reach(&self, admin: &Admin, change: ReachChange) -> Result<()> {
+        let configured = &self.configured;
+        refuse_locked(
+            "reach.enabled",
+            configured.reach_enabled.as_ref(),
+            change.enabled.as_ref(),
+        )?;
+        refuse_locked(
+            "reach.max_per_member",
+            configured.reach_max_per_member.as_ref(),
+            change.max_per_member.as_ref(),
+        )?;
+        refuse_locked(
+            "reach.ports",
+            configured.reach_ports.as_ref(),
+            change.ports.as_ref(),
+        )?;
+        if change.max_per_member == Some(0) {
+            return Err(Error::Invalid(
+                "reach.max_per_member must be at least 1".to_owned(),
+            ));
+        }
+        if let Some(ports) = &change.ports {
+            ports.check()?;
+        }
+        self.repo.set_reach(&change).await?;
+        changed(admin, "reach");
         Ok(())
     }
 
@@ -570,6 +679,13 @@ fn removed_in_use<'a, T: CatalogEntry>(
         .find(|(_, used)| !used.is_empty())
 }
 
+fn refuse_locked<T>(name: &str, configured: Option<&T>, changed: Option<&T>) -> Result<()> {
+    if configured.is_some() && changed.is_some() {
+        return Err(Error::Invalid(format!("{name} is set in config")));
+    }
+    Ok(())
+}
+
 fn locked<T>(configured: Option<T>, stored: Option<T>, builtin: T) -> Locked<T> {
     match configured {
         Some(value) => Locked {
@@ -606,11 +722,12 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Allowance, CatalogChange, Configured, Limits, LimitsChange, Locked, Registry, Settings,
+        Allowance, AllowedPorts, CatalogChange, Configured, Limits, LimitsChange, Locked,
+        ReachChange, ReachSettings, Registry, Settings,
     };
     use crate::app::{Catalog, CatalogDefaults, ImageOption, NamedImages, Source};
     use crate::domain::Shared;
-    use crate::domain::{ImageKey, SizeKey, UserId};
+    use crate::domain::{ImageKey, Port, SizeKey, UserId};
     use crate::fakes::{
         Logs, MAX_SANDBOXES, MemorySettingsRepo, World, admin_proof, catalog, catalog_change,
         image_option, shared_variable,
@@ -659,6 +776,15 @@ mod tests {
         }
     }
 
+    fn only(ports: &[&str]) -> AllowedPorts {
+        AllowedPorts::Only(
+            ports
+                .iter()
+                .map(|port| Port::parse(port).unwrap())
+                .collect(),
+        )
+    }
+
     #[tokio::test]
     async fn each_settings_change_is_logged_with_its_admin_and_kind() {
         let w = World::new();
@@ -680,6 +806,11 @@ mod tests {
             .await
             .unwrap();
         w.settings.set_registries(&root, Vec::new()).await.unwrap();
+        let reach = ReachChange {
+            enabled: Some(true),
+            ..ReachChange::default()
+        };
+        w.settings.set_reach(&root, reach).await.unwrap();
         let shared = shared_variable("NPM_TOKEN", "the-shared-secret", Shared::Offered);
         w.setup.create_shared(&root, shared).await.unwrap();
 
@@ -700,6 +831,7 @@ mod tests {
                 "admin=root kind=allowance user=adam",
                 "admin=root kind=catalog",
                 "admin=root kind=registries",
+                "admin=root kind=reach",
                 "admin=root kind=shared_setup entry=\"variable NPM_TOKEN\"",
             ]
         );
@@ -1054,6 +1186,172 @@ mod tests {
             w.settings.limits().await.unwrap().max_sandboxes_per_member,
             5
         );
+    }
+
+    #[tokio::test]
+    async fn reach_is_off_by_default() {
+        let w = World::new();
+        assert_eq!(
+            w.settings.reach().await.unwrap(),
+            ReachSettings {
+                enabled: false,
+                max_per_member: 1,
+                ports: AllowedPorts::Any,
+            }
+        );
+        let view = w.settings.reach_view().await.unwrap();
+        assert_eq!(
+            [
+                view.enabled.source,
+                view.max_per_member.source,
+                view.ports.source
+            ],
+            [Source::Database; 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn reach_settings_lock_per_field_like_limits() {
+        let w = World::with_configured(Configured {
+            reach_enabled: Some(true),
+            reach_max_per_member: Some(2),
+            ..Configured::default()
+        });
+        let root = admin_proof(&w.admin("root").await);
+        let view = w.settings.reach_view().await.unwrap();
+        assert_eq!(
+            (view.enabled, view.max_per_member, view.ports),
+            (
+                Locked {
+                    value: true,
+                    source: Source::Config,
+                },
+                Locked {
+                    value: 2,
+                    source: Source::Config,
+                },
+                Locked {
+                    value: AllowedPorts::Any,
+                    source: Source::Database,
+                },
+            )
+        );
+        for (change, message) in [
+            (
+                ReachChange {
+                    enabled: Some(false),
+                    ..ReachChange::default()
+                },
+                "reach.enabled is set in config",
+            ),
+            (
+                ReachChange {
+                    max_per_member: Some(3),
+                    ..ReachChange::default()
+                },
+                "reach.max_per_member is set in config",
+            ),
+        ] {
+            assert_eq!(invalid(w.settings.set_reach(&root, change).await), message);
+        }
+        let stored = only(&["8080/tcp", "53/udp"]);
+        let storing = ReachChange {
+            ports: Some(stored.clone()),
+            ..ReachChange::default()
+        };
+        w.settings.set_reach(&root, storing).await.unwrap();
+        assert_eq!(
+            w.settings.reach().await.unwrap(),
+            ReachSettings {
+                enabled: true,
+                max_per_member: 2,
+                ports: stored.clone(),
+            }
+        );
+
+        let ports_in_config = over(
+            &w,
+            Configured {
+                reach_ports: Some(AllowedPorts::Any),
+                ..Configured::default()
+            },
+        );
+        let view = ports_in_config.reach_view().await.unwrap();
+        assert_eq!(
+            (view.enabled, view.max_per_member, view.ports),
+            (
+                Locked {
+                    value: false,
+                    source: Source::Database,
+                },
+                Locked {
+                    value: 1,
+                    source: Source::Database,
+                },
+                Locked {
+                    value: AllowedPorts::Any,
+                    source: Source::Config,
+                },
+            )
+        );
+        let changing_ports = ReachChange {
+            ports: Some(only(&["3000/tcp"])),
+            ..ReachChange::default()
+        };
+        assert_eq!(
+            invalid(ports_in_config.set_reach(&root, changing_ports).await),
+            "reach.ports is set in config"
+        );
+    }
+
+    #[tokio::test]
+    async fn reach_settings_refuse_no_sandbox_per_member_no_port_and_a_port_twice() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let stored = only(&["8080/tcp", "53/udp"]);
+        let storing = ReachChange {
+            ports: Some(stored.clone()),
+            ..ReachChange::default()
+        };
+        w.settings.set_reach(&root, storing).await.unwrap();
+        for (change, message) in [
+            (
+                ReachChange {
+                    max_per_member: Some(0),
+                    ..ReachChange::default()
+                },
+                "reach.max_per_member must be at least 1",
+            ),
+            (
+                ReachChange {
+                    ports: Some(AllowedPorts::Only(Vec::new())),
+                    ..ReachChange::default()
+                },
+                "reach.ports lists no port",
+            ),
+            (
+                ReachChange {
+                    ports: Some(only(&["8080/tcp", "53/udp", "8080/tcp"])),
+                    ..ReachChange::default()
+                },
+                "port 8080/tcp is listed twice",
+            ),
+        ] {
+            assert_eq!(invalid(w.settings.set_reach(&root, change).await), message);
+        }
+        assert_eq!(
+            w.settings.reach().await.unwrap(),
+            ReachSettings {
+                enabled: false,
+                max_per_member: 1,
+                ports: stored,
+            }
+        );
+        w.settings
+            .set_reach(&root, ReachChange::default())
+            .await
+            .unwrap();
+        assert_eq!(w.settings.reach().await.unwrap().ports, AllowedPorts::Any);
     }
 
     #[tokio::test]

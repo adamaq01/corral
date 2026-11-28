@@ -7,13 +7,15 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use corral_core::app::{Configured, Registry, Source};
+use corral_core::app::{AllowedPorts, Configured, Registry, Source};
+use corral_core::domain::Port;
 use corral_engine_agent_sandbox::AgentSandboxConfig;
 use corral_engine_docker::DockerConfig;
 use corral_frontdoor_gate::GateConfig;
 use corral_identity_oidc::OidcConfig;
 use corral_secrets_vault::VaultConfig;
 use serde::Deserialize;
+use serde::de::{self, Deserializer};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +32,8 @@ pub struct Config {
     pub ssh: Ssh,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub reach: Reach,
     #[serde(default)]
     pub catalog: ConfiguredCatalog,
     #[serde(default)]
@@ -191,6 +195,45 @@ pub struct Limits {
     pub max_running: Option<usize>,
 }
 
+/// A reach setting the config leaves out is the admin's to set in the web UI.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reach {
+    pub enabled: Option<bool>,
+    pub max_per_member: Option<usize>,
+    /// `"any"`, or a list such as `["8080/tcp", "53/udp"]`.
+    #[serde(deserialize_with = "allowed_ports")]
+    pub ports: Option<AllowedPorts>,
+}
+
+fn allowed_ports<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AllowedPorts>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Word(String),
+        List(Vec<String>),
+    }
+    let allowed = match Written::deserialize(deserializer)? {
+        Written::Word(word) if word == "any" => AllowedPorts::Any,
+        Written::Word(word) => {
+            return Err(de::Error::custom(format!(
+                "ports is \"any\" or a list such as [\"8080/tcp\"], not {word:?}"
+            )));
+        }
+        Written::List(ports) => AllowedPorts::Only(
+            ports
+                .iter()
+                .map(|port| Port::parse(port))
+                .collect::<corral_core::Result<_>>()
+                .map_err(de::Error::custom)?,
+        ),
+    };
+    allowed.check().map_err(de::Error::custom)?;
+    Ok(Some(allowed))
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -204,6 +247,10 @@ impl Config {
         ensure!(
             limits.max_sandboxes_per_member != Some(0) && limits.max_running != Some(0),
             "[limits] must be at least 1"
+        );
+        ensure!(
+            config.reach.max_per_member != Some(0),
+            "[reach] max_per_member must be at least 1"
         );
         ensure!(
             config.identity.local.is_some() || config.identity.oidc.is_some(),
@@ -226,7 +273,8 @@ impl Config {
         Ok(config)
     }
 
-    /// What the config sets of the catalog, limits and registries, which settings show locked.
+    /// What the config sets of the catalog, limits, reach and registries, which settings show
+    /// locked.
     #[must_use]
     pub fn configured(&self) -> Configured {
         let catalog = &self.catalog;
@@ -248,13 +296,17 @@ impl Config {
                     source: Source::Config,
                 })
                 .collect(),
+            reach_enabled: self.reach.enabled,
+            reach_max_per_member: self.reach.max_per_member,
+            reach_ports: self.reach.ports.clone(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use corral_core::app::{Registry, Source};
+    use corral_core::app::{AllowedPorts, Registry, Source};
+    use corral_core::domain::Port;
     use corral_identity_oidc::ExpiryPolicy;
     use corral_secrets_vault::VaultAuth;
 
@@ -662,6 +714,71 @@ mod tests {
             message.contains("unknown field `lockout_exempt_network`"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn reach_is_read_into_configured() {
+        let reach = |text: &str| {
+            let configured = Config::parse(text).unwrap().configured();
+            (
+                configured.reach_enabled,
+                configured.reach_max_per_member,
+                configured.reach_ports,
+            )
+        };
+        let port = |text| Port::parse(text).unwrap();
+        assert_eq!(reach(MINIMAL), (None, None, None));
+        assert_eq!(
+            reach(&format!(
+                "{MINIMAL}\n[reach]\nenabled = true\nmax_per_member = 2\n\
+                 ports = [\"8080/tcp\", \"53/udp\"]"
+            )),
+            (
+                Some(true),
+                Some(2),
+                Some(AllowedPorts::Only(vec![port("8080/tcp"), port("53/udp")]))
+            )
+        );
+        assert_eq!(
+            reach(&format!("{MINIMAL}\n[reach]\nports = \"any\"")),
+            (None, None, Some(AllowedPorts::Any))
+        );
+        assert_eq!(
+            reach(&format!("{MINIMAL}\n[reach]\nenabled = false")),
+            (Some(false), None, None)
+        );
+    }
+
+    #[test]
+    fn a_bad_port_in_reach_is_refused() {
+        for (reach, expected) in [
+            (r#"ports = ["22/tcp"]"#, "port 22 is the sandbox's SSH port"),
+            (
+                r#"ports = ["8080/tcp", "http"]"#,
+                r#"port "http" must be a number and tcp or udp, such as 8080/tcp"#,
+            ),
+            (
+                r#"ports = ["70000/udp"]"#,
+                "port 70000/udp must be from 1 to 65535",
+            ),
+            (
+                r#"ports = ["8080/tcp", "8080/tcp"]"#,
+                "port 8080/tcp is listed twice",
+            ),
+            ("ports = []", "reach.ports lists no port"),
+            (
+                r#"ports = "all""#,
+                r#"ports is "any" or a list such as ["8080/tcp"], not "all""#,
+            ),
+            (
+                "max_per_member = 0",
+                "[reach] max_per_member must be at least 1",
+            ),
+            (r#"address = "10.0.0.5""#, "unknown field `address`"),
+        ] {
+            let message = rejection(&format!("{MINIMAL}\n[reach]\n{reach}"));
+            assert!(message.contains(expected), "{reach}: {message}");
+        }
     }
 
     #[test]

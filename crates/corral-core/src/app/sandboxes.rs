@@ -204,6 +204,8 @@ impl Sandboxes {
             setup_changed_at: None,
             delete_at: None,
             repository: request.repository,
+            reach: None,
+            reach_changed_at: None,
         };
         self.repo
             .insert(&sandbox, self.max_sandboxes_for(owner).await?)

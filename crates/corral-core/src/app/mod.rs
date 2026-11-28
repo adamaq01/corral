@@ -21,8 +21,8 @@ pub use sandboxes::{
     CreateSandbox, SandboxDetails, SandboxView, Sandboxes, Timeouts, UserDefaults,
 };
 pub use settings::{
-    Allowance, CatalogChange, CatalogView, Configured, Limits, LimitsChange, LimitsView, Locked,
-    RegistriesView, Registry, Settings,
+    Allowance, AllowedPorts, CatalogChange, CatalogView, Configured, Limits, LimitsChange,
+    LimitsView, Locked, ReachChange, ReachSettings, ReachView, RegistriesView, Registry, Settings,
 };
 pub use setup::{
     Attached, EntryChange, EntryView, FILE_LIMIT, FILES_LIMIT, NewEntry, NewSharedEntry, Preview,

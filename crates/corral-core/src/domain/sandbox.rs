@@ -3,7 +3,9 @@ use serde::Serialize;
 use ts_rs::TS;
 use uuid::Uuid;
 
-use super::{Handle, ImageKey, ImageReference, Repository, SandboxName, SizeKey, UserId};
+use super::{
+    Handle, ImageKey, ImageReference, ReachRequest, Repository, SandboxName, SizeKey, UserId,
+};
 use crate::Result;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,6 +89,10 @@ pub struct Sandbox {
     pub delete_at: Option<DateTime<Utc>>,
     /// What its first start clones into its home, if its owner named a repository.
     pub repository: Option<Repository>,
+    /// The ports its owner asked to reach it on from the home network, which a start applies.
+    pub reach: Option<ReachRequest>,
+    /// When its owner last asked for reach or removed it.
+    pub reach_changed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

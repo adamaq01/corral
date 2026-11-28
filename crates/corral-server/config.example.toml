@@ -62,6 +62,16 @@ max_sandboxes_per_member = 5
 # Sandboxes awake at once, across all members.
 max_running = 6
 
+# Reach gives a sandbox an address on the home network and the ports it listens on. Each field
+# set here is locked in the web UI's Settings; one left out is set there. Reach is off until
+# enabled.
+# [reach]
+# enabled = true
+# Sandboxes with reach at once, per member.
+# max_per_member = 1
+# The ports members may ask for: "any", or a list.
+# ports = ["8080/tcp", "25565/tcp", "25565/udp"]
+
 # The catalog entries here are locked in the web UI's Settings, where the admin adds more.
 # Users may also name images of their own from these registries, up to this download size.
 [catalog.named_images]

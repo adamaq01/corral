@@ -7,8 +7,9 @@ use uuid::Uuid;
 use super::{at, new_user, seed_user, unique};
 use crate::Error;
 use crate::domain::{
-    Handle, ImageKey, ImageReference, Repository, Role, Sandbox, SandboxDefaults, SandboxId,
-    SandboxImage, SandboxName, SizeKey, SshKey, SshPublicKey, TokenHash, User, UserId, UserStatus,
+    Handle, ImageKey, ImageReference, Port, ReachRequest, Repository, Role, Sandbox,
+    SandboxDefaults, SandboxId, SandboxImage, SandboxName, SizeKey, SshKey, SshPublicKey,
+    TokenHash, User, UserId, UserStatus,
 };
 use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
 
@@ -18,6 +19,7 @@ pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dy
     key_repo(users, keys).await;
     sandbox_repo(users, sandboxes).await;
     a_repository_round_trips(users, sandboxes).await;
+    a_reach_round_trips_and_counts_per_owner(users, sandboxes).await;
     sandbox_tokens(users, sandboxes).await;
     scheduled_deletions(users, sandboxes).await;
     client_states(users, sandboxes).await;
@@ -349,6 +351,80 @@ async fn a_repository_round_trips(users: &dyn UserRepo, sandboxes: &dyn SandboxR
             Some(sandbox)
         );
     }
+}
+
+async fn a_reach_round_trips_and_counts_per_owner(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let eve = seed_user(users, "eve").await;
+    let web = reach(&["8080/tcp", "53/udp", "8080/udp"]);
+    let made_with_reach = Sandbox {
+        reach: Some(web.clone()),
+        reach_changed_at: Some(at(1)),
+        ..new_sandbox(adam.id, "web", 1)
+    };
+    let main = new_sandbox(adam.id, "main", 2);
+    let eves = new_sandbox(eve.id, "main", 3);
+    for sandbox in [&made_with_reach, &main, &eves] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    let counts = async || {
+        (
+            sandboxes.with_reach_count(adam.id).await.unwrap(),
+            sandboxes.with_reach_count(eve.id).await.unwrap(),
+        )
+    };
+    assert_eq!(
+        sandboxes
+            .by_name(adam.id, &made_with_reach.name)
+            .await
+            .unwrap(),
+        Some(made_with_reach.clone())
+    );
+    assert_eq!(counts().await, (1, 0));
+
+    let game = reach(&["25565/tcp"]);
+    sandboxes
+        .set_reach(&main.id, Some(&game), at(5))
+        .await
+        .unwrap();
+    sandboxes
+        .set_reach(&eves.id, Some(&web), at(6))
+        .await
+        .unwrap();
+    sandboxes
+        .set_reach(&SandboxId(unique("sbx")), Some(&web), at(7))
+        .await
+        .expect("reach nothing");
+    let main = Sandbox {
+        reach: Some(game),
+        reach_changed_at: Some(at(5)),
+        ..main
+    };
+    assert_eq!(
+        sandboxes.list(adam.id).await.unwrap(),
+        vec![made_with_reach.clone(), main]
+    );
+    assert_eq!(counts().await, (2, 1));
+
+    sandboxes
+        .set_reach(&made_with_reach.id, None, at(8))
+        .await
+        .unwrap();
+    assert_eq!(
+        sandboxes
+            .by_name(adam.id, &made_with_reach.name)
+            .await
+            .unwrap(),
+        Some(Sandbox {
+            reach: None,
+            reach_changed_at: Some(at(8)),
+            ..made_with_reach
+        })
+    );
+    assert_eq!(counts().await, (1, 1));
 }
 
 async fn setup_change_times(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
@@ -733,5 +809,15 @@ pub(super) fn new_sandbox(owner: UserId, name: &str, created: i64) -> Sandbox {
         setup_changed_at: None,
         delete_at: None,
         repository: None,
+        reach: None,
+        reach_changed_at: None,
     }
+}
+
+fn reach(ports: &[&str]) -> ReachRequest {
+    let ports = ports
+        .iter()
+        .map(|port| Port::parse(port).expect("valid port"))
+        .collect();
+    ReachRequest::new(ports).expect("valid reach")
 }

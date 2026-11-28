@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use corral_core::domain::{
-    Repository, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey, TokenHash, UserId,
+    Port, ReachRequest, Repository, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey,
+    TokenHash, UserId,
 };
 use corral_core::ports::{Changed, SandboxRepo};
 use corral_core::{Error, Result};
@@ -15,7 +16,7 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "select id, owner, name, image, size, created_at, started_at, setup_changed_at, \
-             delete_at, repository_url, repository_branch \
+             delete_at, repository_url, repository_branch, reach_ports, reach_changed_at \
              from sandboxes ",
             $rest
         )
@@ -35,6 +36,8 @@ struct SandboxRow {
     delete_at: Option<DateTime<Utc>>,
     repository_url: Option<String>,
     repository_branch: Option<String>,
+    reach_ports: Option<String>,
+    reach_changed_at: Option<DateTime<Utc>>,
 }
 
 impl TryFrom<SandboxRow> for Sandbox {
@@ -60,8 +63,25 @@ impl TryFrom<SandboxRow> for Sandbox {
                     )
                 })
                 .transpose()?,
+            reach: row.reach_ports.as_deref().map(stored_reach).transpose()?,
+            reach_changed_at: row.reach_changed_at,
         })
     }
+}
+
+/// The ports as a JSON list of their text, such as `["8080/tcp"]`.
+fn reach_ports(reach: &ReachRequest) -> String {
+    let ports: Vec<String> = reach.ports().iter().map(ToString::to_string).collect();
+    serde_json::Value::from(ports).to_string()
+}
+
+fn stored_reach(text: &str) -> Result<ReachRequest> {
+    let ports: Vec<String> = parsed("reach", serde_json::from_str(text))?;
+    let ports = ports
+        .iter()
+        .map(|port| parsed("reach", Port::parse(port)))
+        .collect::<Result<_>>()?;
+    parsed("reach", ReachRequest::new(ports))
 }
 
 #[async_trait]
@@ -111,7 +131,8 @@ impl SandboxRepo for Store {
                 .await?;
             sqlx::query(
                 "insert into sandboxes (id, owner, name, image, size, created_at, \
-                 repository_url, repository_branch) values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 repository_url, repository_branch, reach_ports, reach_changed_at) \
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&sandbox.id.0)
             .bind(sandbox.owner.0)
@@ -121,6 +142,8 @@ impl SandboxRepo for Store {
             .bind(sandbox.created_at)
             .bind(sandbox.repository.as_ref().map(Repository::url))
             .bind(sandbox.repository.as_ref().and_then(Repository::branch))
+            .bind(sandbox.reach.as_ref().map(reach_ports))
+            .bind(sandbox.reach_changed_at)
             .execute(&mut *tx)
             .await?;
             let count: i64 = sqlx::query_scalar("select count(*) from sandboxes where owner = $1")
@@ -274,6 +297,39 @@ impl SandboxRepo for Store {
         })
         .map_err(db_error)?;
         rows.into_iter().map(Sandbox::try_from).collect()
+    }
+
+    async fn set_reach(
+        &self,
+        id: &SandboxId,
+        reach: Option<&ReachRequest>,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        on_pool!(self.pool, |pool| {
+            sqlx::query(
+                "update sandboxes set reach_ports = $2, reach_changed_at = $3 where id = $1",
+            )
+            .bind(&id.0)
+            .bind(reach.map(reach_ports))
+            .bind(at)
+            .execute(pool)
+            .await
+            .map(drop)
+        })
+        .map_err(db_error)
+    }
+
+    async fn with_reach_count(&self, owner: UserId) -> Result<usize> {
+        let count: i64 = on_pool!(self.pool, |pool| {
+            sqlx::query_scalar(
+                "select count(*) from sandboxes where owner = $1 and reach_ports is not null",
+            )
+            .bind(owner.0)
+            .fetch_one(pool)
+            .await
+        })
+        .map_err(db_error)?;
+        parsed("reach count", usize::try_from(count))
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

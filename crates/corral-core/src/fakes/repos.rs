@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use super::lock;
 use crate::domain::{
-    Handle, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey, TokenHash,
-    User, UserId,
+    Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
+    TokenHash, User, UserId,
 };
 use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
 use crate::{Error, Result};
@@ -296,6 +296,26 @@ impl SandboxRepo for MemorySandboxRepo {
             |s| s.delete_at.is_some_and(|at| at <= now),
             |s| s.created_at,
         ))
+    }
+
+    async fn set_reach(
+        &self,
+        id: &SandboxId,
+        reach: Option<&ReachRequest>,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
+            sandbox.reach = reach.cloned();
+            sandbox.reach_changed_at = Some(at);
+        }
+        Ok(())
+    }
+
+    async fn with_reach_count(&self, owner: UserId) -> Result<usize> {
+        Ok(lock(&self.sandboxes)
+            .iter()
+            .filter(|s| s.owner == owner && s.reach.is_some())
+            .count())
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {
