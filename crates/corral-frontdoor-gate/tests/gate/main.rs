@@ -3,6 +3,7 @@ mod fixture;
 mod herdr;
 mod limits;
 mod lobby;
+mod logs;
 mod pty;
 mod refusals;
 mod terminal;

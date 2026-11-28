@@ -27,7 +27,7 @@ use self::wire::{CLOSE, DATA, Frame, Garbled, error, take_line};
 use crate::api::ClientState;
 use crate::link::{Link, Looked};
 use crate::relay::FromClient;
-use crate::session::REFUSED;
+use crate::session::{Carried, REFUSED};
 use crate::work::Work;
 
 const CLIENT: &str = "herdr";
@@ -160,6 +160,7 @@ pub(crate) async fn run(
 ) {
     let key = client_key(&command);
     let looked = link.look(&key).await;
+    let sandbox = looked.sandbox().cloned();
     let _ = link.client.channel_success(id).await;
     let mut carried = Line {
         link,
@@ -192,7 +193,7 @@ pub(crate) async fn run(
             carried.identity = client_state.as_deref().and_then(identity_of);
             bridge
         }
-        Looked::Asleep { client_state } => {
+        Looked::Asleep { client_state, .. } => {
             let Ok(hello) = &hello else {
                 let reason = format!(
                     "{} is asleep, and this line did not start with a Herdr hello",
@@ -207,6 +208,8 @@ pub(crate) async fn run(
                 let answer = wire::result(&hello.id, &identity.hello(hello.framed));
                 carried.send_line(&answer).await;
                 let empty = EmptyCore::new(identity, carried.link.sandbox(), None);
+                let _session =
+                    sandbox.map(|sandbox| Carried::open(&carried.link, &sandbox, "herdr"));
                 return carried.carry(Mode::Empty(empty), from_client).await;
             }
             info!(
@@ -250,6 +253,7 @@ pub(crate) async fn run(
             None => return carried.end(None).await,
         },
     };
+    let _session = sandbox.map(|sandbox| Carried::open(&carried.link, &sandbox, "herdr"));
     carried.carry(mode, from_client).await;
 }
 

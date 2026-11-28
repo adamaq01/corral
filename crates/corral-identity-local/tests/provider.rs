@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use corral_api::router;
 use corral_api::testing::{Browser, Reply, api, trusting_provider};
 use corral_core::domain::{Handle, Role};
-use corral_core::fakes::{PROVIDER, World};
+use corral_core::fakes::{Logs, PROVIDER, World};
 use corral_identity_local::LocalProvider;
 use corral_sql::Pool;
 use corral_sql::testing::Databases;
@@ -114,6 +114,7 @@ async fn the_account_decides_the_role(pool: Pool) {
 
 async fn wrong_password_and_unknown_user_are_both_forbidden(pool: Pool) {
     let corral = Corral::open(pool, &[("adam", Role::Member)]).await;
+    let logs = Logs::capture();
     for (username, attempt) in [
         ("adam", "wrong horse battery"),
         ("nobody", PASSWORD),
@@ -132,6 +133,33 @@ async fn wrong_password_and_unknown_user_are_both_forbidden(pool: Pool) {
             StatusCode::UNAUTHORIZED
         );
     }
+    let refused = logs.of("a sign-in failed");
+    let usernames: Vec<_> = refused
+        .iter()
+        .map(|line| {
+            assert!(line.starts_with(" WARN"), "{line}");
+            assert!(
+                line.contains("provider=local")
+                    && line.ends_with("reason=\"wrong username or password\""),
+                "{line}"
+            );
+            line.split("username=")
+                .nth(1)
+                .unwrap()
+                .split(" reason=")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        usernames,
+        ["\"adam\"", "\"nobody\"", "\"Not A Handle\"", "\"Adam\""]
+    );
+    assert!(
+        !logs.lines().join("\n").contains("horse"),
+        "{:#?}",
+        logs.lines()
+    );
 }
 
 async fn fastest_refusal(corral: &Corral, username: &str) -> Duration {
@@ -167,6 +195,7 @@ async fn admins_create_list_and_reset_accounts(pool: Pool) {
     )
     .await;
     let mut root = corral.signed_in("root").await;
+    let logs = Logs::capture();
     let created = root
         .post(
             "/auth/local/accounts",
@@ -219,6 +248,19 @@ async fn admins_create_list_and_reset_accounts(pool: Pool) {
             .await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{absent}");
     }
+    assert!(
+        logs.one("created a local account")
+            .ends_with("created a local account admin=root username=eve role=Member")
+    );
+    assert!(
+        logs.one("reset a local account's password")
+            .ends_with("reset a local account's password admin=root username=eve")
+    );
+    assert!(
+        !logs.lines().join("\n").contains("eve's"),
+        "{:#?}",
+        logs.lines()
+    );
 
     let accounts = root.get("/auth/local/accounts").await;
     assert!(!accounts.text().contains("argon2"), "{}", accounts.text());
@@ -299,8 +341,17 @@ async fn deleting_an_account_deletes_its_user_and_frees_the_username(pool: Pool)
     let created = adam.post("/api/sandboxes", json!({ "name": "main" })).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
 
+    let logs = Logs::capture();
     let deleted = root.call("DELETE", "/auth/local/accounts/adam", None).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert!(
+        logs.one("deleted a local account")
+            .ends_with("deleted a local account admin=root username=adam")
+    );
+    assert!(
+        logs.one("deleted a user")
+            .ends_with("deleted a user user=adam by=root")
+    );
     assert_eq!(adam.get("/api/me").await.status, StatusCode::FORBIDDEN);
     assert_eq!(root.get("/api/admin/sandboxes").await.json(), json!([]));
     let users = root.get("/api/admin/users").await.json();
@@ -440,8 +491,13 @@ async fn only_admins_manage_accounts(pool: Pool) {
 async fn a_user_changes_their_own_password(pool: Pool) {
     let corral = Corral::open(pool, &[("bob", Role::Member)]).await;
     let mut bob = corral.signed_in("bob").await;
+    let logs = Logs::capture();
     let changed = change_password(&mut bob, PASSWORD, TWELVE_CHARS).await;
     assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.text());
+    assert!(
+        logs.one("changed their own password")
+            .ends_with("changed their own password user=bob")
+    );
     let mut again = corral.browser();
     assert_eq!(
         log_in(&mut again, "bob", TWELVE_CHARS).await.status,
