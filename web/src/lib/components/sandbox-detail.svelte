@@ -22,7 +22,6 @@
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import RefreshStatus from '#lib/components/refresh-status.svelte';
 	import SandboxSetup from '#lib/components/sandbox-setup.svelte';
-	import SandboxSleep from '#lib/components/sandbox-sleep.svelte';
 	import SandboxStateBadge from '#lib/components/sandbox-state-badge.svelte';
 	import StateAnnouncer from '#lib/components/state-announcer.svelte';
 	import Timestamp from '#lib/components/timestamp.svelte';
@@ -306,7 +305,7 @@
 					</a>.
 					{current.deleteAt
 						? 'Connections are refused until you cancel the deletion.'
-						: 'Connecting wakes a sleeping sandbox.'}
+						: 'A sandbox runs until you put it to sleep or delete it; connecting wakes a sleeping one.'}
 				</Card.Description>
 			</Card.Header>
 			<Card.Content class="grid grid-cols-1 gap-4">
@@ -318,8 +317,8 @@
 					<code class="font-mono text-xs">ssh {hostAlias(current)}</code> is enough.
 					<a class="underline underline-offset-4" href="https://herdr.dev/">Herdr</a>, the app for
 					coding agents, shows the agents running in this sandbox once you add it with the Herdr
-					command. Herdr staying connected does not keep the sandbox awake, and opening a terminal
-					in it wakes it. Connecting on a terminal to a name you have no sandbox by opens an
+					command. Herdr reconnecting does not wake a sandbox you put to sleep, and opening a
+					terminal in it does. Connecting on a terminal to a name you have no sandbox by opens an
 					installer that makes it.
 				</p>
 			</Card.Content>
@@ -360,10 +359,6 @@
 					Retry
 				</Button>
 			</p>
-		{/if}
-
-		{#if presentation.manageable && !current.deleteAt}
-			<SandboxSleep sandbox={current} onchanged={() => sandbox.reload()} />
 		{/if}
 
 		<SandboxSetup sandbox={name} onchanged={() => sandbox.reload()} />

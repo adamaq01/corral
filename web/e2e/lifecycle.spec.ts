@@ -45,9 +45,15 @@ test('the sandbox page and the list keep up with a power action while it runs an
 	const badge = (scope: Page | ReturnType<Page['getByRole']>, state: string) =>
 		scope.getByText(state, { exact: true });
 
-	await test.step('the sandbox page shows a sleep done before its answer arrives', async () => {
+	await test.step('the sandbox page has no Sleep card and shows a sleep done before its answer arrives', async () => {
 		await page.goto('/sandboxes/main');
 		await expect(badge(page, 'Running')).toBeVisible({ timeout: 90_000 });
+		await expect(page.locator('[data-slot="card-title"]', { hasText: /^Sleep$/ })).toHaveCount(0);
+		await expect(
+			page.getByText(
+				'A sandbox runs until you put it to sleep or delete it; connecting wakes a sleeping one.'
+			)
+		).toBeVisible();
 		const release = await holdAnswers(page, '/api/sandboxes/main/stop');
 		await page.getByRole('button', { name: 'Sleep' }).click();
 		await expect(page.getByRole('button', { name: 'Going to sleep…' })).toBeVisible();

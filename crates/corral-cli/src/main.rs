@@ -77,30 +77,15 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
         Command::Restart => {
             expect(corral.post("/api/sandbox/restart", &json!({}))?, 202)?;
             Ok(format!(
-                "Corral accepted the restart of {name}. This session ends as the sandbox stops; \
-                 connect again in a moment."
+                "Corral accepted the restart of {name}. This session ends as the sandbox \
+                 restarts; connect again in a moment."
             ))
         }
-        Command::Stop => {
-            expect(corral.post("/api/sandbox/stop", &json!({}))?, 202)?;
+        Command::Sleep => {
+            expect(corral.post("/api/sandbox/sleep", &json!({}))?, 202)?;
             Ok(format!(
-                "Corral accepted the stop of {name}. This session ends as the sandbox goes to \
-                 sleep; connecting again wakes it."
+                "{name} goes to sleep now, which ends this session. Connecting again wakes it."
             ))
-        }
-        Command::KeepAwake(time) => {
-            let for_secs = time.map(|time| time.as_secs());
-            let reply = expect(
-                corral.post("/api/sandbox/keep-awake", &json!({ "forSecs": for_secs }))?,
-                200,
-            )?;
-            Ok(match reply["idle"]["keepAwakeUntil"].as_str() {
-                Some(until) => format!("{name} stays awake until {until}, with or without work."),
-                None => format!(
-                    "{name} sleeps again after {} with no work.",
-                    idle_timeout(&reply)
-                ),
-            })
         }
         Command::Delete(None) => Err(format!(
             "corral delete puts {name} to sleep now and deletes it, with everything in its home, \
@@ -121,19 +106,6 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
             ))
         }
         Command::Help | Command::FirstStart(_) | Command::AgentsApply => Ok(USAGE.to_owned()),
-    }
-}
-
-/// The sandbox's idle timeout, as `30 min` or `2 h`.
-fn idle_timeout(sandbox: &Value) -> String {
-    let Some(secs) = sandbox["idle"]["timeoutSecs"].as_u64() else {
-        return "its idle timeout".to_owned();
-    };
-    let minutes = secs / 60;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => format!("{minutes} min"),
-        (hours, 0) => format!("{hours} h"),
-        (hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 
@@ -170,16 +142,6 @@ fn status(sandbox: &Value, repository: Option<&Repository>) -> String {
     }
     lines.push(line("Image", field(&sandbox["image"])));
     lines.push(line("Size", field(&sandbox["size"])));
-    lines.push(line(
-        "Sleeps",
-        format!("after {} with no work", idle_timeout(sandbox)),
-    ));
-    if let Some(until) = sandbox["idle"]["keepAwakeUntil"].as_str() {
-        lines.push(line(
-            "Awake",
-            format!("until {until}, with or without work"),
-        ));
-    }
     if let Some(at) = sandbox["deleteAt"].as_str() {
         lines.push(line(
             "Deletes",
@@ -259,15 +221,22 @@ mod tests {
     }
 
     #[test]
-    fn restart_and_stop_say_the_session_ends() {
-        for (command, path) in [
-            (Command::Restart, "/api/sandbox/restart"),
-            (Command::Stop, "/api/sandbox/stop"),
+    fn restart_and_sleep_say_the_session_ends() {
+        for (command, path, said) in [
+            (
+                Command::Restart,
+                "/api/sandbox/restart",
+                "Corral accepted the restart of main. This session ends as the sandbox restarts; \
+                 connect again in a moment.",
+            ),
+            (
+                Command::Sleep,
+                "/api/sandbox/sleep",
+                "main goes to sleep now, which ends this session. Connecting again wakes it.",
+            ),
         ] {
             let (outcome, calls) = ran(&command, &Fake::answering(202, Value::Null));
-            let said = outcome.unwrap();
-            assert!(said.starts_with("Corral accepted the"), "{said}");
-            assert!(said.contains("This session ends"), "{said}");
+            assert_eq!(outcome.unwrap(), said);
             assert_eq!(calls, [format!("POST {path} {{}}")]);
         }
     }
@@ -279,14 +248,11 @@ mod tests {
             "state": "running",
             "image": "ubuntu",
             "size": "small",
-            "idle": {"timeoutSecs": 5400, "keepAwakeUntil": "2026-11-25T18:00:00Z"},
         });
         let (outcome, calls) = ran(&Command::Status, &Fake::answering(200, sandbox));
         assert_eq!(
             outcome.unwrap(),
-            "Sandbox     main.adam\nState       running\nImage       ubuntu\nSize        small\n\
-             Sleeps      after 1 h 30 min with no work\n\
-             Awake       until 2026-11-25T18:00:00Z, with or without work"
+            "Sandbox     main.adam\nState       running\nImage       ubuntu\nSize        small"
         );
         assert_eq!(calls, ["GET /api/sandbox"]);
     }
@@ -298,7 +264,6 @@ mod tests {
             "state": "running",
             "image": "ubuntu",
             "size": "small",
-            "idle": {"timeoutSecs": 1800},
         });
         for (branch, line) in [
             (
@@ -320,30 +285,10 @@ mod tests {
                 outcome.unwrap(),
                 format!(
                     "Sandbox     main.adam\nState       running\n{line}\nImage       ubuntu\n\
-                     Size        small\nSleeps      after 30 min with no work"
+                     Size        small"
                 )
             );
         }
-    }
-
-    #[test]
-    fn keep_awake_says_until_when_or_after_how_long_it_sleeps_again() {
-        let kept = json!({"idle": {"timeoutSecs": 1800, "keepAwakeUntil": "2026-11-25T18:00:00Z"}});
-        let four_hours = Command::KeepAwake(Some(std::time::Duration::from_hours(4)));
-        let (outcome, calls) = ran(&four_hours, &Fake::answering(200, kept));
-        assert_eq!(
-            outcome.unwrap(),
-            "main stays awake until 2026-11-25T18:00:00Z, with or without work."
-        );
-        assert_eq!(calls, [r#"POST /api/sandbox/keep-awake {"forSecs":14400}"#]);
-
-        let off = json!({"idle": {"timeoutSecs": 1800, "keepAwakeUntil": null}});
-        let (outcome, calls) = ran(&Command::KeepAwake(None), &Fake::answering(200, off));
-        assert_eq!(
-            outcome.unwrap(),
-            "main sleeps again after 30 min with no work."
-        );
-        assert_eq!(calls, [r#"POST /api/sandbox/keep-awake {"forSecs":null}"#]);
     }
 
     #[test]
@@ -386,7 +331,7 @@ mod tests {
         let off = Fake::answering(403, json!({"error": "deleting from inside is off"}));
         let (outcome, _) = ran(&Command::Delete(Some("main".to_owned())), &off);
         assert_eq!(outcome, Err("deleting from inside is off".to_owned()));
-        let (outcome, _) = ran(&Command::Stop, &Fake::answering(502, Value::Null));
+        let (outcome, _) = ran(&Command::Sleep, &Fake::answering(502, Value::Null));
         assert_eq!(outcome, Err("Corral answered 502".to_owned()));
     }
 }

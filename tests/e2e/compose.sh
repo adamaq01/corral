@@ -487,11 +487,11 @@ if [[ "$part" == all ]]; then
   expect "ssh after corral restart" "sandbox $token-main" "$(as adam main.adam 'echo "$(id -un) $E2E_TOKEN"')"
   ok "corral restart inside main was accepted, and main came back (${waited}s)"
 
-  out=$(as adam main.adam 'corral stop' 2>&1 || true)
-  [[ "$out" == "Corral accepted the stop of main."* ]] || fail "corral stop: $out"
+  out=$(as adam main.adam 'corral sleep' 2>&1 || true)
+  [[ "$out" == "main goes to sleep now"* ]] || fail "corral sleep: $out"
   until_state sleeping
-  expect "container after corral stop" exited "$(docker inspect --format '{{.State.Status}}' "$adam_container")"
-  ok "corral stop inside main was accepted, and main went to sleep"
+  expect "container after corral sleep" exited "$(docker inspect --format '{{.State.Status}}' "$adam_container")"
+  ok "corral sleep inside main was accepted, and main went to sleep"
 
   out=$(as adam main.adam 'corral delete 2>&1; echo "exit $?"')
   [[ "$out" == *"To go ahead, run: corral delete --confirm main"*"exit 1" ]] || fail "corral delete: $out"

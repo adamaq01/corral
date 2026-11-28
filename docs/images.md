@@ -23,7 +23,7 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
   gate's key for that connection alone allowed and a host key the overlay ships, which the gate
   does not check since it reached the sandbox through the engine. Nothing in a sandbox listens
   for SSH.
-- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `restart`, `stop`,
+- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `restart`, `sleep`,
   `delete --confirm`).
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
   `ps` still has them.

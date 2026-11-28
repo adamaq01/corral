@@ -8,7 +8,7 @@ import type {
 	SetupEntry,
 	SshKey
 } from '../src/lib/api/generated/index.js';
-import { expect, test, idle } from './fixtures';
+import { expect, test } from './fixtures';
 import { inEveryView } from './views';
 
 const catalog: Catalog = {
@@ -40,7 +40,6 @@ function sandbox(
 		ssh: { username: `${name}.bob`, host: 'corral.example.lan', port: 48291 },
 		createdAt: '2026-11-02T09:30:00Z',
 		staleSetup: false,
-		idle,
 		deleteAt: null,
 		repository: null,
 		...status,

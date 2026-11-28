@@ -205,7 +205,6 @@ async fn upgrades_keeping_every_credential(databases: Databases) {
         ),
         Timeouts {
             wake_deadline: Duration::from_secs(1),
-            idle: corral_core::fakes::IDLE,
         },
     );
     for sandbox in &theirs {

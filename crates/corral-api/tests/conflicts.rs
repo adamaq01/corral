@@ -47,7 +47,6 @@ async fn app(databases: &Databases) -> Router {
         settings.clone(),
         Timeouts {
             wake_deadline: Duration::from_secs(1),
-            idle: corral_core::fakes::IDLE,
         },
     );
     let api = Api {

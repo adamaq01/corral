@@ -4,9 +4,9 @@ use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::dto::{
     AllowanceChange, CatalogChangeDto, CatalogDto, CatalogSettings, ConfirmDeletion,
-    DeleteFromInside, IdleTimeoutChange, KeepAwake, KeyDto, LimitsChangeDto, LimitsSettings, Me,
-    NewKey, OwnedSandbox, RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, SandboxDto,
-    ScheduledDeletion, UserDto, Wake,
+    DeleteFromInside, KeyDto, LimitsChangeDto, LimitsSettings, Me, NewKey, OwnedSandbox,
+    RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, SandboxDto, ScheduledDeletion,
+    UserDto, Wake,
 };
 use crate::error::ErrorBody;
 use crate::provider::ProviderListing;
@@ -40,8 +40,6 @@ impl TypeScript {
             .add::<SandboxDto>()
             .add::<SandboxStatus>()
             .add::<Wake>()
-            .add::<IdleTimeoutChange>()
-            .add::<KeepAwake>()
             .add::<ConfirmDeletion>()
             .add::<ScheduledDeletion>()
             .add::<DeleteFromInside>()

@@ -8,10 +8,10 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use corral_core::app::CallingSandbox;
 
-use crate::dto::{ConfirmDeletion, KeepAwakeFor, SandboxDto, ScheduledDeletion};
+use crate::dto::{ConfirmDeletion, SandboxDto, ScheduledDeletion};
 use crate::error::ApiError;
 use crate::extract::JsonBody;
 use crate::state::{AppState, shared};
@@ -20,9 +20,9 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/sandbox", get(show))
         .route("/api/sandbox/restart", post(restart))
-        .route("/api/sandbox/stop", post(stop))
+        .route("/api/sandbox/sleep", post(sleep))
+        .route("/api/sandbox/stop", post(sleep))
         .route("/api/sandbox/delete", post(delete))
-        .route("/api/sandbox/keep-awake", post(keep_awake))
 }
 
 /// The sandbox whose current token the request carries as `Authorization: Bearer <token>`.
@@ -72,17 +72,17 @@ async fn restart(
     })
 }
 
-async fn stop(
+async fn sleep(
     CurrentSandbox(calling): CurrentSandbox,
     State(state): State<AppState>,
 ) -> StatusCode {
     let sandbox = calling.name().to_string();
-    accept("stop", sandbox, async move {
+    accept("sleep", sandbox, async move {
         state.sandboxes.stop(calling.owner(), calling.name()).await
     })
 }
 
-/// Schedules the deletion, then stops the sandbox at once, as an accepted stop.
+/// Schedules the deletion, then puts the sandbox to sleep at once, as an accepted sleep.
 async fn delete(
     CurrentSandbox(calling): CurrentSandbox,
     State(state): State<AppState>,
@@ -93,29 +93,10 @@ async fn delete(
         .schedule_deletion(&calling, &confirm, Utc::now())
         .await?;
     let sandbox = calling.name().to_string();
-    let status = accept("stop before a deletion", sandbox, async move {
+    let status = accept("sleep before a deletion", sandbox, async move {
         state.sandboxes.stop(calling.owner(), calling.name()).await
     });
     Ok((status, Json(ScheduledDeletion { delete_at })))
-}
-
-async fn keep_awake(
-    CurrentSandbox(calling): CurrentSandbox,
-    State(state): State<AppState>,
-    JsonBody(KeepAwakeFor { for_secs }): JsonBody<KeepAwakeFor>,
-) -> Result<Json<SandboxDto>, ApiError> {
-    let until = for_secs
-        .map(|secs| {
-            let secs = i64::try_from(secs).unwrap_or(i64::MAX);
-            TimeDelta::try_seconds(secs).map(|ahead| Utc::now() + ahead)
-        })
-        .map(|until| until.ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "too far ahead")))
-        .transpose()?;
-    let view = state
-        .sandboxes
-        .keep_awake(calling.owner(), calling.name(), until)
-        .await?;
-    Ok(Json(SandboxDto::new(view, &state.ssh)))
 }
 
 /// Runs `action` on its own: it ends the session that asked for it, whose connection may close

@@ -130,36 +130,9 @@ value: string | null, };
 
 export type Handle = string;
 
-/**
- * How long a sandbox stays awake without work, and within what its owner may choose.
- */
-export type Idle = {
-/**
- * Its idle timeout: its owner's choice within the maximum, or the default.
- */
-timeoutSecs: number,
-/**
- * Whether its owner chose the timeout.
- */
-chosen: boolean, defaultTimeoutSecs: number, minTimeoutSecs: number, maxTimeoutSecs: number,
-/**
- * Until when it stays awake with or without work, if its owner asked.
- */
-keepAwakeUntil: string | null, maxKeepAwakeSecs: number, };
-
-/**
- * An owner's idle timeout, or `null` for the default.
- */
-export type IdleTimeoutChange = { timeoutSecs: number | null, };
-
 export type ImageKey = string;
 
 export type ImageSetting = { source: Source, key: ImageKey, label: string, reference: string, description: string, enabled: boolean, };
-
-/**
- * Keeps a sandbox awake until a time, or with `null` no longer.
- */
-export type KeepAwake = { until: string | null, };
 
 /**
  * The database part of the limits; `null` leaves the built-in default.
@@ -263,7 +236,7 @@ staleSetup: boolean,
 /**
  * When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
  */
-deleteAt: string | null, idle: Idle,
+deleteAt: string | null,
 /**
  * What its first start clones into its home.
  */
@@ -345,7 +318,7 @@ staleSetup: boolean,
 /**
  * When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
  */
-deleteAt: string | null, idle: Idle,
+deleteAt: string | null,
 /**
  * What its first start clones into its home.
  */

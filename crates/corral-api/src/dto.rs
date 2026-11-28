@@ -5,9 +5,9 @@ use corral_core::app::{
     SizePreset, Source, UserDefaults,
 };
 use corral_core::domain::{
-    Allocation, Handle, IdleLimits, ImageKey, MIN_IDLE_TIMEOUT, PictureUrl, Repository, Resources,
-    Role, Sandbox, SandboxName, SandboxStatus, SizeKey, SshKey, SshUsername, User, UserStatus,
-    bytes, cpu_millis, format_bytes, format_cpu,
+    Allocation, Handle, ImageKey, PictureUrl, Repository, Resources, Role, SandboxName,
+    SandboxStatus, SizeKey, SshKey, SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes,
+    format_cpu,
 };
 use corral_core::ports::{EngineEvent, EventKind, Fact};
 use corral_core::{Error, Result};
@@ -143,7 +143,6 @@ pub(crate) struct SandboxDto {
     stale_setup: bool,
     /// When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
     delete_at: Option<DateTime<Utc>>,
-    idle: Idle,
     /// What its first start clones into its home.
     repository: Option<Repository>,
 }
@@ -156,9 +155,7 @@ impl SandboxDto {
             is_default,
             status,
             stale_setup,
-            idle,
         } = view;
-        let idle = Idle::of(&sandbox, &idle);
         Self {
             ssh: SandboxSsh {
                 username: SshUsername {
@@ -175,7 +172,6 @@ impl SandboxDto {
             created_at: sandbox.created_at,
             stale_setup,
             delete_at: sandbox.delete_at,
-            idle,
             repository: sandbox.repository,
         }
     }
@@ -285,63 +281,6 @@ impl From<EngineEvent> for EngineEventDto {
 #[derive(Serialize, TS)]
 pub(crate) struct Wake {
     pub ready: bool,
-}
-
-/// How long a sandbox stays awake without work, and within what its owner may choose.
-#[derive(Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Idle {
-    /// Its idle timeout: its owner's choice within the maximum, or the default.
-    #[ts(type = "number")]
-    timeout_secs: u64,
-    /// Whether its owner chose the timeout.
-    chosen: bool,
-    #[ts(type = "number")]
-    default_timeout_secs: u64,
-    #[ts(type = "number")]
-    min_timeout_secs: u64,
-    #[ts(type = "number")]
-    max_timeout_secs: u64,
-    /// Until when it stays awake with or without work, if its owner asked.
-    keep_awake_until: Option<DateTime<Utc>>,
-    #[ts(type = "number")]
-    max_keep_awake_secs: u64,
-}
-
-impl Idle {
-    fn of(sandbox: &Sandbox, limits: &IdleLimits) -> Self {
-        Self {
-            timeout_secs: limits.timeout_of(sandbox).as_secs(),
-            chosen: sandbox.idle_timeout.is_some(),
-            default_timeout_secs: limits.default_timeout.as_secs(),
-            min_timeout_secs: MIN_IDLE_TIMEOUT.as_secs(),
-            max_timeout_secs: limits.max_timeout.as_secs(),
-            keep_awake_until: sandbox.keep_awake_until,
-            max_keep_awake_secs: limits.max_keep_awake.as_secs(),
-        }
-    }
-}
-
-/// An owner's idle timeout, or `null` for the default.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct IdleTimeoutChange {
-    #[ts(type = "number | null")]
-    pub timeout_secs: Option<u64>,
-}
-
-/// Keeps a sandbox awake until a time, or with `null` no longer.
-#[derive(Deserialize, TS)]
-pub(crate) struct KeepAwake {
-    pub until: Option<DateTime<Utc>>,
-}
-
-/// `corral keep-awake` inside a sandbox: for so many seconds from now, or with `null` no longer.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct KeepAwakeFor {
-    #[ts(type = "number | null")]
-    pub for_secs: Option<u64>,
 }
 
 /// What `corral delete` sends: the sandbox's name, typed to confirm.

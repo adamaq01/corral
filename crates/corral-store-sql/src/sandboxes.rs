@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use corral_core::domain::{
@@ -17,7 +15,7 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "select id, owner, name, image, size, created_at, started_at, setup_changed_at, \
-             delete_at, idle_timeout_secs, keep_awake_until, repository_url, repository_branch \
+             delete_at, repository_url, repository_branch \
              from sandboxes ",
             $rest
         )
@@ -35,8 +33,6 @@ struct SandboxRow {
     started_at: Option<DateTime<Utc>>,
     setup_changed_at: Option<DateTime<Utc>>,
     delete_at: Option<DateTime<Utc>>,
-    idle_timeout_secs: Option<i64>,
-    keep_awake_until: Option<DateTime<Utc>>,
     repository_url: Option<String>,
     repository_branch: Option<String>,
 }
@@ -55,12 +51,6 @@ impl TryFrom<SandboxRow> for Sandbox {
             started_at: row.started_at,
             setup_changed_at: row.setup_changed_at,
             delete_at: row.delete_at,
-            idle_timeout: row
-                .idle_timeout_secs
-                .map(|secs| u64::try_from(secs).map(Duration::from_secs))
-                .transpose()
-                .map_err(|err| Error::internal("stored idle timeout", err))?,
-            keep_awake_until: row.keep_awake_until,
             repository: row
                 .repository_url
                 .map(|url| {
@@ -284,38 +274,6 @@ impl SandboxRepo for Store {
         })
         .map_err(db_error)?;
         rows.into_iter().map(Sandbox::try_from).collect()
-    }
-
-    async fn set_idle_timeout(&self, id: &SandboxId, timeout: Option<Duration>) -> Result<()> {
-        let secs = timeout
-            .map(|timeout| i64::try_from(timeout.as_secs()))
-            .transpose()
-            .map_err(|err| Error::Invalid(format!("an idle timeout that long: {err}")))?;
-        on_pool!(self.pool, |pool| {
-            sqlx::query("update sandboxes set idle_timeout_secs = $2 where id = $1")
-                .bind(&id.0)
-                .bind(secs)
-                .execute(pool)
-                .await
-                .map(drop)
-        })
-        .map_err(db_error)
-    }
-
-    async fn set_keep_awake_until(
-        &self,
-        id: &SandboxId,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<()> {
-        on_pool!(self.pool, |pool| {
-            sqlx::query("update sandboxes set keep_awake_until = $2 where id = $1")
-                .bind(&id.0)
-                .bind(until)
-                .execute(pool)
-                .await
-                .map(drop)
-        })
-        .map_err(db_error)
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

@@ -5,7 +5,7 @@ import type {
 	Sandbox,
 	SetupEntry
 } from '../src/lib/api/generated/index.js';
-import { expect, test, idle } from './fixtures';
+import { expect, test } from './fixtures';
 
 test.use({ role: 'member' });
 
@@ -40,7 +40,6 @@ const main: Sandbox = {
 	ssh: { username: 'main.bob', host: 'corral.example.lan', port: 48291 },
 	createdAt: setAt,
 	staleSetup: false,
-	idle,
 	deleteAt: null,
 	repository: null,
 	state: 'running'

@@ -85,7 +85,7 @@ Open `base_url` in a browser and sign in with the admin account from step 6. The
    ```
 
 The sandbox's page also shows the Herdr command (`hc machine add ...`) and an `~/.ssh/config`
-block, and wakes, stops, restarts or deletes the sandbox.
+block, and wakes, puts to sleep, restarts or deletes the sandbox.
 
 - `ssh -p 48291 <name>@<public_host>` opens the default sandbox: the first one created, or the
   one set with **Make default** on its page.
@@ -139,20 +139,12 @@ block, and wakes, stops, restarts or deletes the sandbox.
   homes, keys, setup and local account. The username is free again afterwards, and a new
   account with it starts empty. A deletion that fails part way leaves the user with status
   Deleting, unable to log in, and deleting them again finishes it.
-- A sandbox sleeps (its container stops) after 30 minutes with no work, and wakes on the next SSH
-  login. Work is what a person does through SSH (typing, commands, file transfers, forwarded
-  traffic) or the sandbox's own processor and network use, which it reports to Corral every
-  minute: an agent answering or running tools is at work, one waiting at its prompt is not. An open
-  but untouched connection does not keep a sandbox awake, and neither does Herdr: while the sandbox
-  sleeps, the gate answers Herdr for it, so Herdr shows the sandbox connected with no terminals,
-  and the first terminal opened there wakes it. Sleep keeps the container, so its files survive
-  until the sandbox is deleted, and ends its programs.
-- Each sandbox's page sets how long it stays awake with no work, up to `max_timeout_secs`, and
-  keeps it awake for a while (an hour, four, until tomorrow morning) whatever it does. `[idle]` in
-  `config.toml` sets the default timeout, those limits, and what counts as busy
-  (`busy_cpu_percent` of one core, `busy_network_bytes_per_sec`). A sandbox that reports nothing,
-  such as one started before an upgrade to this version, stays awake until it is restarted, and
-  Corral logs that it does.
+- A sandbox sleeps when you put it to sleep (**Sleep** on its page, or `corral sleep` inside it)
+  or when `corral delete` schedules its deletion, and wakes on the next SSH login. Corral never
+  puts a sandbox to sleep on its own. While it sleeps, the gate answers Herdr for it, so Herdr
+  shows the sandbox connected with no terminals: Herdr reconnecting does not wake it, and the
+  first terminal opened there does. Sleep keeps the container, so its files survive until the
+  sandbox is deleted, and ends its programs.
 
 ### Presets
 
@@ -202,13 +194,11 @@ it. [docs/images.md](../../docs/images.md) has what each start does.
 The `corral` command acts on the sandbox it runs in:
 
 - `corral status` shows the sandbox and its state.
-- `corral restart` and `corral stop` restart or stop it. Corral accepts the request and does it
-  next, so the session that asked ends as the sandbox stops.
-- `corral keep-awake 4h` keeps it awake for that long (`30m`, `4h`, `2d`), with or without work,
-  and `corral keep-awake off` lets it sleep once idle again.
-- `corral delete --confirm <sandbox>` stops the sandbox at once and deletes it, with its home, 10
-  minutes later. It is refused until you turn it on in your **Account**. Until the deletion, the
-  sandbox stays stopped and its page offers **Cancel deletion**.
+- `corral restart` restarts it, and `corral sleep` puts it to sleep. Corral accepts the request
+  and does it next, so the session that asked ends as the sandbox restarts or goes to sleep.
+- `corral delete --confirm <sandbox>` puts the sandbox to sleep at once and deletes it, with its
+  home, 10 minutes later. It is refused until you turn it on in your **Account**. Until the
+  deletion, the sandbox stays asleep and its page offers **Cancel deletion**.
 
 At every start Corral writes `~/.config/corral/sandbox.json`, readable only by the sandbox user,
 with a token that works for that sandbox alone while it runs. The command calls Corral's API at

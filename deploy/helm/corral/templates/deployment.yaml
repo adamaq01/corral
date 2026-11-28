@@ -7,7 +7,7 @@ metadata:
     {{- include "corral.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
 spec:
-  # One server owns the idle sweep, and SQLite lives on a ReadWriteOnce volume.
+  # One server owns the deletion sweep, and SQLite lives on a ReadWriteOnce volume.
   replicas: 1
   strategy:
     type: Recreate

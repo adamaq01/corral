@@ -507,40 +507,6 @@
     "keepOnUninstall": {
       "type": "boolean"
     },
-    "idle": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "timeoutSecs": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "maxTimeoutSecs": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "maxKeepAwakeSecs": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "checkIntervalSecs": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "reportIntervalSecs": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "busyCpuPercent": {
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "busyNetworkBytesPerSec": {
-          "type": "integer",
-          "minimum": 0
-        }
-      }
-    },
     "limits": {
       "type": "object",
       "additionalProperties": false,

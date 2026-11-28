@@ -139,7 +139,7 @@ tests:
 
   - it: writes catalog sizes with the server's key names and integers for every count
     set:
-      idle.timeoutSecs: 600
+      ssh.wakeDeadlineSecs: 30
       limits.maxRunning: 10
       catalog.sizes:
         - key: big
@@ -155,7 +155,7 @@ tests:
           pattern: '\[\[catalog\.sizes\]\]\s+cpu_limit = "4"\s+cpu_request = "1"\s+home_size = "30Gi"\s+key = "big"\s+label = "Big"\s+memory_limit = "8Gi"\s+memory_request = "2Gi"'
       - matchRegex:
           path: data["config.toml"]
-          pattern: 'timeout_secs = 600\n'
+          pattern: 'wake_deadline_secs = 30\n'
       - matchRegex:
           path: data["config.toml"]
           pattern: 'max_running = 10\n'

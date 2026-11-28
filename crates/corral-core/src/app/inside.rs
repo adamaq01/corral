@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(
             holder(&w, &woken).await,
             None,
-            "an idle sleep, which only the engine sees, leaves it unusable"
+            "a sleep the engine did on its own, which only the engine sees, leaves it unusable"
         );
         w.sandboxes.wake(&adam, &main.name).await.unwrap();
         let (current, _) = issued(&w, &main.id);

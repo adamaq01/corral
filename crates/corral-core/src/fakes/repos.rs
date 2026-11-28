@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -297,24 +296,6 @@ impl SandboxRepo for MemorySandboxRepo {
             |s| s.delete_at.is_some_and(|at| at <= now),
             |s| s.created_at,
         ))
-    }
-
-    async fn set_idle_timeout(&self, id: &SandboxId, timeout: Option<Duration>) -> Result<()> {
-        if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
-            sandbox.idle_timeout = timeout;
-        }
-        Ok(())
-    }
-
-    async fn set_keep_awake_until(
-        &self,
-        id: &SandboxId,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<()> {
-        if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
-            sandbox.keep_awake_until = until;
-        }
-        Ok(())
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

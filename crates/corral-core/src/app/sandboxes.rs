@@ -3,16 +3,15 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
 use tracing::{debug, info};
 use ts_rs::TS;
 
 use super::{Catalog, ImageOption, Settings, Setup, SizePreset};
 use crate::domain::{
-    Admin, EntryId, Handle, IdleLimits, ImageKey, ImageReference, Repository, Sandbox,
-    SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken, SizeKey,
-    User, UserId,
+    Admin, EntryId, Handle, ImageKey, ImageReference, Repository, Sandbox, SandboxDefaults,
+    SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken, SizeKey, User, UserId,
 };
 use crate::ports::{
     ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, UserRepo,
@@ -22,7 +21,6 @@ use crate::{Error, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
     pub wake_deadline: Duration,
-    pub idle: IdleLimits,
 }
 
 /// Without an image or a size, the owner's default. An image reference names an image of the
@@ -53,8 +51,6 @@ pub struct SandboxView {
     pub status: SandboxStatus,
     /// Runs without the latest change to its setup, which a restart applies.
     pub stale_setup: bool,
-    /// What its idle timeout and keep-awake are within.
-    pub idle: IdleLimits,
 }
 
 /// A sandbox with what its engine reports about how it runs.
@@ -207,8 +203,6 @@ impl Sandboxes {
             started_at: None,
             setup_changed_at: None,
             delete_at: None,
-            idle_timeout: None,
-            keep_awake_until: None,
             repository: request.repository,
         };
         self.repo
@@ -369,45 +363,6 @@ impl Sandboxes {
         self.engine.stop(&sandbox.id).await
     }
 
-    /// Sets how long the sandbox stays awake without work, or with `None` gives it the default.
-    pub async fn set_idle_timeout(
-        &self,
-        owner: &User,
-        name: &SandboxName,
-        timeout: Option<Duration>,
-    ) -> Result<SandboxView> {
-        let checked = async {
-            if let Some(timeout) = timeout {
-                self.timeouts.idle.check_timeout(timeout)?;
-            }
-            self.find(owner, name).await
-        };
-        let sandbox = checked
-            .await
-            .inspect_err(refused("set_idle_timeout", owner))?;
-        self.repo.set_idle_timeout(&sandbox.id, timeout).await?;
-        self.get(owner, name).await
-    }
-
-    /// Keeps the sandbox awake until `until` whether or not it is at work, or with `None` lets it
-    /// sleep once idle again.
-    pub async fn keep_awake(
-        &self,
-        owner: &User,
-        name: &SandboxName,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<SandboxView> {
-        let checked = async {
-            if let Some(until) = until {
-                self.timeouts.idle.check_keep_awake(until, Utc::now())?;
-            }
-            self.find(owner, name).await
-        };
-        let sandbox = checked.await.inspect_err(refused("keep_awake", owner))?;
-        self.repo.set_keep_awake_until(&sandbox.id, until).await?;
-        self.get(owner, name).await
-    }
-
     /// What a client adapter of the front door kept for the sandbox, such as what it answers for
     /// the sandbox while it sleeps.
     pub async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {
@@ -562,7 +517,6 @@ impl Sandboxes {
             is_default,
             status,
             stale_setup,
-            idle: self.timeouts.idle,
         }
     }
 }
@@ -1203,7 +1157,6 @@ mod tests {
                     is_default: true,
                     status: SandboxStatus::Running,
                     stale_setup: false,
-                    idle: crate::fakes::IDLE,
                 },
                 SandboxView {
                     sandbox: dev.clone(),
@@ -1211,7 +1164,6 @@ mod tests {
                     is_default: false,
                     status: SandboxStatus::Sleeping,
                     stale_setup: false,
-                    idle: crate::fakes::IDLE,
                 },
             ]
         );
@@ -1422,66 +1374,6 @@ mod tests {
                 Err(Error::NotFound(_))
             ));
         }
-    }
-
-    #[tokio::test]
-    async fn an_owner_sets_the_idle_timeout_and_keeps_a_sandbox_awake_within_the_limits() {
-        let w = World::new();
-        let adam = w.member("adam").await;
-        let eve = w.member("eve").await;
-        let main = w.sandbox(&adam, "main").await;
-        let hour = Duration::from_hours(1);
-
-        let view = w
-            .sandboxes
-            .set_idle_timeout(&adam, &main.name, Some(hour))
-            .await
-            .unwrap();
-        assert_eq!(view.sandbox.idle_timeout, Some(hour));
-        assert_eq!(view.idle.timeout_of(&view.sandbox), hour);
-        let until = chrono::Utc::now() + chrono::TimeDelta::hours(4);
-        let view = w
-            .sandboxes
-            .keep_awake(&adam, &main.name, Some(until))
-            .await
-            .unwrap();
-        assert_eq!(view.sandbox.keep_awake_until, Some(until));
-
-        for refused in [Duration::from_secs(30), Duration::from_hours(5)] {
-            assert!(matches!(
-                w.sandboxes
-                    .set_idle_timeout(&adam, &main.name, Some(refused))
-                    .await,
-                Err(Error::Invalid(_))
-            ));
-        }
-        let too_far = chrono::Utc::now() + chrono::TimeDelta::hours(25);
-        assert!(matches!(
-            w.sandboxes
-                .keep_awake(&adam, &main.name, Some(too_far))
-                .await,
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            w.sandboxes.set_idle_timeout(&eve, &main.name, None).await,
-            Err(Error::NotFound(_))
-        ));
-
-        let view = w
-            .sandboxes
-            .set_idle_timeout(&adam, &main.name, None)
-            .await
-            .unwrap();
-        let view = w
-            .sandboxes
-            .keep_awake(&adam, &view.sandbox.name, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            (view.sandbox.idle_timeout, view.sandbox.keep_awake_until),
-            (None, None)
-        );
-        assert_eq!(view.idle.timeout_of(&view.sandbox), Duration::from_mins(30));
     }
 
     fn large() -> crate::domain::Resources {

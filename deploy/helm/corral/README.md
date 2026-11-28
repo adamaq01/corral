@@ -298,21 +298,14 @@ string, request body, or anything an SSH session carries.
 
 ## Operating it
 
-- A sandbox sleeps after `idle.timeoutSecs` with no work, and wakes on the next SSH login. Work
-  is what a person does through SSH (typing, commands, file transfers, traffic through a forward)
-  or the sandbox's own processor and network use, which it reports to Corral every
-  `idle.reportIntervalSecs`; a report is work past `idle.busyCpuPercent` of one core or
-  `idle.busyNetworkBytesPerSec`. An open but untouched connection, a forward with no traffic, and
-  Herdr staying connected do not keep it awake. While it sleeps the gate answers Herdr for it,
-  with no terminals, and the first terminal opened there wakes it.
-- Each sandbox's page sets its own idle timeout, up to `idle.maxTimeoutSecs`, and keeps it awake
-  up to `idle.maxKeepAwakeSecs` ahead; `corral keep-awake 4h` inside does the same. A sandbox
-  that reports nothing, such as one started before an upgrade to this version, stays awake until
-  it is restarted, and Corral logs that it does.
+- A sandbox sleeps when its member puts it to sleep (Sleep on its page, or `corral sleep` inside
+  it) or when `corral delete` schedules its deletion, and wakes on the next SSH login. Corral never
+  puts a sandbox to sleep on its own. While it sleeps the gate answers Herdr for it, with no
+  terminals: Herdr reconnecting does not wake it, and the first terminal opened there does.
 - A sandbox pod's init container runs as root, only the overlay's static `corral-init`, which
   writes the sandbox user's account files; the sandbox container runs as uid 1000. The sandbox
   namespace enforces the `baseline` Pod Security level, which allows both.
-- The `corral` command in a sandbox (`corral status`, `restart`, `stop`, `delete --confirm`)
+- The `corral` command in a sandbox (`corral status`, `restart`, `sleep`, `delete --confirm`)
   reaches Corral's API at its Service, `http://<release>.<namespace>.svc`, which the
   NetworkPolicy leaves open on the HTTP port.
 - Users can also name an image of their own once the admin allows it in Settings or

@@ -69,7 +69,6 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         settings.clone(),
         Timeouts {
             wake_deadline: Duration::from_secs(config.ssh.wake_deadline_secs),
-            idle: config.idle.limits(),
         },
     );
     let deletions = deletions::spawn(sandboxes.clone(), deletions::SWEEP_INTERVAL, shutdown);
