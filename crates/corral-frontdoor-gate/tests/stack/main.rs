@@ -61,8 +61,8 @@ async fn the_installer_makes_a_sandbox_of_a_whole_corral_and_opens_its_shell() {
     }
     pty.send(b"corral status; echo \"plain=$E2E_PLAIN token=${E2E_TOKEN:+set}\"\r");
     let screen = pty.until("plain=plain-value token=set").await;
-    assert!(screen.contains(&format!("Sandbox  {name}")), "{screen}");
-    assert!(screen.contains("State    running"), "{screen}");
+    assert!(screen.contains(&format!("Sandbox     {name}")), "{screen}");
+    assert!(screen.contains("State       running"), "{screen}");
     pty.send(b"exit\r");
     assert_eq!(pty.exited().await, 0);
 }

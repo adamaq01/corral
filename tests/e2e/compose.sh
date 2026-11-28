@@ -472,7 +472,7 @@ if [[ "$part" == all ]]; then
   }
 
   out=$(as adam main.adam 'corral status')
-  [[ "$out" == *"Sandbox  main.adam"*"State    running"* ]] || fail "corral status: $out"
+  [[ "$out" == *"Sandbox     main.adam"*"State       running"* ]] || fail "corral status: $out"
   ok "corral status inside main shows main.adam running"
 
   before=$(started_at)
