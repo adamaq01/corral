@@ -259,6 +259,7 @@ pub fn reach_service(
         },
         spec: Some(ServiceSpec {
             type_: Some("LoadBalancer".to_owned()),
+            allocate_load_balancer_node_ports: Some(false),
             external_traffic_policy: Some("Local".to_owned()),
             load_balancer_class: cfg.load_balancer_class.clone(),
             selector: Some(BTreeMap::from([(
@@ -885,6 +886,7 @@ mod tests {
                 },
                 "spec": {
                     "type": "LoadBalancer",
+                    "allocateLoadBalancerNodePorts": false,
                     "externalTrafficPolicy": "Local",
                     "loadBalancerClass": "metallb.io/metallb",
                     "selector": {"corral.adamaq01.fr/sandbox-id": "sbx-0123456789ab"},
