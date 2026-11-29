@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, NetworkCreateRequest};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
     RemoveVolumeOptions, RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder,
@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use crate::container;
 use crate::docker_error::is_not_found;
 use crate::docker_exec::DockerExec;
-use crate::{DockerConfig, image, inspection, pinning, session_files, status};
+use crate::{DockerConfig, image, inspection, network, pinning, session_files, status};
 
 const READY_POLL: Duration = Duration::from_millis(250);
 /// `corral-init` marks the sandbox ready once its accounts and home are written.
@@ -35,6 +35,9 @@ pub struct DockerEngine {
     config: DockerConfig,
     /// The image ID of the overlay, pinned when the engine connected.
     overlay: String,
+    /// Whether its network pins each sandbox's container to an address, which a private address
+    /// needs.
+    pins: bool,
     /// The credentials pulls use, for the registries that need them.
     logins: Arc<dyn RegistryLogins>,
     running: Arc<dyn RunningLimit>,
@@ -52,24 +55,7 @@ impl DockerEngine {
     ) -> Result<Self> {
         let docker = Docker::connect_with_defaults()
             .map_err(|err| Error::internal("connect to Docker", err))?;
-        match docker.inspect_network(&config.network, None).await {
-            Ok(_) => {}
-            Err(err) if is_not_found(&err) => {
-                let network = NetworkCreateRequest {
-                    name: config.network.clone(),
-                    labels: Some(HashMap::from([(MANAGED_BY.to_owned(), MANAGER.to_owned())])),
-                    ..NetworkCreateRequest::default()
-                };
-                docker.create_network(network).await.map_err(|err| {
-                    Error::internal(format!("create the Docker network {}", config.network), err)
-                })?;
-                info!(
-                    network = config.network,
-                    "created the network sandboxes join"
-                );
-            }
-            Err(err) => return Err(Error::internal("reach the Docker daemon", err)),
-        }
+        let pins = network::ensure(&docker, &config.network, config.subnet).await?;
         let version = docker
             .version()
             .await
@@ -90,6 +76,7 @@ impl DockerEngine {
             docker,
             config,
             overlay,
+            pins,
             logins,
             running,
             wakes: Mutex::default(),
@@ -156,8 +143,16 @@ impl DockerEngine {
         Ok(())
     }
 
-    /// The lowest address of the network free for a sandbox's container to be pinned to. Runs
-    /// under `wakes`.
+    /// The address a sandbox's container is pinned to: `kept` when it has one, or the lowest free,
+    /// and none on a network that does not pin. Runs under `wakes`.
+    async fn pin(&self, kept: Option<Ipv4Addr>) -> Result<Option<Ipv4Addr>> {
+        match kept {
+            _ if !self.pins => Ok(None),
+            Some(address) => Ok(Some(address)),
+            None => self.free_address().await.map(Some),
+        }
+    }
+
     async fn free_address(&self) -> Result<Ipv4Addr> {
         let network = &self.config.network;
         let inspected = self
@@ -214,11 +209,8 @@ impl DockerEngine {
         current: ContainerInspectResponse,
     ) -> Result<ContainerInspectResponse> {
         let mut recorded = container::Definition::recorded(id, &current)?;
-        let address = match recorded.address {
-            Some(address) => address,
-            None => self.free_address().await?,
-        };
-        recorded.address = Some(address);
+        let address = self.pin(recorded.address).await?;
+        recorded.address = address;
         let definition = match spec {
             Some(spec) => container::Definition::new(id, spec, address)?,
             None => recorded,
@@ -410,7 +402,7 @@ impl SandboxEngine for DockerEngine {
             let registries = self.logins.registries().await?;
             image::ensure_present(&self.docker, &spec.image, &registries).await?;
             let _publishing = self.wakes.lock().await;
-            let definition = container::Definition::new(id, spec, self.free_address().await?)?;
+            let definition = container::Definition::new(id, spec, self.pin(None).await?)?;
             self.refuse_taken(id, &definition).await?;
             self.docker
                 .create_volume(container::volume(id, spec))
@@ -524,6 +516,11 @@ impl SandboxEngine for DockerEngine {
 
     async fn private_address(&self, id: &SandboxId, _ports: &[Port]) -> Result<Ipv4Addr> {
         let current = self.inspect(id).await?.ok_or_else(|| missing(id))?;
+        if !self.pins {
+            return Err(Error::Invalid(network::made_before_pinning(
+                &self.config.network,
+            )));
+        }
         container::private_address(&current)
     }
 }

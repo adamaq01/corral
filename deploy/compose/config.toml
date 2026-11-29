@@ -14,9 +14,14 @@ public_host = "corral.example.lan"
 # Reach publishes a sandbox's ports on the Docker host, at the address the host answers on for
 # the home network, which Corral gives as the sandbox's address. Unset, the ports are published
 # on every address of the host and Corral gives no address.
+# Corral makes the network sandboxes join when it is missing, with subnet when it is set and
+# otherwise a subnet Docker's default pool has free. A network an older Corral made, without the
+# corral.adamaq01.fr/pinned-subnet label, gives no private address until it is removed while no
+# sandbox exists.
 # [engine]
 # kind = "docker"
 # host_address = "192.168.1.10"
+# subnet = "172.30.0.0/16"
 
 # What the connector beside each sandbox requests and may use once public reach is on, outside
 # the sandbox's size. It needs the [engine] section above, with its kind.

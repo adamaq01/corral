@@ -72,12 +72,16 @@ pub(crate) struct Definition {
     nano_cpus: i64,
     memory: i64,
     pub(crate) reach: Option<ReachRequest>,
-    /// None for a container made before containers were pinned.
+    /// None for a container that is not pinned.
     pub(crate) address: Option<Ipv4Addr>,
 }
 
 impl Definition {
-    pub(crate) fn new(id: &SandboxId, spec: &SandboxSpec, address: Ipv4Addr) -> Result<Self> {
+    pub(crate) fn new(
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        address: Option<Ipv4Addr>,
+    ) -> Result<Self> {
         let limits = &spec.resources;
         Ok(Self {
             identity: identity_labels(id, spec),
@@ -85,7 +89,7 @@ impl Definition {
             nano_cpus: docker_quantity(limits.cpu_millis.limit().checked_mul(NANOS_PER_MILLI))?,
             memory: docker_quantity(Some(limits.memory_bytes.limit()))?,
             reach: spec.reach.clone(),
-            address: Some(address),
+            address,
         })
     }
 
@@ -420,7 +424,7 @@ mod tests {
     }
 
     fn definition() -> Definition {
-        Definition::new(&id(), &spec(), ADDRESS).unwrap()
+        Definition::new(&id(), &spec(), Some(ADDRESS)).unwrap()
     }
 
     /// The container Docker makes from `body`, which also carries the image's env and labels.
@@ -533,7 +537,8 @@ mod tests {
             &body(&id(), &recorded, &WIRING),
             "sha256:one"
         ));
-        let elsewhere = Definition::new(&id(), &spec(), Ipv4Addr::new(172, 19, 0, 6)).unwrap();
+        let elsewhere =
+            Definition::new(&id(), &spec(), Some(Ipv4Addr::new(172, 19, 0, 6))).unwrap();
         assert!(!is_made_from(
             &container,
             &body(&id(), &elsewhere, &WIRING),
@@ -630,7 +635,7 @@ mod tests {
 
         let again = body(
             &id(),
-            &Definition::new(&id(), &changed, ADDRESS).unwrap(),
+            &Definition::new(&id(), &changed, Some(ADDRESS)).unwrap(),
             &WIRING,
         );
 
@@ -644,7 +649,7 @@ mod tests {
             &container,
             &body(
                 &id(),
-                &Definition::new(&id(), &spec(), ADDRESS).unwrap(),
+                &Definition::new(&id(), &spec(), Some(ADDRESS)).unwrap(),
                 &WIRING
             ),
             "sha256:one"
@@ -669,7 +674,7 @@ mod tests {
         };
         let original = body(
             &id(),
-            &Definition::new(&id(), &asked, ADDRESS).unwrap(),
+            &Definition::new(&id(), &asked, Some(ADDRESS)).unwrap(),
             &WIRING,
         );
         let container = made(&original, "sha256:one");

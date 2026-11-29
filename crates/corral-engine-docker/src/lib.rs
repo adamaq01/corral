@@ -5,6 +5,7 @@ mod docker_exec;
 mod engine;
 mod image;
 mod inspection;
+mod network;
 mod pinning;
 mod session_files;
 mod status;

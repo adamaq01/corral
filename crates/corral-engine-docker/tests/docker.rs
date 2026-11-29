@@ -128,8 +128,9 @@ fn docker_answers(args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// A network for the sandboxes the test makes, which the gate reaches through Docker. Everything
-/// it and the sandboxes it records create is removed when it drops, even after a failed assertion.
+/// A network for the sandboxes the test makes, which the gate reaches through Docker, made by the
+/// first engine the test connects as Corral makes its own. Everything it and the sandboxes it
+/// records create is removed when it drops, even after a failed assertion.
 struct Lab {
     network: String,
     sandboxes: Mutex<Vec<SandboxId>>,
@@ -154,7 +155,6 @@ impl Lab {
             }
         }
         let network = format!("corral-test-docker-{test}-{}", std::process::id());
-        docker_ok(&["network", "create", &network]);
         let key = std::env::temp_dir().join(format!("{network}-key"));
         let _ = std::fs::remove_file(&key);
         let made = Command::new("ssh-keygen")
@@ -579,8 +579,8 @@ async fn a_repository_is_cloned_at_the_first_start() {
     let Some(lab) = Lab::open("repository") else {
         return;
     };
-    let daemon = GitDaemon::serve(&lab);
     let engine = lab.engine(10).await;
+    let daemon = GitDaemon::serve(&lab);
     let id = lab.create(&engine, "main").await;
     let url = daemon.url();
     let sandbox_file = format!(
@@ -989,16 +989,107 @@ async fn connect_makes_a_missing_network() {
         Arc::new(FakeRegistry::default()),
     )
     .await;
-    let label = docker_ok(&[
+    let made = docker_ok(&[
         "network",
         "inspect",
         "--format",
-        "{{index .Labels \"app.kubernetes.io/managed-by\"}}",
+        "{{index .Labels \"app.kubernetes.io/managed-by\"}} \
+         {{index .Labels \"corral.adamaq01.fr/pinned-subnet\"}} {{len .IPAM.Config}}",
         &missing,
+    ]);
+    let probe = docker_ok(&[
+        "network",
+        "ls",
+        "--quiet",
+        "--filter",
+        &format!("name={missing}-subnet"),
     ]);
     docker(&["network", "rm", &missing]);
     assert!(connected.is_ok(), "{:?}", connected.err());
-    assert_eq!(label, "corral");
+    assert_eq!(
+        made, "corral true 1",
+        "made with a subnet of its own, pinned"
+    );
+    assert_eq!(probe, "", "the network that found the subnet is gone");
+}
+
+#[tokio::test]
+async fn connect_makes_the_network_with_the_configured_subnet() {
+    if !docker_answers(&["image", "inspect", &overlay()]) {
+        assert!(std::env::var_os("CI").is_none(), "CI needs a Docker daemon");
+        eprintln!(
+            "skipped: no Docker daemon or image {} (tests/images.sh builds it)",
+            overlay()
+        );
+        return;
+    }
+    let configured = format!("corral-test-docker-subnet-{}", std::process::id());
+    let connected = DockerEngine::connect(
+        DockerConfig {
+            network: configured.clone(),
+            subnet: Some("10.213.7.0/24".parse().unwrap()),
+            overlay_image: overlay(),
+            host_address: HOST,
+            ..DockerConfig::default()
+        },
+        Arc::new(Fixed(1)),
+        Arc::new(FakeRegistry::default()),
+    )
+    .await;
+    let made = docker_ok(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{(index .IPAM.Config 0).Subnet}} {{index .Labels \"corral.adamaq01.fr/pinned-subnet\"}}",
+        &configured,
+    ]);
+    docker(&["network", "rm", &configured]);
+    assert!(connected.is_ok(), "{:?}", connected.err());
+    assert_eq!(made, "10.213.7.0/24 true");
+}
+
+#[tokio::test]
+async fn a_network_made_before_pinned_addresses_gives_unpinned_containers_and_no_private_address() {
+    let Some(lab) = Lab::open("unpinned") else {
+        return;
+    };
+    docker_ok(&[
+        "network",
+        "create",
+        "--label",
+        "app.kubernetes.io/managed-by=corral",
+        &lab.network,
+    ]);
+    let logs = Logs::capture();
+    let engine = lab.engine(10).await;
+    let before = format!(
+        "the Docker network {} was made before pinned addresses; remove it while no sandbox \
+         exists, and Corral makes it again",
+        lab.network
+    );
+    let warned = logs.one(&before);
+    assert!(warned.starts_with(" WARN"), "{warned}");
+    let id = lab.create(&engine, "main").await;
+    let name = container_name(&id);
+    wake(&engine, &id, VariableMap::new()).await;
+    assert_eq!(state(&engine, &id).await, SandboxStatus::Running);
+    assert_eq!(
+        inspect(
+            &name,
+            &format!(
+                "{{{{json (index .NetworkSettings.Networks \"{}\").IPAMConfig}}}} \
+                 [{{{{index .Config.Labels \"corral.adamaq01.fr/private-address\"}}}}]",
+                lab.network
+            )
+        ),
+        "null []",
+        "the container is not pinned"
+    );
+    let db = Port::parse("5432/tcp").unwrap();
+    assert!(matches!(
+        engine.private_address(&id, &[db]).await,
+        Err(Error::Invalid(message)) if message == before
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

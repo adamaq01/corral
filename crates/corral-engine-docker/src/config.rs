@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 
+use ipnet::Ipv4Net;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -10,6 +11,9 @@ pub struct DockerConfig {
     /// The network sandboxes join, which nothing of Corral's is on: the gate reaches sandboxes
     /// through Docker.
     pub network: String,
+    /// The subnet Corral makes the network with when it is missing. Without one, Corral takes a
+    /// subnet Docker's default pool has free.
+    pub subnet: Option<Ipv4Net>,
     /// The Corral overlay every sandbox mounts at /opt/corral, pulled when Corral starts and
     /// pinned to the image it names then.
     pub overlay_image: String,
@@ -24,6 +28,7 @@ impl Default for DockerConfig {
     fn default() -> Self {
         Self {
             network: "corral-sandboxes".to_owned(),
+            subnet: None,
             overlay_image: "ghcr.io/adamaq01/corral-overlay:latest".to_owned(),
             host_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             connector: ConnectorResources::default(),

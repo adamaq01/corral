@@ -9,20 +9,9 @@ use ipnet::Ipv4Net;
 /// container on the network now, and not in `pinned`.
 pub(crate) fn lowest_free(network: &NetworkInspect, pinned: &[Ipv4Addr]) -> Result<Ipv4Addr> {
     let name = network.name.as_deref().unwrap_or("");
-    let (subnet, gateway) = network
-        .ipam
-        .as_ref()
-        .and_then(|ipam| ipam.config.as_ref())
-        .into_iter()
-        .flatten()
-        .find_map(|config| {
-            let subnet: Ipv4Net = config.subnet.as_deref()?.parse().ok()?;
-            let gateway = config.gateway.as_deref().and_then(|g| g.parse().ok());
-            Some((subnet, gateway))
-        })
-        .ok_or_else(|| {
-            Error::internal(format!("the Docker network {name}"), "has no IPv4 subnet")
-        })?;
+    let (subnet, gateway) = ipv4_config(network).ok_or_else(|| {
+        Error::internal(format!("the Docker network {name}"), "has no IPv4 subnet")
+    })?;
     let held = network
         .containers
         .iter()
@@ -39,6 +28,21 @@ pub(crate) fn lowest_free(network: &NetworkInspect, pinned: &[Ipv4Addr]) -> Resu
             Error::LimitReached(format!(
                 "every address of {subnet} on the Docker network {name} is taken"
             ))
+        })
+}
+
+/// The network's IPv4 subnet and its gateway, when Docker reports one.
+pub(crate) fn ipv4_config(network: &NetworkInspect) -> Option<(Ipv4Net, Option<Ipv4Addr>)> {
+    network
+        .ipam
+        .as_ref()
+        .and_then(|ipam| ipam.config.as_ref())
+        .into_iter()
+        .flatten()
+        .find_map(|config| {
+            let subnet: Ipv4Net = config.subnet.as_deref()?.parse().ok()?;
+            let gateway = config.gateway.as_deref().and_then(|g| g.parse().ok());
+            Some((subnet, gateway))
         })
 }
 

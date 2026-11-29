@@ -497,6 +497,26 @@ mod tests {
     }
 
     #[test]
+    fn the_docker_engine_takes_the_subnet_of_the_network_it_makes() {
+        let docker = |engine: &str| {
+            Config::parse(&format!("{MINIMAL}\n[engine]\nkind = \"docker\"\n{engine}")).map(
+                |config| match config.engine {
+                    Engine::Docker(docker) => docker.subnet,
+                    Engine::AgentSandbox(_) => panic!("a Docker engine was configured"),
+                },
+            )
+        };
+        assert_eq!(docker("").unwrap(), None);
+        assert_eq!(
+            docker(r#"subnet = "10.77.0.0/24""#).unwrap(),
+            Some("10.77.0.0/24".parse().unwrap())
+        );
+        for refused in [r#"subnet = "10.77.0.0""#, r#"subnet = "fd00::/64""#] {
+            assert!(docker(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
     fn agent_sandbox_reach_names_its_pool_and_otherwise_leaves_it_to_the_load_balancer() {
         let agent = |reach: &str| {
             let text = format!(

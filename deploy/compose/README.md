@@ -305,8 +305,12 @@ zone needs Cloudflare's Advanced Certificate Manager.
 
 A sandbox's private address is its container's own address on the `corral-sandboxes` network,
 the lowest one free when Corral makes the sandbox. The container keeps it through sleep, wake
-and every remake, until the sandbox is deleted. A container an older Corral made gets its
-address at the sandbox's next start, which remakes it; a private port exposed before then stays
+and every remake, until the sandbox is deleted. Corral makes the network when it is missing,
+with `subnet` under `[engine]` when that is set and otherwise a subnet Docker's default pool has
+free. A network without the `corral.adamaq01.fr/pinned-subnet` label, which an older Corral
+made, gives no sandbox a private address until it is removed while no sandbox exists, so that
+Corral's next start makes it again. A container an older Corral made gets its address at
+the sandbox's next start, which remakes it; a private port exposed before then stays
 **being set up**, and the next change to the sandbox's exposed ports after that start finishes
 it. The address answers on every port the sandbox listens on, not only the exposed ones, while on
 Kubernetes it answers on the exposed private ports alone. Every enrolled device reaches it until
