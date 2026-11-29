@@ -8,6 +8,7 @@ create table exposures (
     audience text,
     hostname text unique,
     pending boolean not null,
+    removing boolean not null,
     primary key (sandbox_id, port, protocol),
     check ((kind = 'hostname') = (hostname is not null and origin is not null and audience is not null))
 );

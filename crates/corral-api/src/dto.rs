@@ -280,6 +280,7 @@ impl From<&Exposure> for ExposedPort {
                 audience,
                 hostname,
                 pending,
+                removing,
             } => Self {
                 port: *port,
                 kind: ExposureKind::Hostname,
@@ -293,16 +294,20 @@ impl From<&Exposure> for ExposedPort {
                     Audience::OnlyMe => AudienceDto::OnlyMe,
                     Audience::Anyone => AudienceDto::Anyone,
                 }),
-                pending: *pending,
+                pending: *pending || *removing,
             },
-            Exposure::Private { port, pending } => Self {
+            Exposure::Private {
+                port,
+                pending,
+                removing,
+            } => Self {
                 port: *port,
                 kind: ExposureKind::Private,
                 hostname: None,
                 origin: None,
                 insecure: false,
                 audience: None,
-                pending: *pending,
+                pending: *pending || *removing,
             },
         }
     }

@@ -23,13 +23,23 @@ macro_rules! select {
              s.reach_ports, s.reach_changed_at, s.reach_applied, s.tunnel_id, \
              s.tunnel_token_secret, s.tunnel_phase, s.private_address, s.ingress_version, \
              s.ingress_pending, e.port, e.protocol, e.kind, e.origin, e.insecure, e.audience, \
-             e.hostname, e.pending \
+             e.hostname, e.pending, e.removing \
              from sandboxes s left join exposures e on e.sandbox_id = s.id ",
             $filter,
             " order by s.created_at, s.id, e.port, e.protocol"
         )
     };
 }
+
+/// Sets the columns of the sandbox `$1` that its exposures share.
+const SET_EXPOSURE_COLUMNS: &str = "update sandboxes set tunnel_id = $2, tunnel_token_secret = $3, \
+     tunnel_phase = $4, private_address = $5, ingress_version = $6, ingress_pending = $7 \
+     where id = $1";
+
+/// One exposure of the sandbox `$1`.
+const INSERT_EXPOSURE: &str = "insert into exposures (sandbox_id, port, protocol, kind, origin, \
+     insecure, audience, hostname, pending, removing) \
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
 
 #[derive(sqlx::FromRow)]
 struct SandboxRow {
@@ -68,6 +78,7 @@ struct ExposureRow {
     audience: Option<String>,
     hostname: Option<String>,
     pending: Option<bool>,
+    removing: Option<bool>,
 }
 
 impl TryFrom<SandboxRow> for Sandbox {
@@ -166,15 +177,23 @@ fn unreadable(column: &str, value: &str) -> Error {
 
 impl ExposureRow {
     fn into_exposure(self) -> Result<Option<Exposure>> {
-        let (Some(number), Some(protocol), Some(kind), Some(pending)) =
-            (self.port, self.protocol, self.kind, self.pending)
-        else {
+        let (Some(number), Some(protocol), Some(kind), Some(pending), Some(removing)) = (
+            self.port,
+            self.protocol,
+            self.kind,
+            self.pending,
+            self.removing,
+        ) else {
             return Ok(None);
         };
         let port = parsed("exposed port", u16::try_from(number))?;
         let port = parsed("exposed port", Port::parse(&format!("{port}/{protocol}")))?;
         match kind.as_str() {
-            PRIVATE => Ok(Some(Exposure::Private { port, pending })),
+            PRIVATE => Ok(Some(Exposure::Private {
+                port,
+                pending,
+                removing,
+            })),
             HOSTNAME => {
                 let origin = match (self.origin.as_deref(), self.insecure) {
                     (Some(HTTP), _) => Origin::Http,
@@ -195,6 +214,7 @@ impl ExposureRow {
                     audience,
                     hostname: parsed("hostname", Hostname::parse(&hostname))?,
                     pending,
+                    removing,
                 }))
             }
             other => Err(unreadable("exposure kind", other)),
@@ -212,6 +232,7 @@ struct ExposureColumns<'a> {
     audience: Option<&'static str>,
     hostname: Option<&'a str>,
     pending: bool,
+    removing: bool,
 }
 
 impl<'a> ExposureColumns<'a> {
@@ -219,7 +240,9 @@ impl<'a> ExposureColumns<'a> {
         let port = exposure.port();
         let (number, protocol) = (i32::from(port.number()), port.protocol().to_string());
         match exposure {
-            Exposure::Private { pending, .. } => Self {
+            Exposure::Private {
+                pending, removing, ..
+            } => Self {
                 port: number,
                 protocol,
                 kind: PRIVATE,
@@ -228,12 +251,14 @@ impl<'a> ExposureColumns<'a> {
                 audience: None,
                 hostname: None,
                 pending: *pending,
+                removing: *removing,
             },
             Exposure::Hostname {
                 origin,
                 audience,
                 hostname,
                 pending,
+                removing,
                 ..
             } => {
                 let (origin, insecure) = match origin {
@@ -252,6 +277,7 @@ impl<'a> ExposureColumns<'a> {
                     }),
                     hostname: Some(hostname.as_str()),
                     pending: *pending,
+                    removing: *removing,
                 }
             }
         }
@@ -382,39 +408,34 @@ impl Store {
                     )));
                 }
             }
-            sqlx::query(
-                "update sandboxes set tunnel_id = $2, tunnel_token_secret = $3, tunnel_phase = $4, \
-                 private_address = $5, ingress_version = $6, ingress_pending = $7 where id = $1",
-            )
-            .bind(&id.0)
-            .bind(stored.tunnel_id)
-            .bind(stored.tunnel_token_secret)
-            .bind(stored.tunnel_phase)
-            .bind(&stored.private_address)
-            .bind(stored.ingress_version)
-            .bind(stored.ingress_pending)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query(SET_EXPOSURE_COLUMNS)
+                .bind(&id.0)
+                .bind(stored.tunnel_id)
+                .bind(stored.tunnel_token_secret)
+                .bind(stored.tunnel_phase)
+                .bind(&stored.private_address)
+                .bind(stored.ingress_version)
+                .bind(stored.ingress_pending)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("delete from exposures where sandbox_id = $1")
                 .bind(&id.0)
                 .execute(&mut *tx)
                 .await?;
             for row in &stored.rows {
-                sqlx::query(
-                    "insert into exposures (sandbox_id, port, protocol, kind, origin, insecure, \
-                     audience, hostname, pending) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                )
-                .bind(&id.0)
-                .bind(row.port)
-                .bind(&row.protocol)
-                .bind(row.kind)
-                .bind(row.origin)
-                .bind(row.insecure)
-                .bind(row.audience)
-                .bind(row.hostname)
-                .bind(row.pending)
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query(INSERT_EXPOSURE)
+                    .bind(&id.0)
+                    .bind(row.port)
+                    .bind(&row.protocol)
+                    .bind(row.kind)
+                    .bind(row.origin)
+                    .bind(row.insecure)
+                    .bind(row.audience)
+                    .bind(row.hostname)
+                    .bind(row.pending)
+                    .bind(row.removing)
+                    .execute(&mut *tx)
+                    .await?;
             }
             tx.commit().await?;
             Ok(Exposed::Kept)

@@ -1931,6 +1931,7 @@ mod tests {
         let private = Exposure::Private {
             port: Port::parse("5432/tcp").unwrap(),
             pending: false,
+            removing: false,
         };
         exposures.expose(private).unwrap();
         w.sandbox_repo

@@ -7,7 +7,6 @@ use ssh_key::public::{Ed25519PublicKey, KeyData};
 use uuid::Uuid;
 
 use super::{at, new_user, seed_user, unique};
-use crate::Error;
 use crate::domain::{
     Audience, Exposure, Exposures, Handle, Hostname, HostnameTemplates, ImageKey, ImageReference,
     Origin, Port, ReachRequest, Repository, Role, Sandbox, SandboxDefaults, SandboxId,
@@ -15,6 +14,7 @@ use crate::domain::{
     TunnelPhase, TunnelRef, User, UserId, UserStatus,
 };
 use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
+use crate::{Error, Result};
 
 pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dyn SandboxRepo) {
     user_repo(users).await;
@@ -914,6 +914,7 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
             audience: Audience::OnlyMe,
             hostname: first.clone(),
             pending: false,
+            removing: false,
         },
         Exposure::Hostname {
             port: port("8443/tcp"),
@@ -921,6 +922,7 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
             audience: Audience::Anyone,
             hostname: second.clone(),
             pending: true,
+            removing: false,
         },
         Exposure::Hostname {
             port: port("9443/tcp"),
@@ -928,14 +930,17 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
             audience: Audience::OnlyMe,
             hostname: hostname("api"),
             pending: false,
+            removing: true,
         },
         Exposure::Private {
             port: port("53/udp"),
             pending: true,
+            removing: false,
         },
         Exposure::Private {
             port: port("5432/tcp"),
             pending: false,
+            removing: false,
         },
     ] {
         exposed.expose(exposure).expect("a valid exposure");
@@ -1095,6 +1100,7 @@ async fn a_hostname_or_address_another_sandbox_holds_is_a_conflict(
                 audience: Audience::OnlyMe,
                 hostname: hostname.clone(),
                 pending: true,
+                removing: false,
             })
             .expect("a valid exposure");
         exposures
@@ -1166,6 +1172,7 @@ fn one_exposed(text: &str) -> Exposures {
         .expose(Exposure::Private {
             port: port(text),
             pending: true,
+            removing: false,
         })
         .expect("a valid exposure");
     exposures
@@ -1184,11 +1191,29 @@ async fn an_allowance_of_one_port_says_so(users: &dyn UserRepo, sandboxes: &dyn 
         .set_exposures(&main.id, &one_exposed("8080/tcp"), Some(1))
         .await
         .expect("eve's exposure");
-    assert!(matches!(
-        sandboxes.set_exposures(&dev.id, &one_exposed("8080/tcp"), Some(1)).await,
-        Err(Error::LimitReached(message))
-            if message == "you already expose 1 port, the most this Corral allows"
+    let past_allowance = |result: Result<()>| {
+        matches!(result, Err(Error::LimitReached(message))
+            if message == "you already expose 1 port, the most this Corral allows")
+    };
+    assert!(past_allowance(
+        sandboxes
+            .set_exposures(&dev.id, &one_exposed("8080/tcp"), Some(1))
+            .await
     ));
+    let mut removing = one_exposed("8080/tcp");
+    removing.ports[0].mark_removing();
+    sandboxes
+        .set_exposures(&main.id, &removing, Some(1))
+        .await
+        .expect("eve's exposure being removed");
+    assert!(
+        past_allowance(
+            sandboxes
+                .set_exposures(&dev.id, &one_exposed("8080/tcp"), Some(1))
+                .await
+        ),
+        "a port being removed counts until it is gone"
+    );
 }
 
 async fn exposure_allowance_holds_under_concurrent_requests(
@@ -1249,6 +1274,7 @@ async fn exposure_allowance_holds_under_concurrent_requests(
     two.expose(Exposure::Private {
         port: port("53/udp"),
         pending: true,
+        removing: false,
     })
     .expect("a valid exposure");
     assert!(matches!(

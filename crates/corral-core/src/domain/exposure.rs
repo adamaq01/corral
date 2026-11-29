@@ -24,7 +24,7 @@ pub enum Audience {
 }
 
 /// A port a sandbox exposes outside the home network. A `pending` one is not set up on the
-/// tunnel yet.
+/// tunnel yet, and a `removing` one is being taken off it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exposure {
     Hostname {
@@ -33,9 +33,14 @@ pub enum Exposure {
         audience: Audience,
         hostname: Hostname,
         pending: bool,
+        removing: bool,
     },
     /// At the sandbox's private address, which members reach through WARP.
-    Private { port: Port, pending: bool },
+    Private {
+        port: Port,
+        pending: bool,
+        removing: bool,
+    },
 }
 
 impl Exposure {
@@ -50,6 +55,19 @@ impl Exposure {
     pub fn pending(&self) -> bool {
         match self {
             Self::Hostname { pending, .. } | Self::Private { pending, .. } => *pending,
+        }
+    }
+
+    #[must_use]
+    pub fn removing(&self) -> bool {
+        match self {
+            Self::Hostname { removing, .. } | Self::Private { removing, .. } => *removing,
+        }
+    }
+
+    pub fn mark_removing(&mut self) {
+        match self {
+            Self::Hostname { removing, .. } | Self::Private { removing, .. } => *removing = true,
         }
     }
 }
@@ -147,6 +165,7 @@ mod tests {
             audience: Audience::OnlyMe,
             hostname: Hostname::parse(name).unwrap(),
             pending: true,
+            removing: false,
         }
     }
 
@@ -154,6 +173,7 @@ mod tests {
         Exposure::Private {
             port: self::port(port),
             pending: true,
+            removing: false,
         }
     }
 

@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 use async_trait::async_trait;
@@ -21,6 +21,9 @@ pub enum TunnelCall {
     Delete(TunnelRef),
 }
 
+/// Which calls a failure is meant for.
+type Matching = fn(&TunnelCall) -> bool;
+
 /// Tunnels that reach nothing: it records every call, a failed one too, and keeps one tunnel
 /// per name until it is deleted. Each call gives way once, as a call over the network would, so
 /// calls made at the same moment interleave.
@@ -29,8 +32,8 @@ pub struct MemoryTunnels {
     calls: Mutex<Vec<TunnelCall>>,
     tunnels: Mutex<Vec<(String, TunnelRef)>>,
     created: AtomicU64,
-    fail_next: AtomicBool,
-    fail_next_ingress: AtomicBool,
+    /// Which call fails next, once.
+    failing: Mutex<Option<Matching>>,
 }
 
 impl MemoryTunnels {
@@ -41,8 +44,7 @@ impl MemoryTunnels {
             calls: Mutex::new(Vec::new()),
             tunnels: Mutex::new(Vec::new()),
             created: AtomicU64::new(0),
-            fail_next: AtomicBool::new(false),
-            fail_next_ingress: AtomicBool::new(false),
+            failing: Mutex::new(None),
         }
     }
 
@@ -54,21 +56,31 @@ impl MemoryTunnels {
     /// The next call fails, as the service failing in the middle of an exposure, and the ones
     /// after it succeed.
     pub fn fail_next_call(&self) {
-        self.fail_next.store(true, Ordering::SeqCst);
+        *lock(&self.failing) = Some(|_| true);
     }
 
     /// The next ingress update fails, and the calls after it succeed.
     pub fn fail_next_ingress(&self) {
-        self.fail_next_ingress.store(true, Ordering::SeqCst);
+        *lock(&self.failing) = Some(|call| matches!(call, TunnelCall::SetIngress(..)));
+    }
+
+    /// The next unpublish fails, and the calls after it succeed.
+    pub fn fail_next_unpublish(&self) {
+        *lock(&self.failing) = Some(|call| matches!(call, TunnelCall::Unpublish(..)));
     }
 
     async fn call(&self, call: TunnelCall) -> Result<()> {
         give_way().await;
-        let ingress = matches!(call, TunnelCall::SetIngress(..));
+        let fails = {
+            let mut failing = lock(&self.failing);
+            let fails = failing.is_some_and(|matching| matching(&call));
+            if fails {
+                *failing = None;
+            }
+            fails
+        };
         lock(&self.calls).push(call);
-        if self.fail_next.swap(false, Ordering::SeqCst)
-            || (ingress && self.fail_next_ingress.swap(false, Ordering::SeqCst))
-        {
+        if fails {
             return Err(Error::internal("tunnels", "the tunnelling service failed"));
         }
         Ok(())
