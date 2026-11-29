@@ -27,7 +27,7 @@ impl Corral {
     async fn exposing() -> (Self, Browser) {
         let corral = Self::over(World::tunnelled());
         let mut root = corral.signed_in("root", Role::Admin).await;
-        let public = json!({ "enabled": true, "privatePool": "100.64.0.0/24" });
+        let public = json!({ "enabled": true });
         let offered = put(&mut root, "/api/admin/settings/public", public).await;
         assert_eq!(offered.status, StatusCode::NO_CONTENT, "{}", offered.text());
         (corral, root)
@@ -141,7 +141,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
     let mut adam = corral.member("adam").await;
     assert_eq!(
         adam.get("/api/catalog").await.json()["public"],
-        json!({ "offered": true, "privateNetwork": true })
+        json!({ "offered": true })
     );
     let created = adam.post("/api/sandboxes", json!({ "name": "main" })).await;
     assert_eq!(
@@ -198,7 +198,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "removing": false,
     });
     assert_eq!(exposed["exposures"]["ports"][0], db);
-    assert_eq!(exposed["exposures"]["privateAddress"], "100.64.0.1");
+    assert_eq!(exposed["exposures"]["privateAddress"], "10.96.0.1");
     assert_eq!(
         adam.get("/api/sandboxes/main").await.json()["exposures"],
         exposed["exposures"]
@@ -208,7 +208,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
     let unexposed = ok(&delete(&mut adam, "/api/sandboxes/main/exposures/8080-tcp").await);
     assert_eq!(
         unexposed["exposures"],
-        json!({ "ports": [db], "privateAddress": "100.64.0.1", "needsRestart": false })
+        json!({ "ports": [db], "privateAddress": "10.96.0.1", "needsRestart": false })
     );
     let unexposed = ok(&delete(&mut adam, "/api/sandboxes/main/exposures/5432-tcp").await);
     assert_eq!(
@@ -241,19 +241,10 @@ async fn exposing_is_refused_with_the_rule_it_breaks() {
     let one_each = json!({ "enabled": true, "maxPerMember": 1 });
     let offered = put(&mut root, "/api/admin/settings/public", one_each).await;
     assert_eq!(offered.status, StatusCode::NO_CONTENT, "{}", offered.text());
-    assert_eq!(
-        adam.get("/api/catalog").await.json()["public"],
-        json!({ "offered": true, "privateNetwork": false })
-    );
     answered(
         &put(&mut bob, exposures, hostname(8080)).await,
         StatusCode::BAD_REQUEST,
         "invalid: \"Only me\" needs an email address on your account; this one has none",
-    );
-    answered(
-        &put(&mut adam, exposures, private(5432, "tcp")).await,
-        StatusCode::BAD_REQUEST,
-        "invalid: this Corral has no private address pool",
     );
     ok(&put(&mut adam, exposures, hostname(8080)).await);
     for (body, status, error) in [
@@ -325,7 +316,6 @@ async fn the_admin_sets_public_settings_with_config_fields_locked() {
             "enabled": { "value": false, "source": "database" },
             "maxPerMember": { "value": 2, "source": "config" },
             "templates": { "value": defaults, "source": "database" },
-            "privatePool": { "value": null, "source": "database" },
         })
     );
     for (change, error) in [
@@ -341,10 +331,6 @@ async fn the_admin_sets_public_settings_with_config_fields_locked() {
             json!({ "templates": ["{{ prot }}.{{ domain }}"] }),
             "invalid: template 1: unknown name \"prot\"",
         ),
-        (
-            json!({ "privatePool": "100.64.0.0" }),
-            "invalid: privatePool \"100.64.0.0\" must be a range such as 100.64.0.0/16",
-        ),
     ] {
         answered(
             &put(&mut root, settings, change).await,
@@ -355,17 +341,13 @@ async fn the_admin_sets_public_settings_with_config_fields_locked() {
     let saved = put(
         &mut root,
         settings,
-        json!({ "templates": ["{{ sandbox }}-{{ user }}.{{ domain }}"], "privatePool": "100.64.0.0/16" }),
+        json!({ "templates": ["{{ sandbox }}-{{ user }}.{{ domain }}"] }),
     )
     .await;
     assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.text());
-    let read = root.get(settings).await.json();
     assert_eq!(
-        (&read["templates"], &read["privatePool"]),
-        (
-            &json!({ "value": ["{{ sandbox }}-{{ user }}.{{ domain }}"], "source": "database" }),
-            &json!({ "value": "100.64.0.0/16", "source": "database" }),
-        )
+        root.get(settings).await.json()["templates"],
+        json!({ "value": ["{{ sandbox }}-{{ user }}.{{ domain }}"], "source": "database" })
     );
 }
 
@@ -448,7 +430,7 @@ async fn the_connector_gets_the_token_only_with_its_sandboxs_own_token() {
     let answer = ok(&corral.inside("GET", connector, Some(&adams), None).await);
     assert_eq!(
         answer,
-        json!({ "token": "token-of-tunnel-1", "privateAddress": "100.64.0.1", "ingressVersion": 1 })
+        json!({ "token": "token-of-tunnel-1", "privateAddress": "10.96.0.1", "ingressVersion": 1 })
     );
     let theirs = ok(&corral.inside("GET", connector, Some(&eves), None).await);
     assert_eq!(

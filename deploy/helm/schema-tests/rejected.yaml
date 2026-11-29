@@ -274,9 +274,9 @@ tunnel:
 public:
   enabled: true
 ---
-# expect: at '/public/privatePool': '100.64.0.0' does not match pattern
+# expect: at '/public': additional properties 'privatePool' not allowed
 public:
-  privatePool: 100.64.0.0
+  privatePool: 100.64.0.0/16
 ---
 # expect: at '/public/templates': minItems: got 0, want 1
 public:

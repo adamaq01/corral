@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -414,15 +413,6 @@ impl SandboxRepo for MemorySandboxRepo {
         let mut taken: Vec<Hostname> = lock(&self.sandboxes)
             .iter()
             .flat_map(|s| s.exposures.ports.iter().filter_map(hostname_of).cloned())
-            .collect();
-        taken.sort();
-        Ok(taken)
-    }
-
-    async fn private_addresses_taken(&self) -> Result<Vec<Ipv4Addr>> {
-        let mut taken: Vec<Ipv4Addr> = lock(&self.sandboxes)
-            .iter()
-            .filter_map(|s| s.exposures.private_address)
             .collect();
         taken.sort();
         Ok(taken)

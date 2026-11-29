@@ -1032,8 +1032,6 @@ async fn exposures_round_trip_and_the_taken_sets_list_them(
     for hostname in exposed.ports.iter().filter_map(exposed_hostname) {
         assert!(taken.contains(hostname), "{hostname} in {taken:?}");
     }
-    let addresses = sandboxes.private_addresses_taken().await.unwrap();
-    assert!(addresses.contains(&address), "{addresses:?}");
     assert_eq!(
         exposures_of(sandboxes, &db).await,
         Some(Exposures::default())
@@ -1079,8 +1077,6 @@ async fn exposures_are_replaced_whole_and_a_delete_frees_them(
         taken.contains(&second) && !taken.contains(&first),
         "{taken:?}"
     );
-    let addresses = sandboxes.private_addresses_taken().await.unwrap();
-    assert!(!addresses.contains(&address), "{addresses:?}");
 
     let made_exposed = Sandbox {
         exposures: exposed,

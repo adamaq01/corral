@@ -13,7 +13,6 @@ chrono.workspace = true
 futures-io = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
-ipnet.workspace = true
 minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "debug", "std_collections"] }
 secrecy.workspace = true
 serde.workspace = true

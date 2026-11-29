@@ -252,7 +252,6 @@ mod tests {
         let root = admin_proof(&w.admin("root").await);
         let public = PublicChange {
             enabled: Some(true),
-            private_pool: Some("100.64.0.0/24".parse().unwrap()),
             ..PublicChange::default()
         };
         w.settings.set_public(&root, public).await.unwrap();
@@ -284,7 +283,7 @@ mod tests {
         }
         let live = (
             Some("token-of-tunnel-1".to_owned()),
-            Some("100.64.0.1".to_owned()),
+            Some("10.96.0.1".to_owned()),
             1,
         );
         assert_eq!(state().await, live);

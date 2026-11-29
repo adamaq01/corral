@@ -1275,7 +1275,7 @@ class Corral(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with open("/tmp/asked", "a") as asked:
             asked.write(f"{self.path} {self.headers['Authorization']}\n")
-        body = b'{"token": null, "privateAddress": "100.64.0.7", "ingressVersion": 0}'
+        body = b'{"token": null, "privateAddress": null, "ingressVersion": 0}'
         self.send_response(200)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
@@ -1347,7 +1347,8 @@ async fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it() {
             &connector,
             "{{json .HostConfig.CapAdd}} {{json .HostConfig.CapDrop}}"
         ),
-        r#"["NET_ADMIN"] ["ALL"]"#
+        r#"null ["ALL"]"#,
+        "the connector has no capability"
     );
     assert_eq!(
         inspect(
@@ -1379,16 +1380,6 @@ async fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it() {
         eventually(&name, "head -n 1 /tmp/asked", asked).await,
         asked,
         "the connector asks Corral with the sandbox's own token, over the sandbox's network"
-    );
-    assert_eq!(
-        eventually(
-            &name,
-            "/opt/corral/bin/busybox ip -4 -o addr show dev lo | grep -o 100.64.0.7/32",
-            "100.64.0.7/32"
-        )
-        .await,
-        "100.64.0.7/32",
-        "the private address is on the sandbox's lo"
     );
 
     engine.stop(&id).await.unwrap();
@@ -1501,4 +1492,160 @@ async fn the_published_ports_follow_a_changed_request_at_the_next_start() {
     assert_eq!(published(&name), BTreeMap::new());
     assert_eq!(reach(&engine, &id).await, None);
     assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
+}
+
+/// Removes the container when it drops, even after a failed assertion.
+struct Removed(String);
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        docker(&["rm", "--force", &self.0]);
+    }
+}
+
+/// The address the container has on the network now.
+fn network_address(container: &str, network: &str) -> String {
+    inspect(
+        container,
+        &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"),
+    )
+}
+
+/// Starts a listener on port 5432 in the sandbox that answers `reached`, then connects to it at
+/// `address` from the connector, as `cloudflared` does, until it answers or 30 seconds pass.
+async fn connector_reaches(name: &str, address: Ipv4Addr) -> String {
+    docker_ok(&[
+        "exec",
+        "--detach",
+        name,
+        "/opt/corral/bin/busybox",
+        "nc",
+        "-lk",
+        "-p",
+        "5432",
+        "-e",
+        "/opt/corral/bin/busybox",
+        "echo",
+        "reached",
+    ]);
+    let connector = format!("{name}-connector");
+    let target = address.to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let dialed = docker(&[
+            "exec",
+            &connector,
+            "/bin/busybox",
+            "nc",
+            "-w",
+            "5",
+            &target,
+            "5432",
+        ]);
+        let printed = String::from_utf8_lossy(&dialed.stdout)
+            .trim_end()
+            .to_owned();
+        if printed == "reached" || Instant::now() > deadline {
+            return printed;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_keeps_its_private_address_across_a_remake_and_its_connector_reaches_it() {
+    let Some(lab) = Lab::open("private") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let holder = Removed(format!("{}-holder", lab.network));
+    docker_ok(&[
+        "run",
+        "--detach",
+        "--name",
+        &holder.0,
+        "--network",
+        &lab.network,
+        "--entrypoint",
+        "/bin/busybox",
+        &overlay(),
+        "sleep",
+        "300",
+    ]);
+    let held: Ipv4Addr = network_address(&holder.0, &lab.network).parse().unwrap();
+    let gateway = docker_ok(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{(index .IPAM.Config 0).Gateway}}",
+        &lab.network,
+    ]);
+    assert_eq!(
+        gateway,
+        Ipv4Addr::from(u32::from(held) - 1).to_string(),
+        "Docker gave the holder the lowest address after the gateway"
+    );
+    let db = Port::parse("5432/tcp").unwrap();
+    let connected = SandboxSpec {
+        connector: true,
+        ..spec("main")
+    };
+    let id = lab.create_from(&engine, &connected).await;
+    let name = container_name(&id);
+    let address = engine.private_address(&id, &[db]).await.unwrap();
+    assert_eq!(
+        address,
+        Ipv4Addr::from(u32::from(held) + 1),
+        "the lowest address free of the gateway and of what containers hold"
+    );
+    let dev = lab.create(&engine, "dev").await;
+    let devs = Ipv4Addr::from(u32::from(address) + 1);
+    assert_eq!(
+        engine.private_address(&dev, &[db]).await.unwrap(),
+        devs,
+        "and of what Corral's containers are pinned to"
+    );
+    wake(&engine, &dev, VariableMap::new()).await;
+    assert_eq!(
+        network_address(&container_name(&dev), &lab.network),
+        devs.to_string(),
+        "a sandbox runs at its pin, not at the lowest address free when it starts"
+    );
+
+    let started = engine
+        .start(&id, Some(&connected), connector_boot(), WAKE)
+        .await
+        .unwrap();
+    assert!(started.booted && started.readiness == Readiness::Ready);
+    assert_eq!(network_address(&name, &lab.network), address.to_string());
+    assert_eq!(connector_reaches(&name, address).await, "reached");
+    lab.ssh(&id, "echo kept > ~/kept").await;
+    let made = inspect(&name, "{{.Id}}");
+
+    engine.stop(&id).await.unwrap();
+    let larger = SandboxSpec {
+        resources: Resources {
+            memory_bytes: Allocation::new(256 << 20, 2 << 30).unwrap(),
+            ..connected.resources
+        },
+        ..connected.clone()
+    };
+    let woken = engine
+        .start(&id, Some(&larger), connector_boot(), WAKE)
+        .await
+        .unwrap();
+    assert!(woken.booted && woken.readiness == Readiness::Ready);
+    assert_ne!(
+        inspect(&name, "{{.Id}}"),
+        made,
+        "the start remade the container"
+    );
+    assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
+    assert_eq!(engine.private_address(&id, &[db]).await.unwrap(), address);
+    assert_eq!(network_address(&name, &lab.network), address.to_string());
+    assert_eq!(
+        connector_reaches(&name, address).await,
+        "reached",
+        "the remade sandbox answers its connector at the same address"
+    );
 }

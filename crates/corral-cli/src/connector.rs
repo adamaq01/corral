@@ -1,10 +1,9 @@
 //! `corral connector`, run beside a sandbox in a container of its own that shares the sandbox's
-//! network: it asks Corral for the sandbox's tunnel with the sandbox's own token, keeps
-//! `cloudflared` running for it, and puts the sandbox's private address on `lo`.
+//! network: it asks Corral for the sandbox's tunnel with the sandbox's own token and keeps
+//! `cloudflared` running for it.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -55,7 +54,6 @@ pub fn run(file: &Path, path: &OsStr) -> ExitCode {
 #[serde(rename_all = "camelCase")]
 struct Answer {
     token: Option<String>,
-    private_address: Option<Ipv4Addr>,
     ingress_version: u64,
 }
 
@@ -96,13 +94,11 @@ impl Drop for Supervised {
 }
 
 struct Connector {
-    /// Where `cloudflared` and `busybox` are found.
+    /// Where `cloudflared` is found.
     path: OsString,
     cadence: Cadence,
     next_ask: Option<Instant>,
     tunnel: Option<Supervised>,
-    /// The private address it put on `lo`.
-    address: Option<Ipv4Addr>,
 }
 
 impl Connector {
@@ -112,7 +108,6 @@ impl Connector {
             cadence,
             next_ask: None,
             tunnel: None,
-            address: None,
         }
     }
 
@@ -140,19 +135,6 @@ impl Connector {
     }
 
     fn follow(&mut self, answer: Answer, now: Instant) {
-        if answer.private_address != self.address {
-            if let Some(old) = self.address.take()
-                && self.ip("del", old)
-            {
-                eprintln!("corral connector: took {old} off lo");
-            }
-            if let Some(new) = answer.private_address
-                && self.ip("replace", new)
-            {
-                eprintln!("corral connector: {new} is on lo");
-                self.address = Some(new);
-            }
-        }
         let wanted = answer.token.map(|token| Tunnel {
             token,
             ingress_version: answer.ingress_version,
@@ -197,28 +179,6 @@ impl Connector {
         match self.tunnel.as_ref()?.run {
             Run::Ended(at) => Some(at + self.cadence.restart),
             Run::Running(_) => None,
-        }
-    }
-
-    /// Runs busybox's `ip addr <verb> <address>/32 dev lo`, saying whether it did.
-    fn ip(&self, verb: &str, address: Ipv4Addr) -> bool {
-        let address = format!("{address}/32");
-        let ran = Command::new("busybox")
-            .args(["ip", "addr", verb, &address, "dev", "lo"])
-            .env("PATH", &self.path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status();
-        match ran {
-            Ok(status) if status.success() => true,
-            Ok(status) => {
-                eprintln!("corral connector: ip addr {verb} {address} dev lo failed ({status})");
-                false
-            }
-            Err(error) => {
-                eprintln!("corral connector: cannot run busybox ({error})");
-                false
-            }
         }
     }
 }
@@ -331,23 +291,15 @@ echo "$$ TUNNEL_TOKEN=$TUNNEL_TOKEN $*" >>"$dir/cloudflared.runs"
 exec sleep 300
 "#;
 
-    /// Records its arguments in `busybox.runs` beside the link it was run by.
-    const FAKE_BUSYBOX: &str = r#"#!/bin/sh
-echo "$*" >>"${0%/*}/busybox.runs"
-"#;
-
-    /// The fake programs, written once so no test runs one while it is open.
-    fn programs() -> &'static Path {
-        static DIR: OnceLock<PathBuf> = OnceLock::new();
-        DIR.get_or_init(|| {
+    /// The fake `cloudflared`, written once so no test runs it while it is open.
+    fn cloudflared_program() -> &'static Path {
+        static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+        PROGRAM.get_or_init(|| {
             use std::os::unix::fs::PermissionsExt;
-            let dir = scratch("programs");
-            for (name, script) in [("cloudflared", FAKE_CLOUDFLARED), ("busybox", FAKE_BUSYBOX)] {
-                let program = dir.join(name);
-                std::fs::write(&program, script).unwrap();
-                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            dir
+            let program = scratch("programs").join("cloudflared");
+            std::fs::write(&program, FAKE_CLOUDFLARED).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            program
         })
     }
 
@@ -361,12 +313,10 @@ echo "$*" >>"${0%/*}/busybox.runs"
         dir
     }
 
-    /// The PATH of one test: links to the fake programs, which record beside them.
+    /// The PATH of one test: a link to the fake `cloudflared`, which records beside it.
     fn bin(test: &str) -> PathBuf {
         let dir = scratch(test);
-        for name in ["cloudflared", "busybox"] {
-            std::os::unix::fs::symlink(programs().join(name), dir.join(name)).unwrap();
-        }
+        std::os::unix::fs::symlink(cloudflared_program(), dir.join("cloudflared")).unwrap();
         dir
     }
 
@@ -376,10 +326,6 @@ echo "$*" >>"${0%/*}/busybox.runs"
             .lines()
             .map(str::to_owned)
             .collect()
-    }
-
-    fn busybox(bin: &Path) -> Vec<String> {
-        lines(bin, "busybox.runs")
     }
 
     /// The pid and arguments of each run of `cloudflared`, once there are `count`.
@@ -410,8 +356,8 @@ echo "$*" >>"${0%/*}/busybox.runs"
         format!("TUNNEL_TOKEN={token} tunnel --no-autoupdate run")
     }
 
-    fn tunnel(token: &str, version: u64, address: Option<&str>) -> Value {
-        json!({"token": token, "privateAddress": address, "ingressVersion": version})
+    fn tunnel(token: &str, version: u64) -> Value {
+        json!({"token": token, "privateAddress": "10.96.0.7", "ingressVersion": version})
     }
 
     fn no_tunnel() -> Value {
@@ -423,9 +369,9 @@ echo "$*" >>"${0%/*}/busybox.runs"
     }
 
     #[test]
-    fn a_tunnel_runs_cloudflared_with_its_token_and_puts_the_address_on_lo() {
+    fn a_tunnel_runs_cloudflared_with_its_token() {
         let bin = bin("runs");
-        let corral = Fake::answering(tunnel("token-one", 1, Some("100.64.0.7")));
+        let corral = Fake::answering(tunnel("token-one", 1));
         let mut connector = Connector::new(bin.as_os_str(), CADENCE);
         let start = Instant::now();
         let wait = connector.step(&corral, start);
@@ -438,18 +384,9 @@ echo "$*" >>"${0%/*}/busybox.runs"
         let runs = cloudflared(&bin, 1);
         assert_eq!(runs[0].1, args("token-one"));
         assert!(alive(runs[0].0));
-        assert_eq!(busybox(&bin), ["ip addr replace 100.64.0.7/32 dev lo"]);
 
-        corral.answer(tunnel("token-one", 1, Some("100.64.0.9")));
         connector.step(&corral, after(start, 60_000));
-        assert_eq!(
-            busybox(&bin),
-            [
-                "ip addr replace 100.64.0.7/32 dev lo",
-                "ip addr del 100.64.0.7/32 dev lo",
-                "ip addr replace 100.64.0.9/32 dev lo",
-            ]
-        );
+        assert_eq!(corral.asked.get(), 2);
         assert_eq!(
             cloudflared(&bin, 1),
             runs,
@@ -476,7 +413,7 @@ echo "$*" >>"${0%/*}/busybox.runs"
             connector.step(&corral, after(start, at));
             assert_eq!(corral.asked.get(), asked, "at {at}ms");
         }
-        corral.answer(tunnel("token-one", 1, None));
+        corral.answer(tunnel("token-one", 1));
         connector.step(&corral, after(start, 30_000));
         assert_eq!(corral.asked.get(), 3);
         cloudflared(&bin, 1);
@@ -484,26 +421,25 @@ echo "$*" >>"${0%/*}/busybox.runs"
             connector.step(&corral, after(start, at));
             assert_eq!(corral.asked.get(), asked, "at {at}ms");
         }
-        assert_eq!(busybox(&bin), Vec::<String>::new());
     }
 
     #[test]
     fn a_changed_token_or_ingress_version_runs_cloudflared_again() {
         let bin = bin("changes");
-        let corral = Fake::answering(tunnel("token-one", 1, None));
+        let corral = Fake::answering(tunnel("token-one", 1));
         let mut connector = Connector::new(bin.as_os_str(), CADENCE);
         let start = Instant::now();
         connector.step(&corral, start);
         let first = cloudflared(&bin, 1)[0].0;
 
-        corral.answer(tunnel("token-one", 2, None));
+        corral.answer(tunnel("token-one", 2));
         connector.step(&corral, after(start, 60_000));
         let runs = cloudflared(&bin, 2);
         assert!(!alive(first));
         assert_eq!(runs[1].1, args("token-one"));
         assert!(alive(runs[1].0));
 
-        corral.answer(tunnel("token-two", 2, None));
+        corral.answer(tunnel("token-two", 2));
         connector.step(&corral, after(start, 120_000));
         let runs = cloudflared(&bin, 3);
         assert!(!alive(runs[1].0));
@@ -512,9 +448,9 @@ echo "$*" >>"${0%/*}/busybox.runs"
     }
 
     #[test]
-    fn an_answer_without_a_tunnel_ends_cloudflared_and_takes_the_address_off_lo() {
+    fn an_answer_without_a_tunnel_ends_cloudflared() {
         let bin = bin("gone");
-        let corral = Fake::answering(tunnel("token-one", 1, Some("100.64.0.7")));
+        let corral = Fake::answering(tunnel("token-one", 1));
         let mut connector = Connector::new(bin.as_os_str(), CADENCE);
         let start = Instant::now();
         connector.step(&corral, start);
@@ -523,13 +459,6 @@ echo "$*" >>"${0%/*}/busybox.runs"
         corral.answer(no_tunnel());
         connector.step(&corral, after(start, 60_000));
         assert!(!alive(running));
-        assert_eq!(
-            busybox(&bin),
-            [
-                "ip addr replace 100.64.0.7/32 dev lo",
-                "ip addr del 100.64.0.7/32 dev lo",
-            ]
-        );
         for (at, asked) in [(74_999, 2), (75_000, 3)] {
             connector.step(&corral, after(start, at));
             assert_eq!(corral.asked.get(), asked, "asking goes on, at {at}ms");
@@ -541,7 +470,7 @@ echo "$*" >>"${0%/*}/busybox.runs"
     fn cloudflared_that_ends_runs_again_after_5_seconds() {
         let bin = bin("restart");
         std::fs::write(bin.join("crash"), "").unwrap();
-        let corral = Fake::answering(tunnel("token-one", 1, None));
+        let corral = Fake::answering(tunnel("token-one", 1));
         let mut connector = Connector::new(bin.as_os_str(), CADENCE);
         let start = Instant::now();
         connector.step(&corral, start);
@@ -572,7 +501,7 @@ echo "$*" >>"${0%/*}/busybox.runs"
     #[test]
     fn what_runs_goes_on_while_corral_cannot_answer() {
         let bin = bin("unanswered");
-        let corral = Fake::answering(tunnel("token-one", 1, Some("100.64.0.7")));
+        let corral = Fake::answering(tunnel("token-one", 1));
         let mut connector = Connector::new(bin.as_os_str(), CADENCE);
         let start = Instant::now();
         connector.step(&corral, start);
@@ -588,7 +517,6 @@ echo "$*" >>"${0%/*}/busybox.runs"
         assert_eq!(corral.asked.get(), 4, "it keeps asking every 60 seconds");
         assert!(alive(running));
         assert_eq!(cloudflared(&bin, 1).len(), 1);
-        assert_eq!(busybox(&bin), ["ip addr replace 100.64.0.7/32 dev lo"]);
     }
 
     #[test]

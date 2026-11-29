@@ -1,5 +1,3 @@
-use std::net::Ipv4Addr;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use corral_core::domain::{
@@ -761,23 +759,6 @@ impl SandboxRepo for Store {
             .iter()
             .map(|hostname| parsed("hostname", Hostname::parse(hostname)))
             .collect()
-    }
-
-    async fn private_addresses_taken(&self) -> Result<Vec<Ipv4Addr>> {
-        let taken: Vec<String> = on_pool!(self.pool, |pool| {
-            sqlx::query_scalar(
-                "select private_address from sandboxes where private_address is not null",
-            )
-            .fetch_all(pool)
-            .await
-        })
-        .map_err(db_error)?;
-        let mut taken = taken
-            .iter()
-            .map(|address| parsed("private address", address.parse()))
-            .collect::<Result<Vec<Ipv4Addr>>>()?;
-        taken.sort();
-        Ok(taken)
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

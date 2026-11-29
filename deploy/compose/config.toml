@@ -31,7 +31,6 @@ public_host = "corral.example.lan"
 # enabled = true
 # max_per_member = 4
 # templates = ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"]
-# private_pool = "100.64.0.0/16"
 
 # Public reach goes through one Cloudflare Tunnel per sandbox that exposes a port, with its
 # public hostnames under domain, the zone's domain. Set the API token in .env as the variable

@@ -505,11 +505,10 @@ eventually() {
 
 cloudflared_runs() { docker exec "$connector" /bin/busybox cat /cloudflared.runs; }
 cloudflared_running() { docker exec "$connector" /bin/busybox ps -o args | grep -c '^/bin/busybox sleep 1000$'; }
-private_address() { docker exec "$server" ip -4 -o addr show dev lo | grep -o '100\.64\.0\.9/32'; }
 
 # The connector beside a sandbox, as both engines run it: the overlay image's `corral connector`
-# under tini, in the sandbox's network namespace, with NET_ADMIN as its one capability and the
-# sandbox's own token file at /etc/corral/sandbox.json. The sandbox here fakes Corral's API with
+# under tini, in the sandbox's network namespace, without any capability and with the sandbox's
+# own token file at /etc/corral/sandbox.json. The sandbox here fakes Corral's API with
 # the answer in its /answer, and a fake cloudflared takes the real one's place.
 check_connector() {
   base=connector
@@ -527,7 +526,7 @@ done
 body=$(cat /answer)
 printf 'HTTP/1.1 200 OK\r\ncontent-length: %s\r\nconnection: close\r\n\r\n%s' "${#body}" "$body"
 EOF2
-  echo '{"token": "tunnel-token-test", "privateAddress": "100.64.0.9", "ingressVersion": 1}' \
+  echo '{"token": "tunnel-token-test", "privateAddress": "10.96.0.9", "ingressVersion": 1}' \
     >"$dir/sandbox/answer"
   chmod 0755 "$dir/sandbox/fake-corral"
   cat >"$dir/connector/libexec/cloudflared" <<'EOF2'
@@ -546,7 +545,7 @@ EOF2
   tar -C "$dir/sandbox" -cf - . | docker cp - "$server:/"
   docker start "$server" >/dev/null
   docker create --name "$connector" --network "container:$server" --cap-drop ALL \
-    --cap-add NET_ADMIN --entrypoint /bin/tini "$overlay" -- /bin/corral connector >/dev/null
+    --entrypoint /bin/tini "$overlay" -- /bin/corral connector >/dev/null
   tar -C "$dir/connector" --owner=0 --group=0 --numeric-owner -cf - . |
     docker cp - "$connector:/"
   docker start "$connector" >/dev/null
@@ -554,8 +553,6 @@ EOF2
   check "a tunnel in Corral's answer runs cloudflared with its token" \
     "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" \
     "$(eventually "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" cloudflared_runs 30)"
-  check "the private address goes on the sandbox's lo" "100.64.0.9/32" \
-    "$(eventually 100.64.0.9/32 private_address 10)"
   check "the connector asks Corral with the sandbox's own token" \
     "GET /api/sandbox/connector HTTP/1.1
 authorization: Bearer corral_sbx_test" \
@@ -564,7 +561,6 @@ authorization: Bearer corral_sbx_test" \
   docker exec "$server" sh -c \
     'echo "{\"token\": null, \"privateAddress\": null, \"ingressVersion\": 1}" >/answer'
   check "an answer without a tunnel ends cloudflared" 0 "$(eventually 0 cloudflared_running 80)"
-  check "and takes the private address off lo" "" "$(eventually "" private_address 10)"
   check "and the connector goes on" true \
     "$(docker inspect --format '{{.State.Running}}' "$connector")"
   check "the connector never prints the tunnel's token" 0 \

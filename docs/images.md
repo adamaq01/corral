@@ -188,8 +188,8 @@ and idles until the sandbox has a tunnel, so a sandbox's first exposure needs no
 from sleep adds it once public reach is on, and removes it once public reach is off. A sandbox
 that started before public reach was turned on says **Restart to apply** until its next start. The
 connector is a container of its own from the overlay image, in the sandbox's network namespace.
-It runs `/bin/tini -- /bin/corral connector` as root with `NET_ADMIN` as its one capability, and
-has the sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-only at
+It runs `/bin/tini -- /bin/corral connector` as root without any capability, and has the
+sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-only at
 `/etc/corral/sandbox.json`. Nothing of it runs in the sandbox. The **Public reach** sections of
 [the chart's README](../deploy/helm/corral/README.md#public-reach) and
 [the Compose README](../deploy/compose/README.md#public-reach) say how to turn public reach on.
@@ -210,8 +210,9 @@ there is none and every 60 seconds while there is one. While there is one, it ru
 never on its command line, its output on the connector's standard error. `cloudflared` serves its
 metrics on `localhost:20241`, in the network the connector shares with the sandbox. When
 `cloudflared` ends, the connector runs it again 5 seconds later, and at once when the token or
-the tunnel's ingress changes. It puts the sandbox's private address on `lo` as a `/32` while
-Corral names one, and takes it off once Corral names none. An answer without a tunnel ends
+the tunnel's ingress changes. `cloudflared` reaches a private port at the sandbox's private
+address, which the engine gives: the sandbox container's own address on Docker, and the cluster
+address of the Service `<id>-private` on Kubernetes. An answer without a tunnel ends
 `cloudflared`, and the connector keeps asking. While Corral does not answer, what runs keeps
 running. The connector never prints a token.
 

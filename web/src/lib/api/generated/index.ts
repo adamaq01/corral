@@ -219,11 +219,6 @@ export type LockedBool = { value: boolean, source: Source, };
 export type LockedNumber = { value: number, source: Source, };
 
 /**
- * A private address pool and who owns it: the admin changes only what the database owns.
- */
-export type LockedPool = { value: string | null, source: Source, };
-
-/**
  * Ports and who owns them: the admin changes only what the database owns.
  */
 export type LockedPorts = { value: AllowedPorts, source: Source, };
@@ -372,28 +367,20 @@ accounts: string | null,
 opkssh: string | null, };
 
 /**
- * Whether members may expose ports outside the home network, and on the private network too.
+ * Whether members may expose ports outside the home network.
  */
-export type PublicOffer = { offered: boolean,
-/**
- * The admin names a private address pool, which a private port needs.
- */
-privateNetwork: boolean, };
+export type PublicOffer = { offered: boolean, };
 
 export type PublicSettings = {
 /**
  * The config sets a tunnel, which turning exposing on needs.
  */
-tunnelAvailable: boolean, enabled: LockedBool, maxPerMember: LockedNumber, templates: LockedTemplates, privatePool: LockedPool, };
+tunnelAvailable: boolean, enabled: LockedBool, maxPerMember: LockedNumber, templates: LockedTemplates, };
 
 /**
  * The database part of the public settings; `null` leaves the built-in default.
  */
-export type PublicSettingsChange = { enabled: boolean | null, maxPerMember: number | null, templates: Array<string> | null,
-/**
- * A range such as `100.64.0.0/16`.
- */
-privatePool: string | null, };
+export type PublicSettingsChange = { enabled: boolean | null, maxPerMember: number | null, templates: Array<string> | null, };
 
 /**
  * The ports a sandbox asks to be reached on, and the address and ports the platform has in force.

@@ -248,7 +248,7 @@ the sandbox's own. The sandbox's member exposes each port from its **Reach** car
 `corral expose` inside it. An HTTP or HTTPS port goes at a public hostname, such as
 `https://bob.example.com`, which Cloudflare Access lets only the member open unless the member
 chooses **Anyone**. Any TCP or UDP port goes at the sandbox's private address, such as
-`100.64.0.1:5432`, which devices enrolled in your Zero Trust organization reach through WARP,
+`172.18.0.3:5432`, which devices enrolled in your Zero Trust organization reach through WARP,
 the Cloudflare One client.
 
 Once public reach is on, a container `corral-<sandbox id>-connector` runs beside each sandbox,
@@ -283,7 +283,6 @@ domain = "example.com"
 
 [public]
 enabled = true
-private_pool = "100.64.0.0/16"
 ```
 
 `[public]` also takes `max_per_member` (4 by default) and `templates`. Each field it sets is
@@ -304,12 +303,27 @@ member a list of their own in **People**, such as `{{ sandbox }}-{{ user }}.{{ d
 `{{ port }}-{{ sandbox }}-{{ user }}.{{ domain }}`. A hostname deeper than one level under the
 zone needs Cloudflare's Advanced Certificate Manager.
 
-A private address answers on every port its sandbox listens on, and every enrolled device
-reaches it until Gateway policies say otherwise. The private network needs a one-time Zero Trust
-setup: VoidAuth or another identity provider for Access and WARP, Gateway's proxy for TCP and
-UDP, the pool sent through WARP in split tunnels, device enrollment for the members, and a
-Gateway policy that blocks the pool, with an allow for each member. Each member then installs
-WARP, logs in with your team name, and connects to `<address>:<port>`. The chart's
+A sandbox's private address is its container's own address on the `corral-sandboxes` network,
+the lowest one free when Corral makes the sandbox. The container keeps it through sleep, wake
+and every remake, until the sandbox is deleted. A container an older Corral made gets its
+address at the sandbox's next start, which remakes it; a private port exposed before then stays
+**being set up**, and the next change to the sandbox's exposed ports after that start finishes
+it. The address answers on every port the sandbox listens on, not only the exposed ones, while on
+Kubernetes it answers on the exposed private ports alone. Every enrolled device reaches it until
+Gateway policies say otherwise.
+
+The private network needs a one-time Zero Trust setup: VoidAuth or another identity provider for
+Access and WARP, Gateway's proxy for TCP and UDP, the network's subnet sent through WARP in split
+tunnels, device enrollment for the members, and a Gateway policy that blocks the subnet, with an
+allow for each member. This shows the subnet, such as `172.18.0.0/16`:
+
+```sh
+docker network inspect --format '{{(index .IPAM.Config 0).Subnet}}' corral-sandboxes
+```
+
+In split tunnels' **Exclude** mode, the default list's `172.16.0.0/12` contains such a subnet,
+so that entry is replaced with its parts outside the subnet. Each member then installs WARP,
+logs in with your team name, and connects to `<address>:<port>`. The chart's
 [Public reach](../helm/corral/README.md#public-reach) has each step, what Corral makes at
 Cloudflare in full, and what each template function gives.
 

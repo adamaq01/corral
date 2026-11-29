@@ -15,7 +15,6 @@ use corral_frontdoor_gate::GateConfig;
 use corral_identity_oidc::OidcConfig;
 use corral_secrets_vault::VaultConfig;
 use corral_tunnel_cloudflare::CloudflareConfig;
-use ipnet::Ipv4Net;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -219,8 +218,6 @@ pub struct Public {
     pub max_per_member: Option<usize>,
     /// Jinja templates for public hostnames, tried first to last.
     pub templates: Option<HostnameTemplates>,
-    /// The range private addresses come from, such as `100.64.0.0/16`.
-    pub private_pool: Option<Ipv4Net>,
 }
 
 /// The tunnelling service public reach goes through.
@@ -350,7 +347,6 @@ impl Config {
             public_enabled: self.public.enabled,
             public_max_per_member: self.public.max_per_member,
             public_templates: self.public.templates.clone(),
-            public_private_pool: self.public.private_pool,
         }
     }
 }
@@ -901,10 +897,9 @@ mod tests {
                 configured.public_enabled,
                 configured.public_max_per_member,
                 configured.public_templates,
-                configured.public_private_pool,
             )
         };
-        assert_eq!(public(MINIMAL), (None, None, None, None));
+        assert_eq!(public(MINIMAL), (None, None, None));
         let own = HostnameTemplates::new(vec![
             "{{ sandbox }}-{{ user }}.{{ domain }}".to_owned(),
             "{{ hash(8, user, sandbox, port) }}.{{ domain }}".to_owned(),
@@ -914,19 +909,13 @@ mod tests {
             public(&format!(
                 "{MINIMAL}\n[public]\nenabled = true\nmax_per_member = 2\n\
                  templates = [\"{{{{ sandbox }}}}-{{{{ user }}}}.{{{{ domain }}}}\", \
-                 \"{{{{ hash(8, user, sandbox, port) }}}}.{{{{ domain }}}}\"]\n\
-                 private_pool = \"100.64.0.0/16\"\n{MEMORY_TUNNEL}"
+                 \"{{{{ hash(8, user, sandbox, port) }}}}.{{{{ domain }}}}\"]\n{MEMORY_TUNNEL}"
             )),
-            (
-                Some(true),
-                Some(2),
-                Some(own),
-                Some("100.64.0.0/16".parse().unwrap())
-            )
+            (Some(true), Some(2), Some(own))
         );
         assert_eq!(
             public(&format!("{MINIMAL}\n[public]\nenabled = false")),
-            (Some(false), None, None, None)
+            (Some(false), None, None)
         );
     }
 
@@ -946,8 +935,8 @@ mod tests {
                 "template 1: invalid operation: random(n) takes n from 4 to 32",
             ),
             (
-                r#"private_pool = "100.64.0.0/33""#,
-                "invalid IP address syntax",
+                r#"private_pool = "100.64.0.0/16""#,
+                "unknown field `private_pool`",
             ),
             (
                 "max_per_member = 0",

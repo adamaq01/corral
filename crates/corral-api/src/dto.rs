@@ -116,21 +116,18 @@ impl From<&ReachSettings> for ReachOfferDto {
     }
 }
 
-/// Whether members may expose ports outside the home network, and on the private network too.
+/// Whether members may expose ports outside the home network.
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "PublicOffer")]
 pub(crate) struct PublicOfferDto {
     offered: bool,
-    /// The admin names a private address pool, which a private port needs.
-    private_network: bool,
 }
 
 impl From<&PublicSettings> for PublicOfferDto {
     fn from(settings: &PublicSettings) -> Self {
         Self {
             offered: settings.enabled,
-            private_network: settings.private_pool.is_some(),
         }
     }
 }
@@ -1098,7 +1095,6 @@ pub(crate) struct PublicSettingsDto {
     enabled: LockedBool,
     max_per_member: LockedNumber,
     templates: LockedTemplates,
-    private_pool: LockedPool,
 }
 
 impl From<PublicView> for PublicSettingsDto {
@@ -1114,10 +1110,6 @@ impl From<PublicView> for PublicSettingsDto {
                 value: view.templates.value.into(),
                 source: view.templates.source,
             },
-            private_pool: LockedPool {
-                value: view.private_pool.value.map(|pool| pool.to_string()),
-                source: view.private_pool.source,
-            },
         }
     }
 }
@@ -1129,13 +1121,6 @@ pub(crate) struct LockedTemplates {
     source: Source,
 }
 
-/// A private address pool and who owns it: the admin changes only what the database owns.
-#[derive(Serialize, TS)]
-pub(crate) struct LockedPool {
-    value: Option<String>,
-    source: Source,
-}
-
 /// The database part of the public settings; `null` leaves the built-in default.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1144,8 +1129,6 @@ pub(crate) struct PublicSettingsChangeDto {
     enabled: Option<bool>,
     max_per_member: Option<usize>,
     templates: Option<Vec<String>>,
-    /// A range such as `100.64.0.0/16`.
-    private_pool: Option<String>,
 }
 
 impl TryFrom<PublicSettingsChangeDto> for PublicChange {
@@ -1156,16 +1139,6 @@ impl TryFrom<PublicSettingsChangeDto> for PublicChange {
             enabled: change.enabled,
             max_per_member: change.max_per_member,
             templates: change.templates.map(HostnameTemplates::new).transpose()?,
-            private_pool: change
-                .private_pool
-                .map(|pool| {
-                    pool.parse().map_err(|_| {
-                        Error::Invalid(format!(
-                            "privatePool {pool:?} must be a range such as 100.64.0.0/16"
-                        ))
-                    })
-                })
-                .transpose()?,
         })
     }
 }

@@ -99,7 +99,6 @@
 {{- if kindIs "bool" .Values.public.enabled }}{{ $_ := set $public "enabled" .Values.public.enabled }}{{ end }}
 {{- with .Values.public.maxPerMember }}{{ $_ := set $public "max_per_member" (int .) }}{{ end }}
 {{- with .Values.public.templates }}{{ $_ := set $public "templates" . }}{{ end }}
-{{- with .Values.public.privatePool }}{{ $_ := set $public "private_pool" . }}{{ end }}
 {{- $sandboxBaseUrl := printf "http://%s.%s.svc:%d" (include "corral.fullname" .) .Release.Namespace (int .Values.service.port) }}
 {{- $config := dict
   "http" (dict "base_url" .Values.baseUrl "sandbox_base_url" $sandboxBaseUrl "trust_forwarded_for" .Values.trustForwardedFor)

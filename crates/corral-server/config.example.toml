@@ -87,8 +87,6 @@ max_running = 6
 # Jinja templates that name public hostnames, tried first to last, with user, sandbox, port,
 # domain, random(n) and hash(n, ...). A member's own list replaces these.
 # templates = ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"]
-# The range private addresses come from.
-# private_pool = "100.64.0.0/16"
 
 # The tunnel public reach goes through: one Cloudflare Tunnel per sandbox that exposes a port,
 # with its public hostnames under domain, the zone's domain. [public] enabled = true needs it.

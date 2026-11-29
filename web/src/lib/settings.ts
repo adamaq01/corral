@@ -75,8 +75,6 @@ export type PublicView = {
 	maxPerMember: Locked<number | null>;
 	/** Tried first to last. */
 	templates: Locked<string[]>;
-	/** Empty for none. */
-	privatePool: Locked<string>;
 };
 
 export type RegistriesView = { registries: Row<RegistryEntry>[] };
@@ -94,9 +92,6 @@ export const ALLOWED_PORTS_RULE = 'At least one port, each as number/tcp or numb
 export const MAX_TEMPLATES = 8;
 export const TEMPLATES_HELP =
 	'Jinja templates, tried first to last: {{ user }}, {{ sandbox }}, {{ port }}, {{ domain }}, random(16), hash(16, user, sandbox).';
-export const POOL_HELP = 'A range members reach through WARP, such as 100.64.0.0/16.';
-/** An IPv4 range such as `100.64.0.0/16`, as an input's `pattern`. */
-export const POOL_PATTERN = '(?:[0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}';
 
 /** The ports `text` lists for members to choose from; null when it lists none or breaks the rule. */
 export function allowedPorts(text: string): Port[] | null {
@@ -185,13 +180,11 @@ export function reachChange(view: ReachView): ReachSettingsChange {
 }
 
 export function publicView(settings: PublicSettings): PublicView {
-	const { value: pool, source } = settings.privatePool;
 	return {
 		tunnelAvailable: settings.tunnelAvailable,
 		enabled: locked(settings.enabled),
 		maxPerMember: locked(settings.maxPerMember),
-		templates: locked(settings.templates),
-		privatePool: locked({ value: pool ?? '', source })
+		templates: locked(settings.templates)
 	};
 }
 
@@ -200,8 +193,7 @@ export function publicChange(view: PublicView): PublicSettingsChange {
 	return {
 		enabled: unlocked(view.enabled),
 		maxPerMember: unlocked(view.maxPerMember),
-		templates: templates && templatesChange(templates),
-		privatePool: unlocked(view.privatePool)?.trim() || null
+		templates: templates && templatesChange(templates)
 	};
 }
 

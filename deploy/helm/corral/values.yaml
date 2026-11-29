@@ -209,8 +209,6 @@ public:
   # public.templates are the Jinja templates that name public hostnames, tried first to last,
   # such as ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"].
   templates: null
-  # public.privatePool is the IPv4 range private addresses come from, such as 100.64.0.0/16.
-  privatePool: ""
 
 # tunnel is the tunnel public reach goes through, which carries sandboxes' ports outside the home
 # network. Without one, public reach cannot be turned on.

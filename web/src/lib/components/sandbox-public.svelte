@@ -42,9 +42,7 @@
 		if (ports.length > 0) {
 			return 'The ports it exposes outside the home network.';
 		}
-		return offer.privateNetwork
-			? 'Nothing is exposed outside the home network. Expose a port at a public hostname, or on the private network for devices running WARP.'
-			: 'Nothing is exposed outside the home network. Expose a port at a public hostname.';
+		return 'Nothing is exposed outside the home network. Expose a port at a public hostname, or on the private network for devices running WARP.';
 	});
 
 	function ask(exposed: ExposedPort) {
@@ -142,7 +140,7 @@
 	{/if}
 </div>
 
-<ExposeDialog bind:open={exposing} name={sandbox.name} {offer} {email} onexposed={onchanged} />
+<ExposeDialog bind:open={exposing} name={sandbox.name} {email} onexposed={onchanged} />
 
 <ConfirmDialog
 	bind:open={unexposing}

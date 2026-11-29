@@ -18,8 +18,8 @@ const tcp = (number: number): Port => ({ number, protocol: 'tcp' });
 const udp = (number: number): Port => ({ number, protocol: 'udp' });
 
 const anyPort: ReachOffer = { offered: true, ports: 'any' };
-const noPublic: PublicOffer = { offered: false, privateNetwork: false };
-const publicOffer: PublicOffer = { offered: true, privateNetwork: true };
+const noPublic: PublicOffer = { offered: false };
+const publicOffer: PublicOffer = { offered: true };
 
 function atHostname(port: Port, hostname: string, extra: Partial<ExposedPort> = {}): ExposedPort {
 	return {
@@ -608,23 +608,6 @@ test('unexposing asks first, without a typed name, and the port goes', async ({ 
 	await expect(toast(page)).toContainText('Unexposed 8080/tcp');
 	await expect(publicPart(card).getByRole('listitem')).toHaveCount(1);
 	await expect(publicPart(card).getByRole('listitem')).toContainText('100.64.0.1:5432');
-});
-
-test('where the private network is not offered, a port is exposed only at a public hostname', async ({
-	page
-}) => {
-	const { card } = await open(page, main({ state: 'running' }, null), {
-		public: { offered: true, privateNetwork: false }
-	});
-	await expect(publicPart(card)).toContainText(
-		'Nothing is exposed outside the home network. Expose a port at a public hostname.'
-	);
-	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
-	const dialog = exposeDialog(page);
-	await expect(dialog.getByRole('radio', { name: 'On the private network' })).toHaveCount(0);
-	await expect(dialog.getByRole('radio', { name: 'As a public hostname' })).toHaveCount(0);
-	await expect(dialog.getByRole('switch', { name: 'HTTPS origin' })).toBeVisible();
-	await expect(dialog.getByRole('radio', { name: 'Only me' })).toBeChecked();
 });
 
 test('a member with no email address is told "Only me" needs one, and may choose Anyone', async ({

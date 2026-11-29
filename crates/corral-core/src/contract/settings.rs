@@ -168,13 +168,11 @@ async fn public_settings_round_trip(settings: &dyn SettingsRepo) {
             enabled: Some(true),
             max_per_member: Some(6),
             templates: Some(templates),
-            private_pool: Some("100.64.0.0/16".parse().expect("valid pool")),
         },
         PublicChange {
             enabled: Some(false),
             max_per_member: None,
             templates: None,
-            private_pool: Some("10.99.0.0/24".parse().expect("valid pool")),
         },
         PublicChange::default(),
     ] {

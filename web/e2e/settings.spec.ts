@@ -438,7 +438,6 @@ test.describe('an admin', () => {
 		const card = settingsCard(page, 'Public');
 		const enabled = card.getByRole('switch', { name: 'Members may expose ports' });
 		const perMember = card.getByLabel('Exposed ports per member');
-		const pool = card.getByLabel('Private address pool');
 		const templates = card.getByRole('group', { name: 'Hostname templates' });
 
 		await expect(enabled).toBeChecked();
@@ -447,14 +446,9 @@ test.describe('an admin', () => {
 		await expect(perMember).toHaveValue('4');
 		await expect(perMember).toBeEditable();
 		await expect(perMember).not.toHaveAccessibleDescription(/Set in config/);
-		await expect(pool).toHaveValue('10.99.0.0/24');
-		await expect(pool).toBeDisabled();
-		await expect(pool).toHaveAccessibleDescription(
-			/^Set in config A range members reach through WARP, such as 100\.64\.0\.0\/16/
-		);
 		await expect(templates).toHaveAccessibleDescription(templatesHelp);
 		expect(await templateValues(templates)).toEqual(defaultTemplates);
-		await expect(card.getByText('Set in config')).toHaveCount(2);
+		await expect(card.getByText('Set in config')).toHaveCount(1);
 
 		await templates.getByRole('button', { name: 'Add template' }).click();
 		await expect(templates.getByLabel('Template 3', { exact: true })).toBeFocused();
@@ -478,8 +472,7 @@ test.describe('an admin', () => {
 				body: {
 					enabled: null,
 					maxPerMember: 2,
-					templates: ['{{ sandbox }}-{{ user }}.{{ domain }}', '{{ user }}.{{ domain }}'],
-					privatePool: null
+					templates: ['{{ sandbox }}-{{ user }}.{{ domain }}', '{{ user }}.{{ domain }}']
 				}
 			}
 		]);
@@ -492,8 +485,7 @@ test.describe('an admin', () => {
 					tunnelAvailable: false,
 					enabled: { value: false, source: 'database' },
 					maxPerMember: { value: 4, source: 'database' },
-					templates: { value: ['{{ sandbox }}-{{ user }}.{{ domain }}'], source: 'config' },
-					privatePool: { value: null, source: 'database' }
+					templates: { value: ['{{ sandbox }}-{{ user }}.{{ domain }}'], source: 'config' }
 				} satisfies PublicSettings
 			})
 		);
@@ -510,7 +502,6 @@ test.describe('an admin', () => {
 		for (const action of ['Add template', 'Move template 1 up', 'Remove template 1']) {
 			await expect(templates.getByRole('button', { name: action })).toBeDisabled();
 		}
-		await expect(card.getByLabel('Private address pool')).toHaveValue('');
 	});
 
 	test('refuses templates naming something unknown, with the sentence Corral answers', async ({
@@ -590,9 +581,7 @@ test.describe('an admin', () => {
 			expect(await second.json()).toEqual({
 				error: 'limit reached: you already expose 1 port, the most this Corral allows'
 			});
-			expect(sent).toEqual([
-				{ enabled: null, maxPerMember: 1, templates: defaultTemplates, privatePool: null }
-			]);
+			expect(sent).toEqual([{ enabled: null, maxPerMember: 1, templates: defaultTemplates }]);
 		} finally {
 			await page.request.put('/api/admin/settings/public', { data: {} });
 			await member.delete('/api/me');
@@ -918,8 +907,7 @@ const configuredPublic: PublicSettings = {
 	tunnelAvailable: true,
 	enabled: { value: true, source: 'config' },
 	maxPerMember: { value: 4, source: 'database' },
-	templates: { value: defaultTemplates, source: 'database' },
-	privatePool: { value: '10.99.0.0/24', source: 'config' }
+	templates: { value: defaultTemplates, source: 'database' }
 };
 
 /** The card of the settings page titled `title`. */

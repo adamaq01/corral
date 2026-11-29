@@ -1,5 +1,3 @@
-use std::net::Ipv4Addr;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -113,8 +111,6 @@ pub trait SandboxRepo: Send + Sync {
     ) -> Result<()>;
     /// Every hostname some sandbox exposes a port at.
     async fn hostnames_taken(&self) -> Result<Vec<Hostname>>;
-    /// Every private address some sandbox holds.
-    async fn private_addresses_taken(&self) -> Result<Vec<Ipv4Addr>>;
     /// What a client adapter of the front door last kept for the sandbox.
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>>;
     /// Keeps `state` for the client adapter in place of what it kept before. Does nothing unless

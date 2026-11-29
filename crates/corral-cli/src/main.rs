@@ -666,13 +666,13 @@ mod tests {
                 ]
             );
         }
-        let no_pool = Fake::answering(
+        let refused = Fake::answering(
             400,
-            json!({"error": "invalid: this Corral has no private address pool"}),
+            json!({"error": "invalid: this Corral does not expose sandboxes"}),
         );
         assert_eq!(
-            ran(&expose, &no_pool).0,
-            Err("invalid: this Corral has no private address pool".to_owned())
+            ran(&expose, &refused).0,
+            Err("invalid: this Corral does not expose sandboxes".to_owned())
         );
     }
 

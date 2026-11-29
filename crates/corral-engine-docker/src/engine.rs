@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use bollard::query_parameters::{
     RemoveVolumeOptions, RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{Docker, body_full};
-use corral_core::domain::{Reached, SandboxId, SandboxStatus};
+use corral_core::domain::{Port, Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RegistryLogins, RunningLimit, SandboxEngine, SandboxSpec, Started,
@@ -21,7 +22,7 @@ use tracing::{debug, info, warn};
 use crate::container;
 use crate::docker_error::is_not_found;
 use crate::docker_exec::DockerExec;
-use crate::{DockerConfig, image, inspection, session_files, status};
+use crate::{DockerConfig, image, inspection, pinning, session_files, status};
 
 const READY_POLL: Duration = Duration::from_millis(250);
 /// `corral-init` marks the sandbox ready once its accounts and home are written.
@@ -39,7 +40,7 @@ pub struct DockerEngine {
     running: Arc<dyn RunningLimit>,
     /// Held by a start from its capacity check until its container started, and by a create from
     /// its check of the ports it publishes until its container holds them, so concurrent starts
-    /// cannot pass the running limit together, nor two sandboxes take one port.
+    /// cannot pass the running limit together, nor two sandboxes take one port or one address.
     wakes: Mutex<()>,
 }
 
@@ -155,6 +156,32 @@ impl DockerEngine {
         Ok(())
     }
 
+    /// The lowest address of the network free for a sandbox's container to be pinned to. Runs
+    /// under `wakes`.
+    async fn free_address(&self) -> Result<Ipv4Addr> {
+        let network = &self.config.network;
+        let inspected = self
+            .docker
+            .inspect_network(network, None)
+            .await
+            .map_err(|err| Error::internal(format!("inspect the Docker network {network}"), err))?;
+        let filters = HashMap::from([("label", vec![format!("{MANAGED_BY}={MANAGER}")])]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|err| Error::internal("list sandboxes", err))?;
+        let pinned: Vec<Ipv4Addr> = containers
+            .iter()
+            .filter_map(|summary| container::pinned(summary.labels.as_ref()?))
+            .collect();
+        pinning::lowest_free(&inspected, &pinned)
+    }
+
     async fn inspect_named(&self, name: &str) -> Result<Option<ContainerInspectResponse>> {
         match self.docker.inspect_container(name, None).await {
             Ok(found) => Ok(Some(found)),
@@ -186,9 +213,14 @@ impl DockerEngine {
         spec: Option<&SandboxSpec>,
         current: ContainerInspectResponse,
     ) -> Result<ContainerInspectResponse> {
-        let recorded = container::Definition::recorded(id, &current)?;
+        let mut recorded = container::Definition::recorded(id, &current)?;
+        let address = match recorded.address {
+            Some(address) => address,
+            None => self.free_address().await?,
+        };
+        recorded.address = Some(address);
         let definition = match spec {
-            Some(spec) => container::Definition::new(id, spec)?,
+            Some(spec) => container::Definition::new(id, spec, address)?,
             None => recorded,
         };
         self.refuse_taken(id, &definition).await?;
@@ -375,10 +407,10 @@ impl SandboxEngine for DockerEngine {
             if self.inspect(id).await?.is_some() {
                 return Ok(());
             }
-            let definition = container::Definition::new(id, spec)?;
             let registries = self.logins.registries().await?;
             image::ensure_present(&self.docker, &spec.image, &registries).await?;
             let _publishing = self.wakes.lock().await;
+            let definition = container::Definition::new(id, spec, self.free_address().await?)?;
             self.refuse_taken(id, &definition).await?;
             self.docker
                 .create_volume(container::volume(id, spec))
@@ -488,6 +520,11 @@ impl SandboxEngine for DockerEngine {
             .await?
             .as_ref()
             .and_then(container::reached))
+    }
+
+    async fn private_address(&self, id: &SandboxId, _ports: &[Port]) -> Result<Ipv4Addr> {
+        let current = self.inspect(id).await?.ok_or_else(|| missing(id))?;
+        container::private_address(&current)
     }
 }
 

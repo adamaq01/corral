@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use corral_core::domain::{
     Allocation, HomeFiles, Port, ReachRequest, Reached, Resources, SandboxId,
@@ -74,6 +75,11 @@ pub fn home_secret_name(id: &SandboxId) -> String {
 #[must_use]
 pub fn reach_service_name(id: &SandboxId) -> String {
     format!("{}-reach", id.0)
+}
+
+#[must_use]
+pub fn private_service_name(id: &SandboxId) -> String {
+    format!("{}-private", id.0)
 }
 
 /// What a pod template takes from its sandbox's spec. The rest comes from the engine as it is
@@ -258,12 +264,6 @@ pub fn reach_service(
         annotations.insert(ADDRESS_POOL.to_owned(), pool.clone());
     }
     annotations.extend(workload.annotations.clone());
-    let port = |port: &Port| ServicePort {
-        name: Some(format!("p{}-{}", port.number(), port.protocol())),
-        port: i32::from(port.number()),
-        protocol: Some(port.protocol().to_string().to_ascii_uppercase()),
-        ..ServicePort::default()
-    };
     Some(Service {
         metadata: ObjectMeta {
             name: Some(reach_service_name(id)),
@@ -278,15 +278,69 @@ pub fn reach_service(
             allocate_load_balancer_node_ports: Some(false),
             external_traffic_policy: Some("Local".to_owned()),
             load_balancer_class: cfg.load_balancer_class.clone(),
-            selector: Some(BTreeMap::from([(
-                labels::SANDBOX_ID.to_owned(),
-                id.0.clone(),
-            )])),
-            ports: Some(reach.ports().iter().map(port).collect()),
+            selector: Some(selector(id)),
+            ports: Some(reach.ports().iter().copied().map(service_port).collect()),
             ..ServiceSpec::default()
         }),
         status: None,
     })
+}
+
+/// The `ClusterIP` Service whose address is the sandbox's private address, owned by its Sandbox
+/// `owner` so that it goes with it. It forwards only the ports it declares, so it declares each
+/// of `ports`.
+#[must_use]
+pub fn private_service(
+    id: &SandboxId,
+    ports: &[Port],
+    workload: &Workload,
+    owner: &Sandbox,
+) -> Service {
+    Service {
+        metadata: ObjectMeta {
+            name: Some(private_service_name(id)),
+            namespace: owner.metadata.namespace.clone(),
+            labels: Some(workload.labels.clone()),
+            annotations: Some(workload.annotations.clone()),
+            owner_references: owner.owner_ref(&()).map(|owner| vec![owner]),
+            ..ObjectMeta::default()
+        },
+        spec: Some(ServiceSpec {
+            type_: Some("ClusterIP".to_owned()),
+            ip_families: Some(vec!["IPv4".to_owned()]),
+            selector: Some(selector(id)),
+            ports: Some(ports.iter().copied().map(service_port).collect()),
+            ..ServiceSpec::default()
+        }),
+        status: None,
+    }
+}
+
+/// The address the cluster gave a sandbox's private Service.
+pub fn private_address(service: &Service) -> Result<Ipv4Addr> {
+    service
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.cluster_ip.as_deref()?.parse().ok())
+        .ok_or_else(|| {
+            Error::internal(
+                format!("Service {}", service.metadata.name.as_deref().unwrap_or("")),
+                "has no IPv4 cluster address",
+            )
+        })
+}
+
+fn selector(id: &SandboxId) -> BTreeMap<String, String> {
+    BTreeMap::from([(labels::SANDBOX_ID.to_owned(), id.0.clone())])
+}
+
+fn service_port(port: Port) -> ServicePort {
+    ServicePort {
+        name: Some(format!("p{}-{}", port.number(), port.protocol())),
+        port: i32::from(port.number()),
+        protocol: Some(port.protocol().to_string().to_ascii_uppercase()),
+        ..ServicePort::default()
+    }
 }
 
 /// The reach a sandbox's Service gives it: its ports, and its address once the load balancer
@@ -433,7 +487,7 @@ fn sandbox_container(workload: &Workload) -> Container {
 }
 
 /// The overlay image's `corral connector`, in the pod beside the sandbox container and outside its
-/// size: as root for `NET_ADMIN`, its one capability, with the sandbox's own token file.
+/// size, without any capability, with the sandbox's own token file.
 fn connector_container(cfg: &AgentSandboxConfig) -> Container {
     Container {
         name: CONNECTOR.to_owned(),
@@ -446,8 +500,8 @@ fn connector_container(cfg: &AgentSandboxConfig) -> Container {
             run_as_user: Some(ROOT),
             run_as_group: Some(ROOT),
             capabilities: Some(Capabilities {
-                add: Some(vec!["NET_ADMIN".to_owned()]),
                 drop: Some(vec!["ALL".to_owned()]),
+                ..Capabilities::default()
             }),
             ..SecurityContext::default()
         }),
@@ -560,7 +614,10 @@ mod tests {
     use secrecy::{SecretSlice, SecretString};
     use serde_json::{Value, json};
 
-    use super::{Workload, build, env_secret, home_secret, pod_template, reach_service, reached};
+    use super::{
+        Workload, build, env_secret, home_secret, pod_template, private_address, private_service,
+        reach_service, reached,
+    };
     use crate::{AgentSandboxConfig, ReachConfig};
 
     fn spec() -> SandboxSpec {
@@ -813,7 +870,7 @@ mod tests {
                 "securityContext": {
                     "runAsUser": 0,
                     "runAsGroup": 0,
-                    "capabilities": {"add": ["NET_ADMIN"], "drop": ["ALL"]},
+                    "capabilities": {"drop": ["ALL"]},
                 },
                 "volumeMounts": [{
                     "name": "home-files",
@@ -1106,5 +1163,65 @@ mod tests {
                 ports,
             }
         );
+    }
+
+    fn private_of(ports: &[&str]) -> Service {
+        let id = SandboxId("sbx-0123456789ab".to_owned());
+        let mut sandbox = build(&id, &spec(), &cfg());
+        sandbox.metadata.uid = Some(SANDBOX_UID.to_owned());
+        let ports: Vec<Port> = ports.iter().map(|text| port(text)).collect();
+        private_service(&id, &ports, &Workload::new(&id, &spec()), &sandbox)
+    }
+
+    #[test]
+    fn a_private_address_is_a_cluster_ip_with_each_private_port_that_goes_with_its_sandbox() {
+        let service = serde_json::to_value(private_of(&["53/udp", "5432/tcp"])).unwrap();
+        assert_eq!(
+            service,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "sbx-0123456789ab-private",
+                    "namespace": "corral-sandboxes",
+                    "labels": labels(),
+                    "annotations": annotations(),
+                    "ownerReferences": [{
+                        "apiVersion": "agents.x-k8s.io/v1beta1",
+                        "kind": "Sandbox",
+                        "name": "sbx-0123456789ab",
+                        "uid": SANDBOX_UID,
+                    }],
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "ipFamilies": ["IPv4"],
+                    "selector": {"corral.adamaq01.fr/sandbox-id": "sbx-0123456789ab"},
+                    "ports": [
+                        {"name": "p53-udp", "port": 53, "protocol": "UDP"},
+                        {"name": "p5432-tcp", "port": 5432, "protocol": "TCP"},
+                    ],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_private_service_reads_back_as_its_cluster_address() {
+        let as_served = |cluster_ip: Value| {
+            let mut service = serde_json::to_value(private_of(&["5432/tcp"])).unwrap();
+            service["spec"]["clusterIP"] = cluster_ip;
+            serde_json::from_value::<Service>(service).unwrap()
+        };
+        assert_eq!(
+            private_address(&as_served(json!("10.96.12.34"))).unwrap(),
+            "10.96.12.34".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        for unassigned in [json!(null), json!("None"), json!("fd00::12")] {
+            assert!(matches!(
+                private_address(&as_served(unassigned)),
+                Err(Error::Internal { .. })
+            ));
+        }
     }
 }

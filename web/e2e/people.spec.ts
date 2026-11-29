@@ -65,8 +65,7 @@ test.describe('an admin', () => {
 			tunnelAvailable: true,
 			enabled: { value: true, source: 'database' },
 			maxPerMember: { value: 4, source: 'database' },
-			templates: { value: defaults, source: 'database' },
-			privatePool: { value: null, source: 'database' }
+			templates: { value: defaults, source: 'database' }
 		};
 		const sent: HostnameTemplatesChange[] = [];
 		await page.route('**/api/admin/users', (route) => route.fulfill({ json: [kim] }));

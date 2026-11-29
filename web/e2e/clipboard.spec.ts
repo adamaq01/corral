@@ -35,7 +35,7 @@ const catalog: Catalog = {
 	maxSandboxes: 8,
 	ssh: { host: lan, port: 2222 },
 	reach: { offered: false, ports: 'any' },
-	public: { offered: false, privateNetwork: false }
+	public: { offered: false }
 };
 
 test('copy buttons work on a plain HTTP origin', async ({ page, context, baseURL }) => {

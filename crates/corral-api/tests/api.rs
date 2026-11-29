@@ -717,7 +717,7 @@ async fn create_then_list_shows_the_ssh_username() {
             "maxSandboxes": MAX_SANDBOXES,
             "ssh": { "host": "corral.example.com", "port": 48291 },
             "reach": { "offered": false, "ports": "any" },
-            "public": { "offered": false, "privateNetwork": false },
+            "public": { "offered": false },
         })
     );
 }

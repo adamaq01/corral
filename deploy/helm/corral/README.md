@@ -374,7 +374,7 @@ the sandbox's own. The sandbox's member exposes each port from its **Reach** car
 - An HTTP or HTTPS port at a public hostname, such as `https://bob.example.com`. Cloudflare
   Access lets only the member open it, unless the member chooses **Anyone**.
 - Any TCP or UDP port at the sandbox's private address on the tunnel's private network, such as
-  `100.64.0.1:5432`. Devices enrolled in your Cloudflare Zero Trust organization reach it
+  `10.96.140.17:5432`. Devices enrolled in your Cloudflare Zero Trust organization reach it
   through WARP, the Cloudflare One client.
 
 Once public reach is on, each sandbox's pod runs a second container, `connector`, beside the
@@ -412,14 +412,12 @@ tunnel:
       key: api-token
 public:
   enabled: true
-  privatePool: 100.64.0.0/16
 ```
 
 `domain` is the zone's domain, and every public hostname is under it. `public.enabled`,
-`public.maxPerMember`, `public.templates` and `public.privatePool` decide whether members may
-expose ports, how many each may expose at once (4 by default), how public hostnames are named,
-and the range that private addresses come from. Each one the values set is locked in Settings,
-and one left empty is set there, under **Reach** > **Public**.
+`public.maxPerMember` and `public.templates` decide whether members may expose ports, how many
+each may expose at once (4 by default), and how public hostnames are named. Each one the values
+set is locked in Settings, and one left empty is set there, under **Reach** > **Public**.
 
 ### What Corral makes and deletes at Cloudflare
 
@@ -494,10 +492,13 @@ it, HTTPS to that hostname fails.
 
 ### The Zero Trust setup
 
-A sandbox gets its private address, the lowest free address of `public.privatePool`, with its
-first private port, and keeps it while it has a private port. The address answers on every port
-the sandbox listens on, not only the exposed ones, and by default every device enrolled in your
-organization reaches every private address.
+A sandbox's private address is the cluster address of a Service, `<sandbox id>-private` in the
+sandbox namespace, which Corral makes with the sandbox's first private port. The Service goes
+with the sandbox, so its address is the same for the sandbox's whole life, asleep or awake. It
+declares each private port the sandbox exposes, since a Service forwards only the ports it
+declares, so the address answers on those ports alone. On the Docker engine, which Compose uses,
+the private address is the sandbox container's own and answers on every port the sandbox listens
+on. By default every device enrolled in your organization reaches every private address.
 
 Your Zero Trust organization needs a one-time setup, which Corral does not do. Step 1 serves
 public hostnames and the private network, and steps 2 to 5 serve the private network alone.
@@ -511,17 +512,19 @@ Trust dashboard:
    that address alone.
 2. In Gateway's traffic settings, turn on **Allow Secure Web Gateway to proxy traffic** for
    **TCP** and **UDP**.
-3. In each device profile's **Split Tunnels**, send the pool through WARP. In **Include** mode,
-   add the pool. In **Exclude** mode, the default list holds `100.64.0.0/10`, which contains a
-   pool such as `100.64.0.0/16`. Replace that entry with the parts of it outside the pool, for
-   `100.64.0.0/16` these: `100.65.0.0/16`, `100.66.0.0/15`, `100.68.0.0/14`, `100.72.0.0/13`,
-   `100.80.0.0/12` and `100.96.0.0/11`. Keep the pool outside `100.96.0.0/12`, where WARP gives
-   devices their own addresses.
+3. In each device profile's **Split Tunnels**, send the cluster's Service range through WARP:
+   the range Kubernetes gives Services their cluster addresses from, which
+   `kubectl cluster-info dump | grep service-cluster-ip-range` shows, such as `10.96.0.0/12`. In
+   **Include** mode, add the range. In **Exclude** mode, the default list holds `10.0.0.0/8`,
+   which contains a range such as `10.96.0.0/12`. Replace that entry with the parts of it outside
+   the range, for `10.96.0.0/12` these: `10.0.0.0/10`, `10.64.0.0/11`, `10.112.0.0/12` and
+   `10.128.0.0/9`.
 4. In **Device enrollment permissions**, add a rule that lets your members enroll, such as one
    that includes their email addresses.
 5. Add Gateway network policies that keep each member to their own sandboxes: a **Block** policy
-   whose **Destination IP** is in the pool, and above it, for each private address, an **Allow**
-   policy whose **Destination IP** is that address and whose **User Email** is its member's.
+   whose **Destination IP** is in the Service range, and above it, for each private address, an
+   **Allow** policy whose **Destination IP** is that address and whose **User Email** is its
+   member's.
    Gateway applies the first network policy that matches. Each route names its tunnel,
    `corral-<sandbox id>`, and the sandbox id starts with the member's handle unless it is an
    older `sbx-` id.
@@ -537,7 +540,7 @@ address, a member takes these steps:
 2. In WARP, log in to Cloudflare Zero Trust with the team name the admin gives, and sign in
    when it asks.
 3. Connect to `<address>:<port>`, as the sandbox's **Reach** card and `corral expose --private`
-   show it, such as `psql -h 100.64.0.1 -p 5432`.
+   show it, such as `psql -h 10.96.140.17 -p 5432`.
 
 A program answers at the private address when it listens on every address, such as `0.0.0.0`,
 not on `127.0.0.1` alone.

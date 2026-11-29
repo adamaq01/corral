@@ -11,7 +11,6 @@ use corral_core::domain::{
 };
 use corral_core::ports::SettingsRepo;
 use corral_core::{Error, Result};
-use ipnet::Ipv4Net;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +76,6 @@ struct PublicDoc {
     enabled: Option<bool>,
     max_per_member: Option<u64>,
     templates: Option<Vec<String>>,
-    private_pool: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -279,7 +277,6 @@ impl From<&PublicChange> for PublicDoc {
                 .templates
                 .as_ref()
                 .map(|templates| templates.as_slice().to_vec()),
-            private_pool: public.private_pool.map(|pool| pool.to_string()),
         }
     }
 }
@@ -297,10 +294,6 @@ impl TryFrom<PublicDoc> for PublicChange {
             templates: doc
                 .templates
                 .map(|templates| parsed("public", HostnameTemplates::new(templates)))
-                .transpose()?,
-            private_pool: doc
-                .private_pool
-                .map(|pool| parsed("public", pool.parse::<Ipv4Net>()))
                 .transpose()?,
         })
     }

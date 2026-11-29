@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::lock::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -81,11 +80,6 @@ impl Sandboxes {
                     return Err(Error::Invalid(
                         "\"Only me\" needs an email address on your account; this one has none"
                             .to_owned(),
-                    ));
-                }
-                ExposeHow::Private if public.private_pool.is_none() => {
-                    return Err(Error::Invalid(
-                        "this Corral has no private address pool".to_owned(),
                     ));
                 }
                 _ => {}
@@ -336,8 +330,8 @@ impl Sandboxes {
     }
 
     /// Unpublishes each public hostname being removed once the ingress without it is sent, and
-    /// drops it and each private port being removed, unrouting the private address with the last
-    /// private port.
+    /// drops it and each private port being removed, giving the engine the private ports left, or
+    /// unrouting the private address with the last private port.
     async fn finish_removals(
         &self,
         tunnels: &dyn Tunnels,
@@ -364,46 +358,38 @@ impl Sandboxes {
                 _ => kept.ports.push(exposure.clone()),
             }
         }
-        let private_left = kept
-            .ports
-            .iter()
-            .any(|exposure| matches!(exposure, Exposure::Private { .. }));
-        if private_went
-            && !private_left
-            && let Some(address) = kept.private_address.take()
-        {
+        let private_left = private_ports(&kept);
+        if private_went && !private_left.is_empty() {
+            self.engine
+                .private_address(&sandbox.id, &private_left)
+                .await?;
+        } else if private_went && let Some(address) = kept.private_address.take() {
             tunnels.unroute(tunnel, address).await?;
         }
         self.keep_exposures(sandbox, kept).await
     }
 
-    /// Gives the sandbox a private address and routes it once a private port is pending, unless
-    /// a private port that is not pending says the route is there.
+    /// Asks the engine for the private address with every private port once one is pending,
+    /// keeps it, and routes it unless a private port that is not pending says the route is there.
     async fn route(
         &self,
         tunnels: &dyn Tunnels,
         sandbox: &mut Sandbox,
         tunnel: &TunnelRef,
     ) -> Result<()> {
-        let private = || {
-            sandbox.exposures.ports.iter().filter(|exposure| {
-                matches!(
-                    exposure,
-                    Exposure::Private {
-                        removing: false,
-                        ..
-                    }
-                )
-            })
-        };
-        if !private().any(Exposure::pending) {
+        if !private(&sandbox.exposures).any(Exposure::pending) {
             return Ok(());
         }
-        let unrouted = private().all(Exposure::pending);
-        let address = match sandbox.exposures.private_address {
-            Some(address) => address,
-            None => self.allocate_address(sandbox).await?,
-        };
+        let unrouted = private(&sandbox.exposures).all(Exposure::pending);
+        let address = self
+            .engine
+            .private_address(&sandbox.id, &private_ports(&sandbox.exposures))
+            .await?;
+        if sandbox.exposures.private_address != Some(address) {
+            let mut exposures = sandbox.exposures.clone();
+            exposures.private_address = Some(address);
+            self.keep_exposures(sandbox, exposures).await?;
+        }
         if unrouted {
             tunnels.route(tunnel, address).await?;
         }
@@ -419,31 +405,6 @@ impl Sandboxes {
             }
         }
         self.keep_exposures(sandbox, exposures).await
-    }
-
-    /// The lowest address of the pool no sandbox holds, kept for the sandbox.
-    async fn allocate_address(&self, sandbox: &mut Sandbox) -> Result<Ipv4Addr> {
-        let pool =
-            self.settings.public().await?.private_pool.ok_or_else(|| {
-                Error::Invalid("this Corral has no private address pool".to_owned())
-            })?;
-        let mut tries = 0;
-        loop {
-            let taken = self.repo.private_addresses_taken().await?;
-            let address = pool
-                .hosts()
-                .find(|address| !taken.contains(address))
-                .ok_or_else(|| {
-                    Error::LimitReached(format!("every private address of {pool} is taken"))
-                })?;
-            let mut exposures = sandbox.exposures.clone();
-            exposures.private_address = Some(address);
-            tries += 1;
-            match self.keep_exposures(sandbox, exposures).await {
-                Err(Error::Conflict(_)) if tries < TRIES => {}
-                kept => return kept.map(|()| address),
-            }
-        }
     }
 
     /// Empties the ingress, so no public hostname is served while its Access application goes,
@@ -518,6 +479,23 @@ fn deleting(exposures: &Exposures) -> bool {
         .is_some_and(|tunnel| tunnel.phase == TunnelPhase::Deleting)
 }
 
+/// The private ports not being removed, in port order.
+fn private(exposures: &Exposures) -> impl Iterator<Item = &Exposure> {
+    exposures.ports.iter().filter(|exposure| {
+        matches!(
+            exposure,
+            Exposure::Private {
+                removing: false,
+                ..
+            }
+        )
+    })
+}
+
+fn private_ports(exposures: &Exposures) -> Vec<Port> {
+    private(exposures).map(Exposure::port).collect()
+}
+
 fn unsettled(exposures: &Exposures) -> bool {
     deleting(exposures)
         || exposures.ingress_pending
@@ -570,7 +548,7 @@ mod tests {
     use crate::app::{Configured, PublicChange};
     use crate::domain::{
         Admin, Audience, Exposure, Exposures, HomePath, Hostname, HostnameTemplates, Origin, Port,
-        Role, Sandbox, SandboxStatus, TunnelPhase, TunnelRef, User,
+        Role, Sandbox, SandboxId, SandboxStatus, TunnelPhase, TunnelRef, User,
     };
     use crate::fakes::{
         EngineCall, Logs, PROVIDER, TunnelCall, World, admin_proof, identity, sandbox_name,
@@ -602,13 +580,12 @@ mod tests {
         }
     }
 
-    /// A world whose admin lets members expose ports, privately within `100.64.0.0/24`.
+    /// A world whose admin lets members expose ports.
     async fn exposing() -> (World, Admin) {
         let w = World::tunnelled();
         let root = admin_proof(&w.admin("root").await);
         let change = PublicChange {
             enabled: Some(true),
-            private_pool: Some("100.64.0.0/24".parse().unwrap()),
             ..PublicChange::default()
         };
         w.settings.set_public(&root, change).await.unwrap();
@@ -639,6 +616,18 @@ mod tests {
     /// The calls made to the tunnels since `before` of them were.
     fn calls_since(w: &World, before: usize) -> Vec<TunnelCall> {
         w.tunnels.calls()[before..].to_vec()
+    }
+
+    /// The ports each ask of the engine for a private address gave, in order.
+    fn private_asks(w: &World) -> Vec<(SandboxId, Vec<Port>)> {
+        w.engine
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                EngineCall::PrivateAddress(id, ports) => Some((id, ports)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn hostname_at(exposures: &Exposures, exposed: &str) -> Hostname {
@@ -815,12 +804,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_private_port_gets_a_stable_address_and_one_route() {
+    async fn a_private_port_gets_the_engines_address_and_one_route() {
         let (w, _) = exposing().await;
         let adam = w.member("adam").await;
         let main = w.sandbox(&adam, "main").await;
         let dev = w.sandbox(&adam, "dev").await;
-        let first = Ipv4Addr::new(100, 64, 0, 1);
+        let first = Ipv4Addr::new(10, 96, 0, 1);
 
         for exposed in ["5432/tcp", "53/udp"] {
             let exposures = w
@@ -832,6 +821,14 @@ mod tests {
                 .exposures;
             assert_eq!(exposures.private_address, Some(first));
         }
+        assert_eq!(
+            private_asks(&w),
+            [
+                (main.id.clone(), vec![port("5432/tcp")]),
+                (main.id.clone(), vec![port("53/udp"), port("5432/tcp")]),
+            ],
+            "the engine is asked with every private port each time they change"
+        );
         let exposures = exposures(&w, &adam, &main).await;
         assert_eq!(
             exposures.ports,
@@ -865,7 +862,75 @@ mod tests {
             .unwrap()
             .sandbox
             .exposures;
-        assert_eq!(other.private_address, Some(Ipv4Addr::new(100, 64, 0, 2)));
+        assert_eq!(other.private_address, Some(Ipv4Addr::new(10, 96, 0, 2)));
+    }
+
+    #[tokio::test]
+    async fn unexposing_a_private_port_asks_the_engine_for_the_rest_until_the_last_unroutes() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap();
+        for exposed in ["5432/tcp", "53/udp"] {
+            w.sandboxes
+                .expose(&adam, &main.name, port(exposed), ExposeHow::Private)
+                .await
+                .unwrap();
+        }
+        let before = exposures(&w, &adam, &main).await;
+        let (tunnel, address) = (tunnel_of(&before), before.private_address.unwrap());
+        let (calls, asks) = (w.tunnels.calls().len(), private_asks(&w).len());
+
+        let one_left = w
+            .sandboxes
+            .unexpose(&adam, &main.name, port("53/udp"))
+            .await
+            .unwrap()
+            .sandbox
+            .exposures;
+        assert_eq!(
+            private_asks(&w)[asks..],
+            [(main.id.clone(), vec![port("5432/tcp")])]
+        );
+        assert_eq!(calls_since(&w, calls), [], "the route stays");
+        assert_eq!(one_left.private_address, Some(address));
+
+        let asks = private_asks(&w).len();
+        let none_left = w
+            .sandboxes
+            .unexpose(&adam, &main.name, port("5432/tcp"))
+            .await
+            .unwrap()
+            .sandbox
+            .exposures;
+        assert_eq!(private_asks(&w).len(), asks);
+        assert_eq!(
+            calls_since(&w, calls),
+            [TunnelCall::Unroute(tunnel.clone(), address)]
+        );
+        assert_eq!(none_left.private_address, None);
+
+        let calls = w.tunnels.calls().len();
+        let again = w
+            .sandboxes
+            .expose(&adam, &main.name, port("9000/udp"), ExposeHow::Private)
+            .await
+            .unwrap()
+            .sandbox
+            .exposures;
+        assert_eq!(
+            private_asks(&w)[asks..],
+            [(main.id.clone(), vec![port("9000/udp")])]
+        );
+        assert_eq!(calls_since(&w, calls), [TunnelCall::Route(tunnel, address)]);
+        assert_eq!(
+            again.private_address,
+            Some(address),
+            "exposed again, it is at the same address"
+        );
     }
 
     #[tokio::test]
@@ -1472,16 +1537,12 @@ mod tests {
         };
         expose(&w, &bob, anyone, "8080/tcp").await.unwrap();
 
-        let without_pool = PublicChange {
+        let two = PublicChange {
             enabled: Some(true),
             max_per_member: Some(2),
             ..PublicChange::default()
         };
-        w.settings.set_public(&root, without_pool).await.unwrap();
-        assert_eq!(
-            rule(expose(&w, &adam, ExposeHow::Private, "5432/udp").await),
-            "this Corral has no private address pool"
-        );
+        w.settings.set_public(&root, two).await.unwrap();
         expose(&w, &adam, ONLY_ME, "3000/tcp").await.unwrap();
         assert_eq!(
             refusal(expose(&w, &adam, ONLY_ME, "4000/tcp").await).to_string(),

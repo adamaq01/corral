@@ -2,7 +2,6 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ipnet::Ipv4Net;
 use tracing::info;
 
 use super::{Catalog, CatalogDefaults, ImageOption, NamedImages, SizePreset, Source};
@@ -125,14 +124,12 @@ impl ReachSettings {
 }
 
 /// Whether members may expose their sandboxes' ports outside the home network, how many at once
-/// per member, the templates that name public hostnames, and the range private addresses come
-/// from.
+/// per member, and the templates that name public hostnames.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicSettings {
     pub enabled: bool,
     pub max_per_member: usize,
     pub templates: HostnameTemplates,
-    pub private_pool: Option<Ipv4Net>,
 }
 
 impl Default for PublicSettings {
@@ -141,7 +138,6 @@ impl Default for PublicSettings {
             enabled: false,
             max_per_member: 4,
             templates: HostnameTemplates::default(),
-            private_pool: None,
         }
     }
 }
@@ -162,7 +158,6 @@ pub struct Configured {
     pub public_enabled: Option<bool>,
     pub public_max_per_member: Option<usize>,
     pub public_templates: Option<HostnameTemplates>,
-    pub public_private_pool: Option<Ipv4Net>,
 }
 
 /// The database part of the catalog, as the admin saves it.
@@ -229,7 +224,6 @@ pub struct PublicView {
     pub enabled: Locked<bool>,
     pub max_per_member: Locked<usize>,
     pub templates: Locked<HostnameTemplates>,
-    pub private_pool: Locked<Option<Ipv4Net>>,
 }
 
 /// The database part of the public settings. `None` leaves the built-in default.
@@ -238,7 +232,6 @@ pub struct PublicChange {
     pub enabled: Option<bool>,
     pub max_per_member: Option<usize>,
     pub templates: Option<HostnameTemplates>,
-    pub private_pool: Option<Ipv4Net>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -427,7 +420,6 @@ impl Settings {
             enabled: view.enabled.value,
             max_per_member: view.max_per_member.value,
             templates: view.templates.value,
-            private_pool: view.private_pool.value,
         })
     }
 
@@ -447,11 +439,6 @@ impl Settings {
                 configured.public_templates.clone(),
                 stored.templates,
                 builtin.templates,
-            ),
-            private_pool: locked(
-                configured.public_private_pool.map(Some),
-                stored.private_pool.map(Some),
-                builtin.private_pool,
             ),
         })
     }
@@ -473,11 +460,6 @@ impl Settings {
             "public.templates",
             configured.public_templates.as_ref(),
             change.templates.as_ref(),
-        )?;
-        refuse_locked(
-            "public.private_pool",
-            configured.public_private_pool.as_ref(),
-            change.private_pool.as_ref(),
         )?;
         if change.max_per_member == Some(0) {
             return Err(Error::Invalid(
@@ -892,7 +874,6 @@ mod tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
-    use ipnet::Ipv4Net;
     use uuid::Uuid;
 
     use super::{
@@ -1545,10 +1526,6 @@ mod tests {
         HostnameTemplates::new(list.iter().map(|text| (*text).to_owned()).collect()).unwrap()
     }
 
-    fn pool(text: &str) -> Ipv4Net {
-        text.parse().unwrap()
-    }
-
     #[tokio::test]
     async fn public_is_off_by_default() {
         let w = World::new();
@@ -1561,7 +1538,6 @@ mod tests {
                     "{{ user }}.{{ domain }}",
                     "{{ random(16) }}-{{ user }}.{{ domain }}"
                 ]),
-                private_pool: None,
             }
         );
         let view = w.settings.public_view().await.unwrap();
@@ -1569,10 +1545,9 @@ mod tests {
             [
                 view.enabled.source,
                 view.max_per_member.source,
-                view.templates.source,
-                view.private_pool.source
+                view.templates.source
             ],
-            [Source::Database; 4]
+            [Source::Database; 3]
         );
     }
 
@@ -1591,12 +1566,7 @@ mod tests {
         );
         let view = configured.public_view().await.unwrap();
         assert_eq!(
-            (
-                view.enabled,
-                view.max_per_member,
-                view.templates,
-                view.private_pool
-            ),
+            (view.enabled, view.max_per_member, view.templates),
             (
                 Locked {
                     value: false,
@@ -1609,10 +1579,6 @@ mod tests {
                 Locked {
                     value: own.clone(),
                     source: Source::Config,
-                },
-                Locked {
-                    value: None,
-                    source: Source::Database,
                 },
             )
         );
@@ -1636,7 +1602,6 @@ mod tests {
         }
         let storing = PublicChange {
             enabled: Some(true),
-            private_pool: Some(pool("100.64.0.0/16")),
             ..PublicChange::default()
         };
         configured.set_public(&root, storing).await.unwrap();
@@ -1646,34 +1611,23 @@ mod tests {
                 enabled: true,
                 max_per_member: 2,
                 templates: own,
-                private_pool: Some(pool("100.64.0.0/16")),
             }
         );
     }
 
     #[tokio::test]
-    async fn public_enabled_and_pool_lock_when_the_config_sets_them() {
+    async fn public_enabled_locks_when_the_config_sets_it() {
         let w = World::new();
         let root = admin_proof(&w.admin("root").await);
         let enabled_in_config = tunnelled(
             &w,
             Configured {
                 public_enabled: Some(true),
-                public_private_pool: Some(pool("10.99.0.0/24")),
                 ..Configured::default()
             },
         );
         let view = enabled_in_config.public_view().await.unwrap();
-        assert_eq!(
-            (view.enabled.source, view.private_pool),
-            (
-                Source::Config,
-                Locked {
-                    value: Some(pool("10.99.0.0/24")),
-                    source: Source::Config,
-                }
-            )
-        );
+        assert_eq!(view.enabled.source, Source::Config);
         assert_eq!(view.max_per_member.value, 4);
         for (change, message) in [
             (
@@ -1682,13 +1636,6 @@ mod tests {
                     ..PublicChange::default()
                 },
                 "public.enabled is set in config",
-            ),
-            (
-                PublicChange {
-                    private_pool: Some(pool("100.64.0.0/16")),
-                    ..PublicChange::default()
-                },
-                "public.private_pool is set in config",
             ),
             (
                 PublicChange {

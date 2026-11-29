@@ -48,7 +48,6 @@ reach:
   addressPool: default
 public:
   enabled: true
-  privatePool: 100.64.0.0/16
 tunnel:
   cloudflare:
     enabled: true

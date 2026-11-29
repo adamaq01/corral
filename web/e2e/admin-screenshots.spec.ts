@@ -70,8 +70,7 @@ const publicSettings: PublicSettings = {
 			'{{ hash(16, user, sandbox) }}.{{ domain }}'
 		],
 		source: 'database'
-	},
-	privatePool: { value: '100.64.0.0/16', source: 'config' }
+	}
 };
 
 const limits: LimitsSettings = {
@@ -483,8 +482,7 @@ inEveryView((look) => {
 		await answer(page, '/api/admin/settings/public', {
 			...publicSettings,
 			tunnelAvailable: false,
-			enabled: { value: false, source: 'database' },
-			privatePool: { value: null, source: 'database' }
+			enabled: { value: false, source: 'database' }
 		} satisfies PublicSettings);
 		await page.goto('/admin/settings/reach');
 		await expect(page.getByLabel('Sandboxes with reach per member')).toBeDisabled();
@@ -501,7 +499,6 @@ inEveryView((look) => {
 		} satisfies ReachSettings);
 		await answer(page, '/api/admin/settings/public', publicSettings);
 		await page.goto('/admin/settings/reach');
-		await expect(page.getByLabel('Private address pool')).toHaveValue('100.64.0.0/16');
 		await expect(page.getByLabel('Template 3', { exact: true })).toHaveValue(
 			'{{ hash(16, user, sandbox) }}.{{ domain }}'
 		);

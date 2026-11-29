@@ -1,13 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
-	import type {
-		Audience,
-		ExposeChange,
-		ExposureKind,
-		Port,
-		PublicOffer
-	} from '#lib/api/generated/index.js';
+	import type { Audience, ExposeChange, ExposureKind, Port } from '#lib/api/generated/index.js';
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import FormDialog from '#lib/components/form-dialog.svelte';
 	import ReachPorts from '#lib/components/reach-ports.svelte';
@@ -25,13 +19,11 @@
 	let {
 		open = $bindable(),
 		name,
-		offer,
 		email,
 		onexposed
 	}: {
 		open: boolean;
 		name: string;
-		offer: PublicOffer;
 		/** The member's email address, which "Only me" needs. */
 		email: string | null;
 		/** Runs once Corral answers, whether it exposed the port or refused. */
@@ -121,26 +113,24 @@
 		bind:text
 		one={{ rule: EXPOSED_PORT_RULES[kind], port: (typed) => exposedPort(typed, kind) }}
 	/>
-	{#if offer.privateNetwork}
-		<Field.Set>
-			<Field.Legend variant="label">Expose it</Field.Legend>
-			<RadioGroup.Root bind:value={kind} class="grid gap-3">
-				{#each kinds as choice (choice.kind)}
-					<Field.Field orientation="horizontal">
-						<RadioGroup.Item
-							value={choice.kind}
-							id="expose-{choice.kind}"
-							aria-describedby="expose-{choice.kind}-hint"
-						/>
-						<Field.Content>
-							<Field.Label for="expose-{choice.kind}">{choice.label}</Field.Label>
-							<Field.Description id="expose-{choice.kind}-hint">{choice.hint}</Field.Description>
-						</Field.Content>
-					</Field.Field>
-				{/each}
-			</RadioGroup.Root>
-		</Field.Set>
-	{/if}
+	<Field.Set>
+		<Field.Legend variant="label">Expose it</Field.Legend>
+		<RadioGroup.Root bind:value={kind} class="grid gap-3">
+			{#each kinds as choice (choice.kind)}
+				<Field.Field orientation="horizontal">
+					<RadioGroup.Item
+						value={choice.kind}
+						id="expose-{choice.kind}"
+						aria-describedby="expose-{choice.kind}-hint"
+					/>
+					<Field.Content>
+						<Field.Label for="expose-{choice.kind}">{choice.label}</Field.Label>
+						<Field.Description id="expose-{choice.kind}-hint">{choice.hint}</Field.Description>
+					</Field.Content>
+				</Field.Field>
+			{/each}
+		</RadioGroup.Root>
+	</Field.Set>
 	{#if kind === 'hostname'}
 		<Field.Field orientation="horizontal">
 			<Switch id="expose-https" bind:checked={https} aria-describedby="expose-https-hint" />

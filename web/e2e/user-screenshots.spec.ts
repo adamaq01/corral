@@ -28,12 +28,12 @@ const catalog: Catalog = {
 	maxSandboxes: 8,
 	ssh: { host: 'corral.example.lan', port: 48291 },
 	reach: { offered: false, ports: 'any' },
-	public: { offered: false, privateNetwork: false }
+	public: { offered: false }
 };
 
 const offering: Catalog = { ...catalog, reach: { offered: true, ports: 'any' } };
 
-const exposingPorts: Catalog = { ...offering, public: { offered: true, privateNetwork: true } };
+const exposingPorts: Catalog = { ...offering, public: { offered: true } };
 
 const exposures: Exposures = {
 	ports: [

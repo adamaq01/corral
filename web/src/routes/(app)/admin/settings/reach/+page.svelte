@@ -13,8 +13,6 @@
 	import { SettingsForm } from '#lib/settings-form.svelte.js';
 	import {
 		ALLOWED_PORTS_RULE,
-		POOL_HELP,
-		POOL_PATTERN,
 		allowedPorts,
 		publicChange,
 		publicView,
@@ -246,29 +244,6 @@
 					locked={exposing.templates.locked}
 					bind:templates={exposing.templates.value}
 				/>
-
-				<Field.Field class="sm:max-w-sm">
-					<div class="flex flex-wrap items-center gap-2">
-						<Field.Label for="public-private-pool">Private address pool</Field.Label>
-						{#if exposing.privatePool.locked}
-							<ConfigBadge state="locked" id="public-private-pool-locked" />
-						{/if}
-					</div>
-					<Input
-						id="public-private-pool"
-						class="font-mono"
-						autocomplete="off"
-						autocapitalize="none"
-						spellcheck={false}
-						pattern={POOL_PATTERN}
-						disabled={exposing.privatePool.locked}
-						aria-describedby={exposing.privatePool.locked
-							? 'public-private-pool-locked public-private-pool-hint'
-							: 'public-private-pool-hint'}
-						bind:value={exposing.privatePool.value}
-					/>
-					<Field.Description id="public-private-pool-hint">{POOL_HELP}</Field.Description>
-				</Field.Field>
 			</Card.Content>
 		</Card.Root>
 	</SaveForm>
