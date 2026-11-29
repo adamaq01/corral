@@ -904,6 +904,7 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
         }),
         private_address: Some(address),
         ingress_version: 3,
+        ingress_pending: true,
         ports: Vec::new(),
     };
     for exposure in [
@@ -1028,6 +1029,7 @@ async fn exposures_are_replaced_whole_and_a_delete_frees_them(
         }),
         private_address: None,
         ingress_version: 4,
+        ingress_pending: false,
         ports: exposed
             .ports
             .iter()

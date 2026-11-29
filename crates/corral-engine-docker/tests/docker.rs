@@ -1284,6 +1284,17 @@ class Corral(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", 8080), Corral).serve_forever()
 "#;
 
+/// The sandbox's own token file, which points the connector at Corral on the sandbox's port 8080.
+const SANDBOX_TOKEN_FILE: &str = r#"{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid",
+        "sandbox": "main", "token": "corral_sbx_connector", "repository": null}"#;
+
+fn connector_boot() -> Boot {
+    Boot {
+        env: VariableMap::new(),
+        files: home_files(&[(".config/corral/sandbox.json", 0o600, SANDBOX_TOKEN_FILE)]),
+    }
+}
+
 /// What `command` prints in the container, waiting up to 40 seconds for it to be `expected`,
 /// since the connector asks again every 15 seconds while it has no tunnel.
 async fn eventually(container: &str, command: &str, expected: &str) -> String {
@@ -1313,14 +1324,8 @@ async fn a_sandbox_with_exposures_gets_a_connector_beside_it() {
     let id = lab.create_from(&engine, &exposing).await;
     let name = container_name(&id);
     let connector = format!("{name}-connector");
-    let sandbox_file = r#"{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid",
-        "sandbox": "main", "token": "corral_sbx_connector", "repository": null}"#;
-    let boot = Boot {
-        env: VariableMap::new(),
-        files: home_files(&[(".config/corral/sandbox.json", 0o600, sandbox_file)]),
-    };
     let started = engine
-        .start(&id, Some(&exposing), boot, WAKE)
+        .start(&id, Some(&exposing), connector_boot(), WAKE)
         .await
         .unwrap();
     assert!(started.booted && started.readiness == Readiness::Ready);
@@ -1365,7 +1370,7 @@ async fn a_sandbox_with_exposures_gets_a_connector_beside_it() {
             "cat",
             "/etc/corral/sandbox.json"
         ]),
-        sandbox_file
+        SANDBOX_TOKEN_FILE
     );
 
     docker_ok(&["exec", "--detach", &name, "python3", "-c", FAKE_CORRAL]);
@@ -1393,6 +1398,65 @@ async fn a_sandbox_with_exposures_gets_a_connector_beside_it() {
         "the next start from stopped without exposures removes it"
     );
     assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
+}
+
+/// The network namespace the container's processes run in.
+fn network_namespace(container: &str, busybox: &str) -> String {
+    docker_ok(&["exec", container, busybox, "readlink", "/proc/self/ns/net"])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_connector_sleeps_and_wakes_with_its_sandbox_and_goes_with_it() {
+    let Some(lab) = Lab::open("connector-sleep") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let exposing = SandboxSpec {
+        connector: true,
+        ..spec("main")
+    };
+    let id = lab.create_from(&engine, &exposing).await;
+    let name = container_name(&id);
+    let connector = format!("{name}-connector");
+    let beside = || {
+        assert_eq!(inspect(&connector, "{{.State.Running}}"), "true");
+        assert_eq!(
+            network_namespace(&connector, "/bin/busybox"),
+            network_namespace(&name, "/opt/corral/bin/busybox"),
+            "it runs in the sandbox's network namespace"
+        );
+    };
+    let started = engine
+        .start(&id, Some(&exposing), connector_boot(), WAKE)
+        .await
+        .unwrap();
+    assert!(started.booted && started.readiness == Readiness::Ready);
+    beside();
+    let made = inspect(&connector, "{{.Id}}");
+
+    engine.stop(&id).await.unwrap();
+    assert_eq!(state(&engine, &id).await, SandboxStatus::Sleeping);
+    assert_eq!(
+        inspect(&connector, "{{.State.Running}}"),
+        "false",
+        "it sleeps with its sandbox"
+    );
+
+    let woken = engine
+        .start(&id, Some(&exposing), connector_boot(), WAKE)
+        .await
+        .unwrap();
+    assert!(woken.booted && woken.readiness == Readiness::Ready);
+    beside();
+    assert_eq!(
+        inspect(&connector, "{{.Id}}"),
+        made,
+        "the same connector wakes with it"
+    );
+
+    engine.delete(&id).await.unwrap();
+    assert!(!exists("container", &connector), "it goes with its sandbox");
+    assert!(!exists("container", &name));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

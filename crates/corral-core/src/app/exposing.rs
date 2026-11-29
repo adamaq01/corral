@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::lock::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{info, warn};
 
 use super::sandboxes::refused;
 use super::{SandboxView, Sandboxes};
 use crate::domain::{
-    Audience, Exposure, Exposures, Hostname, HostnameTemplates, Origin, Port, Sandbox, SandboxName,
-    TemplateInput, Tunnel, TunnelPhase, TunnelRef, User, random_draw,
+    Audience, Exposure, Exposures, Hostname, HostnameTemplates, Origin, Port, Sandbox, SandboxId,
+    SandboxName, TemplateInput, Tunnel, TunnelPhase, TunnelRef, User, random_draw,
 };
 use crate::ports::{Ingress, Tunnels};
 use crate::{Error, Result};
@@ -21,6 +24,24 @@ pub enum ExposeHow {
     Hostname { origin: Origin, audience: Audience },
     /// At the sandbox's private address.
     Private,
+}
+
+/// A lock per sandbox, which each change to its exposures holds from reading them to its end, so
+/// that two at once never lose one. Each stays once made.
+#[derive(Clone, Default)]
+pub(super) struct ExposureLocks(Arc<Mutex<HashMap<SandboxId, Arc<AsyncMutex<()>>>>>);
+
+/// A sandbox's exposures, held for one change.
+pub(super) type Held = OwnedMutexGuard<()>;
+
+impl ExposureLocks {
+    async fn hold(&self, id: &SandboxId) -> Held {
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(id.clone()).or_default())
+        };
+        lock.lock_owned().await
+    }
 }
 
 impl Sandboxes {
@@ -45,9 +66,9 @@ impl Sandboxes {
                 .tunnels
                 .as_deref()
                 .ok_or_else(|| Error::Invalid("this Corral has no tunnel".to_owned()))?;
-            let mut sandbox = self.find(owner, name).await?;
+            let (_held, mut sandbox) = self.hold_named(owner, name).await?;
             if deleting(&sandbox.exposures) {
-                self.settle(&mut sandbox, owner, false).await?;
+                self.settle(&mut sandbox, owner).await?;
             }
             sandbox
                 .exposures
@@ -104,7 +125,7 @@ impl Sandboxes {
                 }
             }
             info!(sandbox = %sandbox.id.0, %port, "exposed a sandbox's port");
-            self.settle(&mut sandbox, owner, false).await
+            self.settle(&mut sandbox, owner).await
         };
         exposed.await.inspect_err(refused("expose", owner))?;
         self.get(owner, name).await
@@ -118,7 +139,7 @@ impl Sandboxes {
         port: Port,
     ) -> Result<SandboxView> {
         let unexposed = async {
-            let mut sandbox = self.find(owner, name).await?;
+            let (_held, mut sandbox) = self.hold_named(owner, name).await?;
             let mut exposures = sandbox.exposures.clone();
             let place = exposures
                 .ports
@@ -130,6 +151,7 @@ impl Sandboxes {
                 (self.tunnels.as_deref(), &exposures.tunnel, &removed)
             {
                 tunnels.unpublish(&tunnel.r#ref, hostname).await?;
+                exposures.ingress_pending = true;
             }
             if exposures.ports.is_empty()
                 && let Some(tunnel) = &mut exposures.tunnel
@@ -138,29 +160,27 @@ impl Sandboxes {
             }
             self.keep_exposures(&mut sandbox, exposures).await?;
             info!(sandbox = %sandbox.id.0, %port, "unexposed a sandbox's port");
-            let hostname_removed = matches!(removed, Exposure::Hostname { .. });
-            self.settle(&mut sandbox, owner, hostname_removed).await
+            self.settle(&mut sandbox, owner).await
         };
         unexposed.await.inspect_err(refused("unexpose", owner))?;
         self.get(owner, name).await
     }
 
-    /// Takes the sandbox's tunnel down, with what it publishes and routes, before the sandbox
-    /// goes.
-    pub(super) async fn take_tunnel_down(&self, sandbox: &Sandbox) -> Result<()> {
+    /// Takes the tunnel of the sandbox, whose exposures the caller holds, down with what it
+    /// publishes and routes, before the sandbox goes.
+    pub(super) async fn take_tunnel_down(&self, sandbox: &mut Sandbox) -> Result<()> {
         let mut exposures = sandbox.exposures.clone();
         let Some(tunnel) = &mut exposures.tunnel else {
             return Ok(());
         };
         tunnel.phase = TunnelPhase::Deleting;
         let owner = self.owner_of(sandbox).await?;
-        let mut sandbox = sandbox.clone();
-        self.keep_exposures(&mut sandbox, exposures).await?;
-        self.settle(&mut sandbox, &owner, false).await
+        self.keep_exposures(sandbox, exposures).await?;
+        self.settle(sandbox, &owner).await
     }
 
-    /// Settles every sandbox with an exposure still pending or a tunnel still being deleted, as
-    /// after a restart in the middle of either.
+    /// Settles every sandbox with an exposure or an ingress still pending, or a tunnel still being
+    /// deleted, as after a restart in the middle of any of them.
     pub async fn settle_all(&self) {
         if self.tunnels.is_none() {
             return;
@@ -172,33 +192,49 @@ impl Sandboxes {
                 return;
             }
         };
-        for mut sandbox in sandboxes {
-            let exposures = &sandbox.exposures;
-            if !deleting(exposures) && !exposures.ports.iter().any(Exposure::pending) {
-                continue;
-            }
-            let settled = match self.owner_of(&sandbox).await {
-                Ok(owner) => self.settle(&mut sandbox, &owner, false).await,
-                Err(error) => Err(error),
+        for listed in sandboxes
+            .iter()
+            .filter(|sandbox| unsettled(&sandbox.exposures))
+        {
+            let settled = async {
+                let Some((_held, mut sandbox)) = self.hold_exposures(listed).await? else {
+                    return Ok(());
+                };
+                let owner = self.owner_of(&sandbox).await?;
+                self.settle(&mut sandbox, &owner).await
             };
-            match settled {
-                Ok(()) => info!(sandbox = %sandbox.id.0, "settled a sandbox's exposures"),
+            match settled.await {
+                Ok(()) => info!(sandbox = %listed.id.0, "settled a sandbox's exposures"),
                 Err(error) => {
-                    warn!(sandbox = %sandbox.id.0, %error, "settling a sandbox's exposures failed");
+                    warn!(sandbox = %listed.id.0, %error, "settling a sandbox's exposures failed");
                 }
             }
         }
     }
 
-    /// Drives the sandbox's stored exposures to its tunnel. Each step starts from what is
-    /// stored, so running it again finishes one that failed part way. `hostname_removed` says
-    /// the tunnel's ingress lost a public hostname since it was last set.
-    async fn settle(
+    /// The sandbox as stored once this holds its exposures, with the hold, or None once it is
+    /// gone. Each change to a sandbox's exposures reads them here and keeps the hold to its end.
+    pub(super) async fn hold_exposures(
         &self,
-        sandbox: &mut Sandbox,
-        owner: &User,
-        hostname_removed: bool,
-    ) -> Result<()> {
+        sandbox: &Sandbox,
+    ) -> Result<Option<(Held, Sandbox)>> {
+        let held = self.exposure_locks.hold(&sandbox.id).await;
+        let stored = self.repo.by_name(sandbox.owner, &sandbox.name).await?;
+        Ok(stored
+            .filter(|stored| stored.id == sandbox.id)
+            .map(|stored| (held, stored)))
+    }
+
+    async fn hold_named(&self, owner: &User, name: &SandboxName) -> Result<(Held, Sandbox)> {
+        let found = self.find(owner, name).await?;
+        self.hold_exposures(&found)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("sandbox {name}")))
+    }
+
+    /// Drives the sandbox's stored exposures to its tunnel. Each step starts from what is
+    /// stored, so running it again finishes one that failed part way.
+    async fn settle(&self, sandbox: &mut Sandbox, owner: &User) -> Result<()> {
         let Some(tunnels) = self.tunnels.as_deref() else {
             return Ok(());
         };
@@ -212,9 +248,7 @@ impl Sandboxes {
                     Some(tunnel) => tunnel.r#ref,
                     None => self.create_tunnel(tunnels, sandbox, owner).await?,
                 };
-                let published = self
-                    .publish(tunnels, sandbox, owner, &tunnel, hostname_removed)
-                    .await;
+                let published = self.publish(tunnels, sandbox, owner, &tunnel).await;
                 self.route(tunnels, sandbox, &tunnel).await?;
                 published
             }
@@ -243,16 +277,16 @@ impl Sandboxes {
         Ok(tunnel)
     }
 
-    /// Publishes each pending public hostname, then sets the ingress to every public hostname
-    /// when that set changed. A hostname that fails to publish stays pending without holding
-    /// up the others, and its failure is answered once the rest is done.
+    /// Publishes each pending public hostname, then sets the ingress to every published one when
+    /// that set changed or the ingress is pending. A hostname that fails to publish stays pending
+    /// and out of the ingress without holding up the others, and its failure is answered once the
+    /// rest is done.
     async fn publish(
         &self,
         tunnels: &dyn Tunnels,
         sandbox: &mut Sandbox,
         owner: &User,
         tunnel: &TunnelRef,
-        hostname_removed: bool,
     ) -> Result<()> {
         let mut published = Vec::new();
         let mut failed = None;
@@ -278,10 +312,8 @@ impl Sandboxes {
                 }
             }
         }
-        if !published.is_empty() || hostname_removed {
+        if !published.is_empty() || sandbox.exposures.ingress_pending {
             let mut exposures = sandbox.exposures.clone();
-            tunnels.set_ingress(tunnel, &ingress(&exposures)).await?;
-            exposures.ingress_version += 1;
             for exposure in &mut exposures.ports {
                 if let Exposure::Hostname { port, pending, .. } = exposure
                     && published.contains(port)
@@ -289,6 +321,9 @@ impl Sandboxes {
                     *pending = false;
                 }
             }
+            tunnels.set_ingress(tunnel, &ingress(&exposures)).await?;
+            exposures.ingress_version += 1;
+            exposures.ingress_pending = false;
             self.keep_exposures(sandbox, exposures).await?;
         }
         failed.map_or(Ok(()), Err)
@@ -425,7 +460,14 @@ fn deleting(exposures: &Exposures) -> bool {
         .is_some_and(|tunnel| tunnel.phase == TunnelPhase::Deleting)
 }
 
-/// Where the tunnel sends each public hostname: the port on the sandbox's `localhost`.
+fn unsettled(exposures: &Exposures) -> bool {
+    deleting(exposures)
+        || exposures.ingress_pending
+        || exposures.ports.iter().any(Exposure::pending)
+}
+
+/// Where the tunnel sends each published public hostname: the port on the sandbox's `localhost`.
+/// A pending one is left out, since it may have its DNS record without its Access application.
 fn ingress(exposures: &Exposures) -> Vec<Ingress> {
     exposures
         .ports
@@ -435,6 +477,7 @@ fn ingress(exposures: &Exposures) -> Vec<Ingress> {
                 port,
                 origin,
                 hostname,
+                pending: false,
                 ..
             } => {
                 let (scheme, insecure) = match origin {
@@ -447,7 +490,7 @@ fn ingress(exposures: &Exposures) -> Vec<Ingress> {
                     insecure,
                 })
             }
-            Exposure::Private { .. } => None,
+            Exposure::Hostname { .. } | Exposure::Private { .. } => None,
         })
         .collect()
 }
@@ -457,16 +500,19 @@ mod tests {
     use std::fmt::Debug;
     use std::net::Ipv4Addr;
 
+    use chrono::Utc;
+    use secrecy::ExposeSecret;
+
     use super::ExposeHow;
     use crate::app::{Configured, PublicChange};
     use crate::domain::{
-        Admin, Audience, Exposure, Exposures, Hostname, HostnameTemplates, Origin, Port, Role,
-        Sandbox, TunnelPhase, TunnelRef, User,
+        Admin, Audience, Exposure, Exposures, HomePath, Hostname, HostnameTemplates, Origin, Port,
+        Role, Sandbox, SandboxStatus, TunnelPhase, TunnelRef, User,
     };
     use crate::fakes::{
         EngineCall, Logs, PROVIDER, TunnelCall, World, admin_proof, identity, sandbox_name,
     };
-    use crate::ports::{Ingress, SecretStore};
+    use crate::ports::{Ingress, Readiness, SANDBOX_FILE, SandboxRepo, SecretStore};
     use crate::{Error, Result};
 
     const ONLY_ME: ExposeHow = ExposeHow::Hostname {
@@ -530,6 +576,47 @@ mod tests {
     /// The calls made to the tunnels since `before` of them were.
     fn calls_since(w: &World, before: usize) -> Vec<TunnelCall> {
         w.tunnels.calls()[before..].to_vec()
+    }
+
+    fn hostname_at(exposures: &Exposures, exposed: &str) -> Hostname {
+        match exposures
+            .ports
+            .iter()
+            .find(|exposure| exposure.port() == port(exposed))
+        {
+            Some(Exposure::Hostname { hostname, .. }) => hostname.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The last ingress sent to the tunnels.
+    fn last_ingress(w: &World) -> Vec<Ingress> {
+        w.tunnels
+            .calls()
+            .into_iter()
+            .rev()
+            .find_map(|call| match call {
+                TunnelCall::SetIngress(_, rules) => Some(rules),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// What the sandbox's connector is told when it asks with the token of the sandbox's last
+    /// boot: the tunnel's token, the private address and the ingress version.
+    async fn told(w: &World, sandbox: &Sandbox) -> (Option<String>, Option<Ipv4Addr>, u64) {
+        let files = w.engine.files_of(&sandbox.id).unwrap();
+        let file = &files[&HomePath::parse(SANDBOX_FILE).unwrap()];
+        let contents: serde_json::Value =
+            serde_json::from_slice(file.content.expose_secret()).unwrap();
+        let token = contents["token"].as_str().unwrap();
+        let calling = w.sandboxes.authenticate(token).await.unwrap().unwrap();
+        let state = w.sandboxes.connector_state(&calling).await.unwrap();
+        (
+            state.token.map(|token| token.expose().to_owned()),
+            state.private_address,
+            state.version,
+        )
     }
 
     #[tokio::test]
@@ -733,15 +820,10 @@ mod tests {
         let before = exposures(&w, &adam, &main).await;
         let tunnel = tunnel_of(&before);
         let token = before.tunnel.as_ref().unwrap().token;
-        let hostname = |exposed: &str| match before
-            .ports
-            .iter()
-            .find(|exposure| exposure.port() == port(exposed))
-        {
-            Some(Exposure::Hostname { hostname, .. }) => hostname.clone(),
-            other => panic!("{other:?}"),
-        };
-        let (web, docs) = (hostname("8080/tcp"), hostname("3000/tcp"));
+        let (web, docs) = (
+            hostname_at(&before, "8080/tcp"),
+            hostname_at(&before, "3000/tcp"),
+        );
         let address = before.private_address.unwrap();
 
         let calls = w.tunnels.calls().len();
@@ -923,7 +1005,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_sandbox_takes_its_tunnel_down_before_the_engine_deletes_it() {
+    async fn deleting_a_sandbox_tears_its_tunnel_down() {
         let (w, _) = exposing().await;
         let adam = w.member("adam").await;
         let main = w.sandbox(&adam, "main").await;
@@ -967,6 +1049,225 @@ mod tests {
             ]
         );
         assert!(deleted(&w));
+    }
+
+    #[tokio::test]
+    async fn sleep_and_wake_make_no_tunnel_call_and_keep_the_names() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap();
+        w.sandboxes
+            .expose(&adam, &main.name, port("5432/tcp"), ExposeHow::Private)
+            .await
+            .unwrap();
+        let before = exposures(&w, &adam, &main).await;
+        let connected = told(&w, &main).await;
+        assert!(
+            connected.0.is_some() && connected.1.is_some(),
+            "{connected:?}"
+        );
+        let calls = w.tunnels.calls().len();
+
+        w.sandboxes.stop(&adam, &main.name).await.unwrap();
+        let asleep = w.sandboxes.get(&adam, &main.name).await.unwrap();
+        assert_eq!(asleep.status, SandboxStatus::Sleeping);
+        assert_eq!(asleep.sandbox.exposures, before);
+        assert!(matches!(
+            w.sandboxes.wake(&adam, &main.name).await,
+            Ok(Readiness::Ready)
+        ));
+        assert!(
+            matches!(w.engine.calls().last(), Some(EngineCall::Start { spec: Some(spec), .. })
+                if spec.connector),
+            "it wakes with its connector"
+        );
+        assert_eq!(exposures(&w, &adam, &main).await, before);
+        assert_eq!(
+            told(&w, &main).await,
+            connected,
+            "the woken connector runs the same tunnel at the same private address"
+        );
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert_eq!(told(&w, &main).await, connected);
+        assert_eq!(calls_since(&w, calls), []);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_tears_down_the_tunnel_of_each_of_its_sandboxes() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let dev = w.sandbox(&adam, "dev").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap();
+        w.sandboxes
+            .expose(&adam, &dev.name, port("5432/tcp"), ExposeHow::Private)
+            .await
+            .unwrap();
+        let (mains, devs) = (
+            exposures(&w, &adam, &main).await,
+            exposures(&w, &adam, &dev).await,
+        );
+        let tokens = [&mains, &devs].map(|exposures| exposures.tunnel.as_ref().unwrap().token);
+
+        let calls = w.tunnels.calls().len();
+        w.accounts.delete_self(adam.id).await.unwrap();
+        let (main_tunnel, dev_tunnel) = (tunnel_of(&mains), tunnel_of(&devs));
+        assert_eq!(
+            calls_since(&w, calls),
+            [
+                TunnelCall::Unpublish(main_tunnel.clone(), hostname_at(&mains, "8080/tcp")),
+                TunnelCall::SetIngress(main_tunnel.clone(), Vec::new()),
+                TunnelCall::Delete(main_tunnel),
+                TunnelCall::Unroute(dev_tunnel.clone(), devs.private_address.unwrap()),
+                TunnelCall::SetIngress(dev_tunnel.clone(), Vec::new()),
+                TunnelCall::Delete(dev_tunnel),
+            ]
+        );
+        assert!(w.secrets.get(adam.id, &tokens).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_due_deletion_tears_the_tunnel_down() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap();
+        let before = exposures(&w, &adam, &main).await;
+        let tunnel = tunnel_of(&before);
+        let at = Utc::now();
+        w.sandbox_repo
+            .set_delete_at(&main.id, Some(at))
+            .await
+            .unwrap();
+
+        let calls = w.tunnels.calls().len();
+        let swept = w.sandboxes.delete_due(at).await.unwrap();
+        assert!(
+            matches!(swept.as_slice(), [(sandbox, Ok(()))] if sandbox.id == main.id),
+            "{swept:?}"
+        );
+        assert_eq!(
+            calls_since(&w, calls),
+            [
+                TunnelCall::Unpublish(tunnel.clone(), hostname_at(&before, "8080/tcp")),
+                TunnelCall::SetIngress(tunnel.clone(), Vec::new()),
+                TunnelCall::Delete(tunnel),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_exposes_on_one_sandbox_at_once_keep_both() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+
+        let (web, docs) = tokio::join!(
+            w.sandboxes
+                .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME),
+            w.sandboxes
+                .expose(&adam, &main.name, port("3000/tcp"), ONLY_ME),
+        );
+        web.unwrap();
+        docs.unwrap();
+        let exposed = exposures(&w, &adam, &main).await;
+        let ports: Vec<Port> = exposed.ports.iter().map(Exposure::port).collect();
+        assert_eq!(ports, [port("3000/tcp"), port("8080/tcp")]);
+        assert!(!exposed.ports.iter().any(Exposure::pending), "{exposed:?}");
+        let rule = |number: u16| {
+            let hostname = hostname_at(&exposed, &format!("{number}/tcp"));
+            rule_for(&hostname, &format!("http://localhost:{number}"), false)
+        };
+        assert_eq!(last_ingress(&w), [rule(3000), rule(8080)]);
+        let creates = w
+            .tunnels
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, TunnelCall::Create(_)))
+            .count();
+        assert_eq!(creates, 1, "one tunnel is made for the sandbox");
+    }
+
+    #[tokio::test]
+    async fn a_failed_ingress_update_is_sent_again_by_the_next_settle() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        for exposed in ["8080/tcp", "3000/tcp"] {
+            w.sandboxes
+                .expose(&adam, &main.name, port(exposed), ONLY_ME)
+                .await
+                .unwrap();
+        }
+        let before = exposures(&w, &adam, &main).await;
+        let tunnel = tunnel_of(&before);
+        let web = rule_for(
+            &hostname_at(&before, "8080/tcp"),
+            "http://localhost:8080",
+            false,
+        );
+
+        w.tunnels.fail_next_ingress();
+        let failed = w
+            .sandboxes
+            .unexpose(&adam, &main.name, port("3000/tcp"))
+            .await;
+        assert!(matches!(failed, Err(Error::Internal { .. })), "{failed:?}");
+
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        assert_eq!(
+            calls_since(&w, calls),
+            [TunnelCall::SetIngress(tunnel, vec![web])]
+        );
+        assert_eq!(
+            exposures(&w, &adam, &main).await.ingress_version,
+            before.ingress_version + 1
+        );
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        assert_eq!(calls_since(&w, calls), [], "nothing is left to settle");
+    }
+
+    #[tokio::test]
+    async fn a_hostname_that_failed_to_publish_stays_out_of_the_ingress() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("5432/tcp"), ExposeHow::Private)
+            .await
+            .unwrap();
+        for exposed in ["3000/tcp", "8080/tcp"] {
+            w.tunnels.fail_next_call();
+            let failed = w
+                .sandboxes
+                .expose(&adam, &main.name, port(exposed), ONLY_ME)
+                .await;
+            assert!(matches!(failed, Err(Error::Internal { .. })), "{failed:?}");
+        }
+        let exposed = exposures(&w, &adam, &main).await;
+        assert!(exposed.ports[0].pending(), "{exposed:?}");
+        assert!(!exposed.ports[2].pending(), "{exposed:?}");
+        assert_eq!(
+            last_ingress(&w),
+            [rule_for(
+                &hostname_at(&exposed, "8080/tcp"),
+                "http://localhost:8080",
+                false
+            )],
+            "a public hostname whose Access may be missing is not served"
+        );
     }
 
     #[tokio::test]

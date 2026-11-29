@@ -22,7 +22,8 @@ macro_rules! select {
              s.setup_changed_at, s.delete_at, s.repository_url, s.repository_branch, \
              s.reach_ports, s.reach_changed_at, s.reach_applied, s.tunnel_id, \
              s.tunnel_token_secret, s.tunnel_phase, s.private_address, s.ingress_version, \
-             e.port, e.protocol, e.kind, e.origin, e.insecure, e.audience, e.hostname, e.pending \
+             s.ingress_pending, e.port, e.protocol, e.kind, e.origin, e.insecure, e.audience, \
+             e.hostname, e.pending \
              from sandboxes s left join exposures e on e.sandbox_id = s.id ",
             $filter,
             " order by s.created_at, s.id, e.port, e.protocol"
@@ -51,6 +52,7 @@ struct SandboxRow {
     tunnel_phase: Option<String>,
     private_address: Option<String>,
     ingress_version: i64,
+    ingress_pending: bool,
     #[sqlx(flatten)]
     exposure: ExposureRow,
 }
@@ -105,6 +107,7 @@ impl TryFrom<SandboxRow> for Sandbox {
                     .map(|address| parsed("private address", address.parse()))
                     .transpose()?,
                 ingress_version: parsed("ingress version", u64::try_from(row.ingress_version))?,
+                ingress_pending: row.ingress_pending,
                 ports: Vec::new(),
             },
         })
@@ -262,6 +265,7 @@ struct StoredExposures<'a> {
     tunnel_phase: Option<&'static str>,
     private_address: Option<String>,
     ingress_version: i64,
+    ingress_pending: bool,
     rows: Vec<ExposureColumns<'a>>,
 }
 
@@ -278,6 +282,7 @@ impl<'a> StoredExposures<'a> {
             private_address: exposures.private_address.map(|address| address.to_string()),
             ingress_version: i64::try_from(exposures.ingress_version)
                 .map_err(|err| Error::internal("storing the ingress version", err))?,
+            ingress_pending: exposures.ingress_pending,
             rows: exposures.ports.iter().map(ExposureColumns::of).collect(),
         })
     }
@@ -378,8 +383,8 @@ impl Store {
                 }
             }
             sqlx::query(
-                "update sandboxes set tunnel_id = $2, tunnel_token_secret = $3, \
-                 tunnel_phase = $4, private_address = $5, ingress_version = $6 where id = $1",
+                "update sandboxes set tunnel_id = $2, tunnel_token_secret = $3, tunnel_phase = $4, \
+                 private_address = $5, ingress_version = $6, ingress_pending = $7 where id = $1",
             )
             .bind(&id.0)
             .bind(stored.tunnel_id)
@@ -387,6 +392,7 @@ impl Store {
             .bind(stored.tunnel_phase)
             .bind(&stored.private_address)
             .bind(stored.ingress_version)
+            .bind(stored.ingress_pending)
             .execute(&mut *tx)
             .await?;
             sqlx::query("delete from exposures where sandbox_id = $1")

@@ -5,13 +5,13 @@ edition.workspace = true
 
 [features]
 fakes = ["dep:tracing-subscriber"]
-contract = ["fakes", "dep:futures-util"]
+contract = ["fakes"]
 
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
 futures-io = "0.3.34"
-futures-util = { version = "0.3.34", optional = true, default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
 ipnet.workspace = true
 minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "debug", "std_collections"] }
@@ -27,7 +27,6 @@ ts-rs.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-subscriber.workspace = true
 

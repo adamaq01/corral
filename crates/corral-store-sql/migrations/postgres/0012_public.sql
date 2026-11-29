@@ -22,6 +22,8 @@ alter table sandboxes add column private_address text;
 
 alter table sandboxes add column ingress_version bigint not null default 0;
 
+alter table sandboxes add column ingress_pending boolean not null default false;
+
 create unique index sandboxes_private_address on sandboxes (private_address);
 
 alter table users add column hostname_templates text;

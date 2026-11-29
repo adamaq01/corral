@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tracing::{debug, info};
 use ts_rs::TS;
 
+use super::exposing::ExposureLocks;
 use super::{Catalog, ImageOption, Settings, Setup, SizePreset};
 use crate::domain::{
     Admin, EntryId, Exposures, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached,
@@ -87,6 +88,7 @@ pub struct Sandboxes {
     pub(super) settings: Settings,
     /// What exposing goes through, when the config sets a tunnel.
     pub(super) tunnels: Option<Arc<dyn Tunnels>>,
+    pub(super) exposure_locks: ExposureLocks,
     timeouts: Timeouts,
 }
 
@@ -119,6 +121,7 @@ impl Sandboxes {
             setup,
             settings,
             tunnels,
+            exposure_locks: ExposureLocks::default(),
             timeouts,
         }
     }
@@ -352,11 +355,14 @@ impl Sandboxes {
     }
 
     /// Takes its tunnel down, deletes the sandbox from the engine, home included, then forgets
-    /// it.
+    /// it, holding its exposures throughout so that none is made meanwhile.
     pub(super) async fn remove(&self, sandbox: &Sandbox) -> Result<()> {
-        self.take_tunnel_down(sandbox).await?;
+        let Some((_held, mut sandbox)) = self.hold_exposures(sandbox).await? else {
+            return Ok(());
+        };
+        self.take_tunnel_down(&mut sandbox).await?;
         self.engine.delete(&sandbox.id).await?;
-        self.forget(sandbox).await?;
+        self.forget(&sandbox).await?;
         info!(sandbox = %sandbox.id.0, "deleted a sandbox");
         Ok(())
     }

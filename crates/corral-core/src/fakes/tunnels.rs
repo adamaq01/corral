@@ -1,6 +1,7 @@
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Poll;
 
 use async_trait::async_trait;
 
@@ -21,13 +22,15 @@ pub enum TunnelCall {
 }
 
 /// Tunnels that reach nothing: it records every call, a failed one too, and keeps one tunnel
-/// per name until it is deleted.
+/// per name until it is deleted. Each call gives way once, as a call over the network would, so
+/// calls made at the same moment interleave.
 pub struct MemoryTunnels {
     domain: String,
     calls: Mutex<Vec<TunnelCall>>,
     tunnels: Mutex<Vec<(String, TunnelRef)>>,
     created: AtomicU64,
     fail_next: AtomicBool,
+    fail_next_ingress: AtomicBool,
 }
 
 impl MemoryTunnels {
@@ -39,6 +42,7 @@ impl MemoryTunnels {
             tunnels: Mutex::new(Vec::new()),
             created: AtomicU64::new(0),
             fail_next: AtomicBool::new(false),
+            fail_next_ingress: AtomicBool::new(false),
         }
     }
 
@@ -53,13 +57,35 @@ impl MemoryTunnels {
         self.fail_next.store(true, Ordering::SeqCst);
     }
 
-    fn call(&self, call: TunnelCall) -> Result<()> {
+    /// The next ingress update fails, and the calls after it succeed.
+    pub fn fail_next_ingress(&self) {
+        self.fail_next_ingress.store(true, Ordering::SeqCst);
+    }
+
+    async fn call(&self, call: TunnelCall) -> Result<()> {
+        give_way().await;
+        let ingress = matches!(call, TunnelCall::SetIngress(..));
         lock(&self.calls).push(call);
-        if self.fail_next.swap(false, Ordering::SeqCst) {
+        if self.fail_next.swap(false, Ordering::SeqCst)
+            || (ingress && self.fail_next_ingress.swap(false, Ordering::SeqCst))
+        {
             return Err(Error::internal("tunnels", "the tunnelling service failed"));
         }
         Ok(())
     }
+}
+
+async fn give_way() {
+    let mut given = false;
+    std::future::poll_fn(|context| {
+        if given {
+            return Poll::Ready(());
+        }
+        given = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 fn token_of(tunnel: &TunnelRef) -> TunnelToken {
@@ -73,7 +99,7 @@ impl Tunnels for MemoryTunnels {
     }
 
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)> {
-        self.call(TunnelCall::Create(name.to_owned()))?;
+        self.call(TunnelCall::Create(name.to_owned())).await?;
         let mut tunnels = lock(&self.tunnels);
         if let Some((_, tunnel)) = tunnels.iter().find(|(named, _)| named == name) {
             return Ok((tunnel.clone(), token_of(tunnel)));
@@ -88,6 +114,7 @@ impl Tunnels for MemoryTunnels {
 
     async fn set_ingress(&self, tunnel: &TunnelRef, rules: &[Ingress]) -> Result<()> {
         self.call(TunnelCall::SetIngress(tunnel.clone(), rules.to_vec()))
+            .await
     }
 
     async fn publish(
@@ -103,22 +130,25 @@ impl Tunnels for MemoryTunnels {
             *audience,
             email.map(str::to_owned),
         ))
+        .await
     }
 
     async fn unpublish(&self, tunnel: &TunnelRef, hostname: &Hostname) -> Result<()> {
         self.call(TunnelCall::Unpublish(tunnel.clone(), hostname.clone()))
+            .await
     }
 
     async fn route(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()> {
-        self.call(TunnelCall::Route(tunnel.clone(), address))
+        self.call(TunnelCall::Route(tunnel.clone(), address)).await
     }
 
     async fn unroute(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()> {
         self.call(TunnelCall::Unroute(tunnel.clone(), address))
+            .await
     }
 
     async fn delete(&self, tunnel: &TunnelRef) -> Result<()> {
-        self.call(TunnelCall::Delete(tunnel.clone()))?;
+        self.call(TunnelCall::Delete(tunnel.clone())).await?;
         lock(&self.tunnels).retain(|(_, kept)| kept != tunnel);
         Ok(())
     }
@@ -197,12 +227,25 @@ mod tests {
             Err(Error::Internal { .. })
         ));
         let (main, _) = tunnels.create("corral-main").await.unwrap();
+        tunnels.fail_next_ingress();
+        tunnels
+            .route(&main, Ipv4Addr::new(100, 64, 0, 1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tunnels.set_ingress(&main, &[]).await,
+            Err(Error::Internal { .. })
+        ));
+        tunnels.set_ingress(&main, &[]).await.unwrap();
         tunnels.delete(&main).await.unwrap();
         assert_eq!(
             tunnels.calls(),
             [
                 TunnelCall::Create("corral-main".to_owned()),
                 TunnelCall::Create("corral-main".to_owned()),
+                TunnelCall::Route(main.clone(), Ipv4Addr::new(100, 64, 0, 1)),
+                TunnelCall::SetIngress(main.clone(), Vec::new()),
+                TunnelCall::SetIngress(main.clone(), Vec::new()),
                 TunnelCall::Delete(main),
             ]
         );

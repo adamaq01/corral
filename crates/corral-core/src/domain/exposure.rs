@@ -83,6 +83,8 @@ pub struct Exposures {
     pub private_address: Option<Ipv4Addr>,
     /// Raised each time the tunnel's ingress changes.
     pub ingress_version: u64,
+    /// The tunnel's ingress still has a public hostname taken off it, until it is sent again.
+    pub ingress_pending: bool,
     /// In port order.
     pub ports: Vec<Exposure>,
 }
@@ -163,6 +165,7 @@ mod tests {
                 tunnel: None,
                 private_address: None,
                 ingress_version: 0,
+                ingress_pending: false,
                 ports: Vec::new(),
             }
         );
