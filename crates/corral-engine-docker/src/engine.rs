@@ -37,8 +37,9 @@ pub struct DockerEngine {
     /// The credentials pulls use, for the registries that need them.
     logins: Arc<dyn RegistryLogins>,
     running: Arc<dyn RunningLimit>,
-    /// Held by a start from its capacity check until its container started, so concurrent starts
-    /// cannot pass the running limit together.
+    /// Held by a start from its capacity check until its container started, and by a create from
+    /// its check of the ports it publishes until its container holds them, so concurrent starts
+    /// cannot pass the running limit together, nor two sandboxes take one port.
     wakes: Mutex<()>,
 }
 
@@ -119,6 +120,41 @@ impl DockerEngine {
         self.inspect_named(&container::name(id)).await
     }
 
+    /// Refuses a port of the definition's reach that another sandbox's container publishes,
+    /// asleep or not, since the host has each port once.
+    async fn refuse_taken(&self, id: &SandboxId, definition: &container::Definition) -> Result<()> {
+        let Some(reach) = &definition.reach else {
+            return Ok(());
+        };
+        let filters = HashMap::from([("label", vec![format!("{MANAGED_BY}={MANAGER}")])]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|err| Error::internal("list sandboxes", err))?;
+        for summary in containers {
+            let labels = summary.labels.unwrap_or_default();
+            let Some(other) = summary.id.filter(|_| labels.get(SANDBOX_ID) != Some(&id.0)) else {
+                continue;
+            };
+            let Some(other) = self.inspect_named(&other).await? else {
+                continue;
+            };
+            let held = container::published(&other);
+            if let Some(port) = reach.ports().iter().find(|port| held.contains(port)) {
+                let holder = container::sandbox_named(&labels);
+                return Err(Error::Conflict(format!(
+                    "port {port} is taken by sandbox {holder}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn inspect_named(&self, name: &str) -> Result<Option<ContainerInspectResponse>> {
         match self.docker.inspect_container(name, None).await {
             Ok(found) => Ok(Some(found)),
@@ -155,6 +191,7 @@ impl DockerEngine {
             Some(spec) => container::Definition::new(id, spec)?,
             None => recorded,
         };
+        self.refuse_taken(id, &definition).await?;
         let registries = self.logins.registries().await?;
         let image_id = image::ensure_present(&self.docker, &definition.image, &registries).await?;
         let body = container::body(id, &definition, &self.wiring());
@@ -174,6 +211,7 @@ impl DockerEngine {
         container::Wiring {
             network: &self.config.network,
             overlay: &self.overlay,
+            host_address: self.config.host_address,
         }
     }
 
@@ -296,6 +334,8 @@ impl SandboxEngine for DockerEngine {
             let definition = container::Definition::new(id, spec)?;
             let registries = self.logins.registries().await?;
             image::ensure_present(&self.docker, &spec.image, &registries).await?;
+            let _publishing = self.wakes.lock().await;
+            self.refuse_taken(id, &definition).await?;
             self.docker
                 .create_volume(container::volume(id, spec))
                 .await
@@ -385,8 +425,12 @@ impl SandboxEngine for DockerEngine {
             .map(inspection::describe)
     }
 
-    async fn reach(&self, _: &SandboxId) -> Result<Option<Reached>> {
-        Ok(None)
+    async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>> {
+        Ok(self
+            .inspect(id)
+            .await?
+            .as_ref()
+            .and_then(container::reached))
     }
 }
 

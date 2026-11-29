@@ -181,10 +181,13 @@ impl SandboxDto {
     }
 }
 
-/// The ports a sandbox asks to be reached on, and the address the platform assigned it.
+/// The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
 #[derive(Serialize, TS)]
 #[ts(rename = "Reach")]
 pub(crate) struct ReachDto {
+    /// What its next start applies; `null` once removed, while the reach in force lasts until then.
+    requested: Option<Vec<Port>>,
+    /// The ports the home network reaches it on now.
     ports: Vec<Port>,
     address: Option<String>,
     /// Asked for, with no address yet.
@@ -195,13 +198,15 @@ pub(crate) struct ReachDto {
 
 impl From<SandboxReach> for ReachDto {
     fn from(reach: SandboxReach) -> Self {
-        let address = reach
-            .reached
-            .and_then(|reached| reached.address)
-            .map(|address| address.to_string());
+        let requested = reach.requested.map(|request| request.ports().to_vec());
+        let (address, ports) = match reach.reached {
+            Some(reached) => (reached.address.map(|a| a.to_string()), reached.ports),
+            None => (None, Vec::new()),
+        };
         Self {
-            ports: reach.requested.ports().to_vec(),
-            pending: address.is_none(),
+            pending: requested.is_some() && address.is_none(),
+            requested,
+            ports,
             address,
             stale: reach.stale,
         }

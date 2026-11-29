@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::net::IpAddr;
 
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, HostConfig, Mount, MountTypeEnum, RestartPolicy,
-    RestartPolicyNameEnum, VolumeCreateRequest,
+    ContainerCreateBody, ContainerInspectResponse, HostConfig, Mount, MountTypeEnum, PortBinding,
+    RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
-use corral_core::domain::SandboxId;
-use corral_core::ports::labels::MANAGED_BY;
+use corral_core::domain::{Port, ReachRequest, Reached, SandboxId};
+use corral_core::ports::labels::{MANAGED_BY, OWNER, SANDBOX};
 use corral_core::ports::{SandboxSpec, labels};
 use corral_core::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,7 @@ pub(crate) struct Definition {
     pub(crate) image: String,
     nano_cpus: i64,
     memory: i64,
+    pub(crate) reach: Option<ReachRequest>,
 }
 
 impl Definition {
@@ -66,6 +68,7 @@ impl Definition {
             image: spec.image.clone(),
             nano_cpus: docker_quantity(limits.cpu_millis.limit().checked_mul(NANOS_PER_MILLI))?,
             memory: docker_quantity(Some(limits.memory_bytes.limit()))?,
+            reach: spec.reach.clone(),
         })
     }
 
@@ -98,15 +101,17 @@ impl Definition {
             image: config.image.clone().ok_or_else(|| unreadable("image"))?,
             nano_cpus: host.nano_cpus.ok_or_else(|| unreadable("CPU limit"))?,
             memory: host.memory.ok_or_else(|| unreadable("memory limit"))?,
+            reach: ReachRequest::new(published(container)).ok(),
         })
     }
 }
 
-/// What a sandbox's container runs on besides its definition: the engine's network, and the
-/// image ID of the overlay it mounts.
+/// What a sandbox's container runs on besides its definition: the engine's network, the image ID
+/// of the overlay it mounts, and the host address its reach publishes its ports on.
 pub(crate) struct Wiring<'a> {
     pub(crate) network: &'a str,
     pub(crate) overlay: &'a str,
+    pub(crate) host_address: IpAddr,
 }
 
 /// Variables stay out of the container's config, which `docker inspect` shows, and arrive with
@@ -118,6 +123,11 @@ pub(crate) fn body(
     wiring: &Wiring,
 ) -> ContainerCreateBody {
     let labels = definition.identity.clone();
+    let ports = definition.reach.as_ref().map(ReachRequest::ports);
+    let published_on = |port: &Port| PortBinding {
+        host_ip: Some(wiring.host_address.to_string()),
+        host_port: Some(port.number().to_string()),
+    };
     let host_config = HostConfig {
         mounts: Some(vec![
             Mount {
@@ -145,12 +155,19 @@ pub(crate) fn body(
         }),
         nano_cpus: Some(definition.nano_cpus),
         memory: Some(definition.memory),
+        port_bindings: ports.map(|ports| {
+            ports
+                .iter()
+                .map(|port| (port.to_string(), Some(vec![published_on(port)])))
+                .collect()
+        }),
         ..HostConfig::default()
     };
     let mut body = ContainerCreateBody {
         image: Some(definition.image.clone()),
         user: Some(ROOT.to_owned()),
         entrypoint: Some(ENTRYPOINT.map(ToOwned::to_owned).to_vec()),
+        exposed_ports: ports.map(|ports| ports.iter().map(ToString::to_string).collect()),
         labels: Some(labels),
         host_config: Some(host_config),
         ..ContainerCreateBody::default()
@@ -202,6 +219,46 @@ pub(crate) fn marks_readiness(container: &ContainerInspectResponse) -> bool {
         .is_some_and(|tmpfs| tmpfs.contains_key(RUN_DIR))
 }
 
+/// The ports the container publishes on the host, in order.
+pub(crate) fn published(container: &ContainerInspectResponse) -> Vec<Port> {
+    let mut ports: Vec<Port> = bindings(container)
+        .filter_map(|(key, _)| Port::parse(key).ok())
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// The reach the container was made with, its address unknown when its ports are published on
+/// every address of the host.
+pub(crate) fn reached(container: &ContainerInspectResponse) -> Option<Reached> {
+    let ports = published(container);
+    if ports.is_empty() {
+        return None;
+    }
+    let address = bindings(container)
+        .flat_map(|(_, on)| on.iter().flatten())
+        .find_map(|binding| binding.host_ip.as_deref()?.parse::<IpAddr>().ok())
+        .filter(|address| !address.is_unspecified());
+    Some(Reached { address, ports })
+}
+
+fn bindings(
+    container: &ContainerInspectResponse,
+) -> impl Iterator<Item = (&String, &Option<Vec<PortBinding>>)> {
+    container
+        .host_config
+        .as_ref()
+        .and_then(|host| host.port_bindings.as_ref())
+        .into_iter()
+        .flatten()
+}
+
+/// The sandbox the labels name, as its SSH username writes it.
+pub(crate) fn sandbox_named(labels: &HashMap<String, String>) -> String {
+    let label = |key: &str| labels.get(key).map_or("", String::as_str);
+    format!("{}.{}", label(SANDBOX), label(OWNER))
+}
+
 fn identity_labels(id: &SandboxId, spec: &SandboxSpec) -> HashMap<String, String> {
     labels::of(id, spec).into_iter().collect()
 }
@@ -214,24 +271,29 @@ fn docker_quantity(value: Option<u64>) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::num::NonZeroU64;
 
     use bollard::models::{
         ContainerConfig, ContainerCreateBody, ContainerInspectResponse, MountTypeEnum,
         RestartPolicyNameEnum,
     };
-    use corral_core::domain::{Allocation, Handle, Resources, SandboxId, SandboxName, UserId};
+    use corral_core::domain::{
+        Allocation, Handle, Port, ReachRequest, Reached, Resources, SandboxId, SandboxName, UserId,
+    };
     use corral_core::ports::SandboxSpec;
 
     use super::{
-        Definition, Wiring, body, is_made_from, marks_readiness, name, replacement_name, volume,
-        volume_name,
+        Definition, Wiring, body, is_made_from, marks_readiness, name, reached, replacement_name,
+        sandbox_named, volume, volume_name,
     };
 
     const NETWORK: &str = "corral-sandboxes";
+    const HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
     const WIRING: Wiring = Wiring {
         network: NETWORK,
         overlay: "sha256:overlay-one",
+        host_address: HOST,
     };
 
     fn spec() -> SandboxSpec {
@@ -420,6 +482,66 @@ mod tests {
             &body(&id(), &Definition::new(&id(), &spec()).unwrap(), &WIRING),
             "sha256:one"
         ));
+    }
+
+    fn port(text: &str) -> Port {
+        Port::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_reach_publishes_each_port_on_the_host_address_and_reads_back() {
+        let plain = made(&body(&id(), &definition(), &WIRING), "sha256:one");
+        assert_eq!(
+            reached(&plain),
+            None,
+            "a sandbox without reach publishes nothing"
+        );
+        let asked = SandboxSpec {
+            reach: Some(ReachRequest::new(vec![port("9000/udp"), port("8080/tcp")]).unwrap()),
+            ..spec()
+        };
+        let original = body(&id(), &Definition::new(&id(), &asked).unwrap(), &WIRING);
+        let container = made(&original, "sha256:one");
+
+        assert_eq!(
+            reached(&container),
+            Some(Reached {
+                address: Some(HOST),
+                ports: vec![port("8080/tcp"), port("9000/udp")],
+            })
+        );
+        let recorded = Definition::recorded(&id(), &container).unwrap();
+        assert!(is_made_from(
+            &container,
+            &body(&id(), &recorded, &WIRING),
+            "sha256:one"
+        ));
+        assert!(
+            !is_made_from(
+                &container,
+                &body(&id(), &definition(), &WIRING),
+                "sha256:one"
+            ),
+            "a removed reach remakes the container"
+        );
+
+        let everywhere = Wiring {
+            host_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ..WIRING
+        };
+        let anywhere = body(&id(), &recorded, &everywhere);
+        assert!(!is_made_from(&container, &anywhere, "sha256:one"));
+        let address = reached(&made(&anywhere, "sha256:one")).unwrap().address;
+        assert_eq!(
+            address, None,
+            "published on every address, it has none of its own"
+        );
+    }
+
+    #[test]
+    fn a_holder_is_named_as_its_ssh_username_writes_it() {
+        let labels = body(&id(), &definition(), &WIRING).labels.unwrap();
+        assert_eq!(sandbox_named(&labels), "main.adam");
     }
 
     #[test]

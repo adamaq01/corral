@@ -157,7 +157,9 @@ Docker (Docker Engine 28 or later, for image mounts): the container mounts the o
 mount pinned to the image ID Corral pulled when it started, runs as root
 `/opt/corral/bin/tini -- /opt/corral/bin/corral-init docker`, which writes the accounts, sudo rule,
 and profile, prepares the home as the sandbox user, then marks the sandbox ready in a tmpfs at
-`/run/corral` and waits. Each SSH connection is a `docker exec` of `corral-sshd` as uid 1000.
+`/run/corral` and waits. Each SSH connection is a `docker exec` of `corral-sshd` as uid 1000. A
+sandbox with reach has each of its ports published at the same number on the host's
+`host_address` under `[engine]`, or on every address of the host when it is unset.
 
 Kubernetes (1.35 or later, for image volumes): the pod mounts the overlay as an image volume, and
 the sandbox's variables at `/etc/corral/sshd_env.conf` in both of its containers. A root init
@@ -168,7 +170,8 @@ mounted over the image's `/etc/passwd`, `/etc/group`, `/etc/shadow`,
 of `corral-sshd`.
 
 A new overlay reaches a sandbox at its next start from sleep: Docker remakes the container, its
-home kept, and Kubernetes starts the pod from a new template.
+home kept, and Kubernetes starts the pod from a new template. On Docker a changed reach does the
+same.
 
 ## Baking the overlay in
 

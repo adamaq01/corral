@@ -296,9 +296,17 @@ accounts: string | null,
 opkssh: string | null, };
 
 /**
- * The ports a sandbox asks to be reached on, and the address the platform assigned it.
+ * The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
  */
-export type Reach = { ports: Array<Port>, address: string | null,
+export type Reach = {
+/**
+ * What its next start applies; `null` once removed, while the reach in force lasts until then.
+ */
+requested: Array<Port> | null,
+/**
+ * The ports the home network reaches it on now.
+ */
+ports: Array<Port>, address: string | null,
 /**
  * Asked for, with no address yet.
  */

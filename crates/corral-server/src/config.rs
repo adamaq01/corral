@@ -440,6 +440,25 @@ mod tests {
     }
 
     #[test]
+    fn the_docker_host_address_is_read_and_defaults_to_every_address() {
+        let docker = |text: &str| match Config::parse(text).unwrap().engine {
+            Engine::Docker(docker) => docker.host_address.to_string(),
+            Engine::AgentSandbox(_) => panic!("{text}"),
+        };
+        assert_eq!(docker(MINIMAL), "0.0.0.0");
+        assert_eq!(
+            docker(&format!(
+                "{MINIMAL}\n[engine]\nkind = \"docker\"\nhost_address = \"192.168.1.10\""
+            )),
+            "192.168.1.10"
+        );
+        let message = rejection(&format!(
+            "{MINIMAL}\n[engine]\nkind = \"docker\"\nhost_address = \"corral.lan\""
+        ));
+        assert!(message.contains("invalid IP address syntax"), "{message}");
+    }
+
+    #[test]
     fn secret_stores_select_their_fields() {
         let secrets = |auth: &str| {
             format!(

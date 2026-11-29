@@ -10,9 +10,9 @@ use ts_rs::TS;
 
 use super::{Catalog, ImageOption, Settings, Setup, SizePreset};
 use crate::domain::{
-    Admin, EntryId, Handle, ImageKey, ImageReference, ReachRequest, Reached, Repository, Sandbox,
-    SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken, SizeKey,
-    User, UserId,
+    Admin, EntryId, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached, Repository,
+    Sandbox, SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken,
+    SizeKey, User, UserId,
 };
 use crate::ports::{
     ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, UserRepo,
@@ -61,7 +61,8 @@ pub struct SandboxView {
 /// The reach a sandbox asks for, and what its engine has in force.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxReach {
-    pub requested: ReachRequest,
+    /// None once removed, while the reach in force lasts until the next start.
+    pub requested: Option<ReachRequest>,
     /// None until a start applies a reach, or while the engine cannot say.
     pub reached: Option<Reached>,
     /// Runs without the latest change to its reach, which a restart applies.
@@ -593,14 +594,13 @@ impl Sandboxes {
                 })
         };
         let stale_setup = changed_since_start(sandbox.setup_changed_at);
-        let reach = match &sandbox.reach {
-            Some(requested) => Some(SandboxReach {
-                requested: requested.clone(),
-                reached: self.engine.reach(&sandbox.id).await.ok().flatten(),
-                stale: changed_since_start(sandbox.reach_changed_at),
-            }),
-            None => None,
-        };
+        let reached = self.engine.reach(&sandbox.id).await.ok().flatten();
+        let reach = (sandbox.reach.is_some() || reached.is_some()).then(|| SandboxReach {
+            stale: changed_since_start(sandbox.reach_changed_at)
+                && !in_force(sandbox.reach.as_ref(), reached.as_ref()),
+            requested: sandbox.reach.clone(),
+            reached,
+        });
         SandboxView {
             sandbox,
             owner,
@@ -610,6 +610,17 @@ impl Sandboxes {
             reach,
         }
     }
+}
+
+/// Whether the reach in force has the ports asked for, in whatever order the engine reports them.
+fn in_force(requested: Option<&ReachRequest>, reached: Option<&Reached>) -> bool {
+    let sorted = |ports: &[Port]| {
+        let mut ports = ports.to_vec();
+        ports.sort_unstable();
+        ports
+    };
+    requested.map(|request| sorted(request.ports()))
+        == reached.map(|reached| sorted(&reached.ports))
 }
 
 /// What the sandbox is made from now, from the catalog entries it was made from, disabled or not,
@@ -1735,7 +1746,7 @@ mod tests {
         assert_eq!(
             asked.reach,
             Some(SandboxReach {
-                requested: reach(&["8080/tcp", "3000/tcp"]),
+                requested: Some(reach(&["8080/tcp", "3000/tcp"])),
                 reached: None,
                 stale: true,
             })
@@ -1746,11 +1757,11 @@ mod tests {
         );
         assert_eq!(reach_of(&dev.name).await, None);
         let changed = ask(&main.name, &["8080/tcp"]).await.unwrap();
-        assert_eq!(changed.reach.unwrap().requested, reach(&["8080/tcp"]));
+        assert_eq!(changed.reach.unwrap().requested, Some(reach(&["8080/tcp"])));
 
         w.sandboxes.restart(&adam, &main.name).await.unwrap();
         let applied = Some(SandboxReach {
-            requested: reach(&["8080/tcp"]),
+            requested: Some(reach(&["8080/tcp"])),
             reached: Some(at("10.0.0.1", &["8080/tcp"])),
             stale: false,
         });
@@ -1768,13 +1779,18 @@ mod tests {
             "asleep, it keeps its address"
         );
         let cleared = w.sandboxes.clear_reach(&adam, &main.name).await.unwrap();
-        assert_eq!(cleared.reach, None);
         assert_eq!(
-            w.engine.reach(&main.id).await.unwrap(),
-            Some(at("10.0.0.1", &["8080/tcp"]))
+            cleared.reach,
+            Some(SandboxReach {
+                requested: None,
+                reached: Some(at("10.0.0.1", &["8080/tcp"])),
+                stale: false,
+            }),
+            "asleep, its address goes at its next start"
         );
         w.sandboxes.wake(&adam, &main.name).await.unwrap();
         assert_eq!(w.engine.reach(&main.id).await.unwrap(), None);
+        assert_eq!(reach_of(&main.name).await, None);
 
         ask(&dev.name, &["3000/tcp"]).await.unwrap();
         w.engine.set_reach_pending();
@@ -1782,13 +1798,62 @@ mod tests {
         assert_eq!(
             reach_of(&dev.name).await,
             Some(SandboxReach {
-                requested: reach(&["3000/tcp"]),
+                requested: Some(reach(&["3000/tcp"])),
                 reached: Some(Reached {
                     address: None,
                     ports: ports(&["3000/tcp"]),
                 }),
                 stale: false,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_reach_from_a_running_sandbox_is_stale_until_its_restart() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        offer_reach(&w, &root, offering(AllowedPorts::Any)).await;
+        let ask = async || {
+            w.sandboxes
+                .set_reach(&adam, &main.name, reach(&["8080/tcp"]))
+                .await
+                .unwrap()
+        };
+        ask().await;
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        let in_force = Some(at("10.0.0.1", &["8080/tcp"]));
+        let applied = Some(SandboxReach {
+            requested: Some(reach(&["8080/tcp"])),
+            reached: in_force.clone(),
+            stale: false,
+        });
+        let removed = Some(SandboxReach {
+            requested: None,
+            reached: in_force.clone(),
+            stale: true,
+        });
+
+        let cleared = w.sandboxes.clear_reach(&adam, &main.name).await.unwrap();
+        assert_eq!(cleared.reach, removed, "its ports answer until a restart");
+        assert_eq!(
+            w.sandboxes.list(&adam).await.unwrap()[0].reach,
+            removed,
+            "the list says the same"
+        );
+        assert_eq!(
+            ask().await.reach,
+            applied,
+            "asking again for the ports in force leaves nothing to apply"
+        );
+
+        w.sandboxes.clear_reach(&adam, &main.name).await.unwrap();
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert_eq!(w.engine.reach(&main.id).await.unwrap(), None);
+        assert_eq!(
+            w.sandboxes.get(&adam, &main.name).await.unwrap().reach,
+            None
         );
     }
 
@@ -1807,7 +1872,7 @@ mod tests {
             .unwrap();
         w.sandboxes.restart(&adam, &main.name).await.unwrap();
         let applied = Some(SandboxReach {
-            requested: reach(&["8080/tcp"]),
+            requested: Some(reach(&["8080/tcp"])),
             reached: Some(at("10.0.0.1", &["8080/tcp"])),
             stale: false,
         });
@@ -1876,7 +1941,7 @@ mod tests {
         assert_eq!(
             made.reach,
             Some(SandboxReach {
-                requested: reach(&["8080/tcp"]),
+                requested: Some(reach(&["8080/tcp"])),
                 reached: Some(at("10.0.0.1", &["8080/tcp"])),
                 stale: false,
             })

@@ -85,13 +85,24 @@ async fn a_member_asks_for_reach_and_sees_the_address_after_a_restart() {
     ]);
     assert_eq!(
         asked.json()["reach"],
-        json!({ "ports": wanted, "address": null, "pending": true, "stale": true })
+        json!({
+            "requested": wanted,
+            "ports": [],
+            "address": null,
+            "pending": true,
+            "stale": true,
+        })
     );
 
     let restarted = adam.post("/api/sandboxes/main/restart", json!({})).await;
     assert_eq!(restarted.status, StatusCode::NO_CONTENT);
-    let applied =
-        json!({ "ports": wanted, "address": "10.0.0.1", "pending": false, "stale": false });
+    let applied = json!({
+        "requested": wanted,
+        "ports": wanted,
+        "address": "10.0.0.1",
+        "pending": false,
+        "stale": false,
+    });
     assert_eq!(
         adam.get("/api/sandboxes/main").await.json()["reach"],
         applied
@@ -106,13 +117,34 @@ async fn a_member_asks_for_reach_and_sees_the_address_after_a_restart() {
     adam.post("/api/sandboxes/main/restart", json!({})).await;
     assert_eq!(
         adam.get("/api/sandboxes/main").await.json()["reach"],
-        json!({ "ports": wanted, "address": null, "pending": true, "stale": false })
+        json!({
+            "requested": wanted,
+            "ports": wanted,
+            "address": null,
+            "pending": true,
+            "stale": false,
+        })
     );
 
     let cleared = adam.call("DELETE", "/api/sandboxes/main/reach", None).await;
     assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
-    assert_eq!(cleared.json()["reach"], Value::Null);
+    assert_eq!(
+        cleared.json()["reach"],
+        json!({
+            "requested": null,
+            "ports": wanted,
+            "address": null,
+            "pending": false,
+            "stale": true,
+        }),
+        "the ports in force answer until a restart"
+    );
     assert_eq!(cleared.json()["name"], "main");
+    adam.post("/api/sandboxes/main/restart", json!({})).await;
+    assert_eq!(
+        adam.get("/api/sandboxes/main").await.json()["reach"],
+        Value::Null
+    );
 }
 
 #[tokio::test]

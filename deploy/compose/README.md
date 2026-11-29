@@ -253,6 +253,8 @@ the CA into the `corral` container and point `SSL_CERT_FILE` at it.
 - Sandboxes join the `corral-sandboxes` network, which Corral creates when it is missing; neither
   Corral nor the gate is on it. Every sandbox on it can reach every other sandbox's ports. Users
   have passwordless sudo inside their own sandbox. Both are accepted for a group of trusted users.
+- A sandbox with reach answers on its ports to anyone who reaches the host's address. The admin's
+  Reach settings decide whether members may ask for it and which ports.
 - A sandbox's container starts as root, running only the overlay's static `corral-init`, which
   writes the sandbox user and prepares the home; the image's own entrypoint never runs, and
   every session runs as the sandbox user, uid 1000.
@@ -292,6 +294,14 @@ the CA into the `corral` container and point `SSL_CERT_FILE` at it.
   its next start: restart it from its page, and the start remakes its container, its home kept.
 - `docker compose down` stops Corral and the gate only. Sandbox containers are not part of the
   Compose project: running ones keep running, on the `corral-sandboxes` network.
+- Reach: a sandbox with reach has each of its ports published at the same number on the Docker
+  host, at `host_address` under `[engine]` (`kind = "docker"`), the address the host answers on
+  for the home network, which Corral gives as the sandbox's address. Unset, the ports are
+  published on every address of the host and Corral gives no address. The host has each port
+  once: Corral refuses a port another sandbox publishes, asleep or not, and names that sandbox;
+  the ports this Compose file publishes (8080 and 48291) are not free either. A change to a
+  sandbox's ports takes effect at its next start from sleep, which remakes its container, its
+  home kept.
 
 ## Logs
 
