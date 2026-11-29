@@ -249,9 +249,11 @@ impl SandboxRepo for MemorySandboxRepo {
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
+        reach: Option<&ReachRequest>,
     ) -> Result<()> {
         if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
             sandbox.started_at = Some(at);
+            sandbox.reach_applied = reach.cloned();
             lock(&self.tokens).insert(id.clone(), token.clone());
         }
         Ok(())
@@ -309,11 +311,14 @@ impl SandboxRepo for MemorySandboxRepo {
         let Some(index) = sandboxes.iter().position(|s| s.id == *id) else {
             return Ok(());
         };
-        if let (Some(_), Some(max), None) = (reach, max_per_member, &sandboxes[index].reach) {
+        let holds_reach = |s: &Sandbox| s.reach.is_some() || s.reach_applied.is_some();
+        if let (Some(_), Some(max)) = (reach, max_per_member)
+            && !holds_reach(&sandboxes[index])
+        {
             let owner = sandboxes[index].owner;
             let with_reach = sandboxes
                 .iter()
-                .filter(|s| s.owner == owner && s.reach.is_some())
+                .filter(|s| s.owner == owner && holds_reach(s))
                 .count();
             if with_reach >= max {
                 return Err(past_reach_allowance(max));

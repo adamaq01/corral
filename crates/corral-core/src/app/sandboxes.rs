@@ -227,6 +227,7 @@ impl Sandboxes {
             repository: request.repository,
             reach: None,
             reach_changed_at: None,
+            reach_applied: None,
         };
         self.repo
             .insert(&sandbox, self.max_sandboxes_for(owner).await?)
@@ -501,10 +502,12 @@ impl Sandboxes {
             .start(&sandbox.id, spec.as_ref(), boot, deadline)
             .await?;
         if started.booted {
+            let applied = spec.map_or_else(|| sandbox.reach_applied.clone(), |spec| spec.reach);
             self.repo
-                .record_start(&sandbox.id, at, &token.hash())
+                .record_start(&sandbox.id, at, &token.hash(), applied.as_ref())
                 .await?;
             sandbox.started_at = Some(at);
+            sandbox.reach_applied = applied;
         }
         let (id, booted, ms) = (&sandbox.id.0, started.booted, began.elapsed().as_millis());
         let ready = started.readiness == Readiness::Ready;
@@ -1855,6 +1858,42 @@ mod tests {
             w.sandboxes.get(&adam, &main.name).await.unwrap().reach,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn removing_reach_frees_the_allowance_only_at_the_next_start() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let a = w.sandbox(&adam, "a").await;
+        let b = w.sandbox(&adam, "b").await;
+        let one_each = ReachChange {
+            max_per_member: Some(1),
+            ..offering(AllowedPorts::Any)
+        };
+        offer_reach(&w, &root, one_each).await;
+        let ask = async |name: &SandboxName, texts: &[&str]| {
+            w.sandboxes.set_reach(&adam, name, reach(texts)).await
+        };
+        let in_force = async |sandbox: &Sandbox| w.engine.reach(&sandbox.id).await.unwrap();
+
+        ask(&a.name, &["8080/tcp"]).await.unwrap();
+        w.sandboxes.restart(&adam, &a.name).await.unwrap();
+        w.sandboxes.clear_reach(&adam, &a.name).await.unwrap();
+        assert_eq!(in_force(&a).await, Some(at("10.0.0.1", &["8080/tcp"])));
+        assert_eq!(
+            past_allowance(ask(&b.name, &["3000/tcp"]).await),
+            "you already have 1 sandbox with reach, the most this Corral allows",
+            "its address holds until its next start"
+        );
+
+        w.sandboxes.stop(&adam, &a.name).await.unwrap();
+        let stopped = w.sandboxes.resolve(&adam, Some(&a.name)).await.unwrap();
+        w.sandboxes.start(&stopped).await.unwrap();
+        assert_eq!(in_force(&a).await, None);
+        ask(&b.name, &["3000/tcp"]).await.unwrap();
+        w.sandboxes.restart(&adam, &b.name).await.unwrap();
+        assert_eq!(in_force(&b).await, Some(at("10.0.0.2", &["3000/tcp"])));
     }
 
     #[tokio::test]

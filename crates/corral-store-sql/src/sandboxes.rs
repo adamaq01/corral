@@ -16,8 +16,8 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "select id, owner, name, image, size, created_at, started_at, setup_changed_at, \
-             delete_at, repository_url, repository_branch, reach_ports, reach_changed_at \
-             from sandboxes ",
+             delete_at, repository_url, repository_branch, reach_ports, reach_changed_at, \
+             reach_applied from sandboxes ",
             $rest
         )
     };
@@ -38,6 +38,7 @@ struct SandboxRow {
     repository_branch: Option<String>,
     reach_ports: Option<String>,
     reach_changed_at: Option<DateTime<Utc>>,
+    reach_applied: Option<String>,
 }
 
 impl TryFrom<SandboxRow> for Sandbox {
@@ -65,6 +66,7 @@ impl TryFrom<SandboxRow> for Sandbox {
                 .transpose()?,
             reach: row.reach_ports.as_deref().map(stored_reach).transpose()?,
             reach_changed_at: row.reach_changed_at,
+            reach_applied: row.reach_applied.as_deref().map(stored_reach).transpose()?,
         })
     }
 }
@@ -214,15 +216,20 @@ impl SandboxRepo for Store {
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
+        reach: Option<&ReachRequest>,
     ) -> Result<()> {
         on_pool!(self.pool, |pool| {
-            sqlx::query("update sandboxes set started_at = $2, token_hash = $3 where id = $1")
-                .bind(&id.0)
-                .bind(at)
-                .bind(token.as_str())
-                .execute(pool)
-                .await
-                .map(drop)
+            sqlx::query(
+                "update sandboxes set started_at = $2, token_hash = $3, reach_applied = $4 \
+                 where id = $1",
+            )
+            .bind(&id.0)
+            .bind(at)
+            .bind(token.as_str())
+            .bind(reach.map(reach_ports))
+            .execute(pool)
+            .await
+            .map(drop)
         })
         .map_err(db_error)
     }
@@ -321,14 +328,16 @@ impl SandboxRepo for Store {
             .execute(&mut *tx)
             .await?;
             if let Some(max) = max {
-                let had: Option<Option<String>> =
-                    sqlx::query_scalar("select reach_ports from sandboxes where id = $1")
-                        .bind(&id.0)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if had == Some(None) {
+                let had: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                    "select reach_ports, reach_applied from sandboxes where id = $1",
+                )
+                .bind(&id.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if had == Some((None, None)) {
                     let count: i64 = sqlx::query_scalar(
-                        "select count(*) from sandboxes where reach_ports is not null \
+                        "select count(*) from sandboxes \
+                         where (reach_ports is not null or reach_applied is not null) \
                          and owner = (select owner from sandboxes where id = $1)",
                     )
                     .bind(&id.0)

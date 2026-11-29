@@ -93,6 +93,8 @@ pub struct Sandbox {
     pub reach: Option<ReachRequest>,
     /// When its owner last asked for reach or removed it.
     pub reach_changed_at: Option<DateTime<Utc>>,
+    /// The reach its last start from stopped applied, which it holds until its next one.
+    pub reach_applied: Option<ReachRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

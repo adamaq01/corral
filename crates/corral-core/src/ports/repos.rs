@@ -56,13 +56,15 @@ pub trait SandboxRepo: Send + Sync {
     async fn default_id(&self, owner: UserId) -> Result<Option<SandboxId>>;
     /// Does nothing unless `id` is one of the owner's sandboxes.
     async fn set_default(&self, owner: UserId, id: &SandboxId) -> Result<()>;
-    /// Sets the sandbox's `started_at`, and the token of that start in place of any earlier one.
-    /// Does nothing unless the sandbox exists.
+    /// Sets the sandbox's `started_at`, its `reach_applied` to the reach that start applied, and
+    /// the token of that start in place of any earlier one. Does nothing unless the sandbox
+    /// exists.
     async fn record_start(
         &self,
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
+        reach: Option<&ReachRequest>,
     ) -> Result<()>;
     /// Sets `setup_changed_at` of each of the sandboxes that exists.
     async fn record_setup_change(&self, which: Changed<'_>, at: DateTime<Utc>) -> Result<()>;
@@ -75,9 +77,10 @@ pub trait SandboxRepo: Send + Sync {
     /// Every sandbox whose deletion is due at `now`, oldest first.
     async fn due_for_deletion(&self, now: DateTime<Utc>) -> Result<Vec<Sandbox>>;
     /// Keeps the reach the sandbox asks for, or with `None` removes it, and sets its
-    /// `reach_changed_at`. With `max_per_member`, a sandbox without reach whose owner already
-    /// has that many with reach is refused with `past_reach_allowance`, checked atomically with
-    /// the change. Does nothing unless the sandbox exists.
+    /// `reach_changed_at`. A sandbox holds reach while it asks for one or its `reach_applied`
+    /// has one. With `max_per_member`, a sandbox that holds none whose owner already has that
+    /// many that do is refused with `past_reach_allowance`, checked atomically with the change.
+    /// Does nothing unless the sandbox exists.
     async fn set_reach(
         &self,
         id: &SandboxId,

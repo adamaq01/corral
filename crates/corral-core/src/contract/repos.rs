@@ -26,6 +26,7 @@ pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dy
     setup_change_times(users, sandboxes).await;
     sandbox_limit_holds_under_concurrent_inserts(users, sandboxes).await;
     reach_allowance_holds_under_concurrent_requests(users, sandboxes).await;
+    a_removed_reach_counts_until_the_next_start(users, sandboxes).await;
     deleting_a_user_leaves_nothing_of_them(users, keys, sandboxes).await;
 }
 
@@ -298,7 +299,7 @@ async fn sandbox_repo(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
 
     let (token, nothing) = (TokenHash::of(&unique("token")), SandboxId(unique("sbx")));
     for (id, second) in [(&main.id, 7), (&main.id, 8), (&nothing, 8)] {
-        let started = sandboxes.record_start(id, at(second), &token).await;
+        let started = sandboxes.record_start(id, at(second), &token, None).await;
         started.expect("record a start, of nothing too");
     }
     let main = Sandbox {
@@ -477,15 +478,15 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     let token = |label: &str| TokenHash::of(&unique(label));
     let (first, second, theirs) = (token("first"), token("second"), token("theirs"));
     sandboxes
-        .record_start(&main.id, at(7), &first)
+        .record_start(&main.id, at(7), &first, None)
         .await
         .unwrap();
     sandboxes
-        .record_start(&eves.id, at(7), &theirs)
+        .record_start(&eves.id, at(7), &theirs, None)
         .await
         .unwrap();
     sandboxes
-        .record_start(&main.id, at(8), &second)
+        .record_start(&main.id, at(8), &second, None)
         .await
         .unwrap();
     let holder = async |token: &TokenHash| {
@@ -507,7 +508,7 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     assert_eq!(holder(&theirs).await, Some((eves.id.clone(), Some(at(7)))));
 
     sandboxes
-        .record_start(&dev.id, at(9), &first)
+        .record_start(&dev.id, at(9), &first, None)
         .await
         .unwrap();
     assert_eq!(holder(&first).await, Some((dev.id.clone(), Some(at(9)))));
@@ -763,6 +764,60 @@ async fn reach_allowance_holds_under_concurrent_requests(
     );
 }
 
+async fn a_removed_reach_counts_until_the_next_start(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let (a, b) = (new_sandbox(adam.id, "a", 1), new_sandbox(adam.id, "b", 2));
+    for sandbox in [&a, &b] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    let web = reach(&["8080/tcp"]);
+    let token = TokenHash::of(&unique("token"));
+    sandboxes
+        .set_reach(&a.id, Some(&web), at(1), Some(1))
+        .await
+        .unwrap();
+    sandboxes
+        .record_start(&a.id, at(2), &token, Some(&web))
+        .await
+        .unwrap();
+    let applied = async || {
+        let a = sandboxes.by_name(adam.id, &a.name).await.unwrap();
+        a.and_then(|a| a.reach_applied)
+    };
+    assert_eq!(applied().await, Some(web.clone()));
+
+    sandboxes
+        .set_reach(&a.id, None, at(3), Some(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        sandboxes.set_reach(&b.id, Some(&web), at(4), Some(1)).await,
+        Err(Error::LimitReached(message))
+            if message == "you already have 1 sandbox with reach, the most this Corral allows"
+    ));
+    sandboxes
+        .set_reach(&a.id, Some(&web), at(5), Some(1))
+        .await
+        .expect("the one holding the reach asks for it back");
+    sandboxes
+        .set_reach(&a.id, None, at(6), Some(1))
+        .await
+        .unwrap();
+
+    sandboxes
+        .record_start(&a.id, at(7), &token, None)
+        .await
+        .unwrap();
+    assert_eq!(applied().await, None);
+    sandboxes
+        .set_reach(&b.id, Some(&web), at(8), Some(1))
+        .await
+        .expect("the place a start without reach left");
+}
+
 /// Deletes the way `Accounts` does, sandboxes and keys before the user, and returns the user.
 pub async fn deleting_a_user_leaves_nothing_of_them(
     users: &dyn UserRepo,
@@ -888,6 +943,7 @@ pub(super) fn new_sandbox(owner: UserId, name: &str, created: i64) -> Sandbox {
         repository: None,
         reach: None,
         reach_changed_at: None,
+        reach_applied: None,
     }
 }
 
