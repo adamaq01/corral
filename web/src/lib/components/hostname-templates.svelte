@@ -4,17 +4,23 @@
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import XIcon from '@lucide/svelte/icons/x';
 	import { tick } from 'svelte';
+	import * as admin from '#lib/api/admin.js';
+	import type { HostnamePreview } from '#lib/api/generated/index.js';
 	import ConfigBadge from '#lib/components/settings/config-badge.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { MAX_TEMPLATES, TEMPLATES_HELP } from '#lib/settings.js';
+	import { MAX_TEMPLATES, TEMPLATES_HELP, templatesChange } from '#lib/settings.js';
 
-	/** An ordered list of hostname templates, one per line, to add to, remove from and reorder. */
+	/**
+	 * An ordered list of hostname templates, one per line, to add to, remove from and reorder, each
+	 * with the hostname it gives `user`.
+	 */
 	let {
 		templates = $bindable(),
 		id,
 		locked = false,
+		user,
 		onedit
 	}: {
 		/** Tried first to last. */
@@ -23,13 +29,51 @@
 		id: string;
 		/** The config file sets them. */
 		locked?: boolean;
+		/** The handle whose hostnames the templates preview; without one, none shows. */
+		user?: string;
 		/** After each change made here. */
 		onedit?: () => void;
 	} = $props();
 
-	const part = (index: number, name: 'text' | 'up' | 'down') => `${id}-${index}-${name}`;
+	const PREVIEW_DELAY_MS = 300;
+
+	const part = (index: number, name: 'text' | 'up' | 'down' | 'preview') =>
+		`${id}-${index}-${name}`;
 	const opposite = { up: 'down', down: 'up' } as const;
 	const full = $derived(templates.length >= MAX_TEMPLATES);
+
+	const sent = $derived(templatesChange(templates));
+	let previews = $state<HostnamePreview[]>([]);
+	let previewed = false;
+
+	$effect(() => {
+		const asked = sent;
+		const handle = user;
+		if (!handle || asked.length === 0) {
+			return;
+		}
+		let current = true;
+		const timer = setTimeout(
+			async () => {
+				const answer = await admin.previewTemplates(asked, handle).catch(() => null);
+				if (current && answer) {
+					previews = answer;
+				}
+			},
+			previewed ? PREVIEW_DELAY_MS : 0
+		);
+		previewed = true;
+		return () => {
+			current = false;
+			clearTimeout(timer);
+		};
+	});
+
+	/** The preview of the line at `index`, while it is of the template there now. */
+	function previewAt(index: number): HostnamePreview | undefined {
+		const preview = previews[index];
+		return preview?.template === sent[index] ? preview : undefined;
+	}
 
 	async function edited(focus: string) {
 		onedit?.();
@@ -69,48 +113,65 @@
 	<ol class="grid gap-2" aria-labelledby="{id}-legend">
 		{#each templates, index}
 			{@const number = index + 1}
-			<li class="flex items-center gap-1">
-				<Input
-					id={part(index, 'text')}
-					class="min-w-0 flex-1 font-mono"
-					aria-label="Template {number}"
-					autocomplete="off"
-					autocapitalize="none"
-					spellcheck={false}
-					required
-					disabled={locked}
-					bind:value={templates[index]}
-					oninput={() => onedit?.()}
-				/>
-				<Button
-					id={part(index, 'up')}
-					variant="ghost"
-					size="icon"
-					aria-label="Move template {number} up"
-					disabled={locked || index === 0}
-					onclick={() => move(index, index - 1)}
-				>
-					<ArrowUpIcon />
-				</Button>
-				<Button
-					id={part(index, 'down')}
-					variant="ghost"
-					size="icon"
-					aria-label="Move template {number} down"
-					disabled={locked || index === templates.length - 1}
-					onclick={() => move(index, index + 1)}
-				>
-					<ArrowDownIcon />
-				</Button>
-				<Button
-					variant="ghost"
-					size="icon"
-					aria-label="Remove template {number}"
-					disabled={locked || templates.length === 1}
-					onclick={() => remove(index)}
-				>
-					<XIcon />
-				</Button>
+			{@const preview = previewAt(index)}
+			<li class="grid gap-1">
+				<div class="flex items-center gap-1">
+					<Input
+						id={part(index, 'text')}
+						class="min-w-0 flex-1 font-mono"
+						aria-label="Template {number}"
+						aria-describedby={preview ? part(index, 'preview') : undefined}
+						autocomplete="off"
+						autocapitalize="none"
+						spellcheck={false}
+						required
+						disabled={locked}
+						bind:value={templates[index]}
+						oninput={() => onedit?.()}
+					/>
+					<Button
+						id={part(index, 'up')}
+						variant="ghost"
+						size="icon"
+						aria-label="Move template {number} up"
+						disabled={locked || index === 0}
+						onclick={() => move(index, index - 1)}
+					>
+						<ArrowUpIcon />
+					</Button>
+					<Button
+						id={part(index, 'down')}
+						variant="ghost"
+						size="icon"
+						aria-label="Move template {number} down"
+						disabled={locked || index === templates.length - 1}
+						onclick={() => move(index, index + 1)}
+					>
+						<ArrowDownIcon />
+					</Button>
+					<Button
+						variant="ghost"
+						size="icon"
+						aria-label="Remove template {number}"
+						disabled={locked || templates.length === 1}
+						onclick={() => remove(index)}
+					>
+						<XIcon />
+					</Button>
+				</div>
+				{#if preview?.hostname}
+					<p
+						id={part(index, 'preview')}
+						class="px-2.5 font-mono text-sm break-all text-muted-foreground"
+					>
+						<span aria-hidden="true">→</span>
+						{preview.hostname}
+					</p>
+				{:else if preview?.refusal}
+					<p id={part(index, 'preview')} class="px-2.5 text-sm text-destructive">
+						{preview.refusal}
+					</p>
+				{/if}
 			</li>
 		{/each}
 	</ol>

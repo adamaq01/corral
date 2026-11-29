@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from '@playwright/test';
-import { expect, session, signIn, test } from './fixtures';
+import { expect, freshAccount, session, signIn, test } from './fixtures';
 import { overSsh } from './ssh';
 
 const keyDir = mkdtempSync(join(tmpdir(), 'corral-web-connect-'));
@@ -17,8 +17,7 @@ test('connecting to a sandbox not made yet makes it from the account defaults, t
 	test.setTimeout(180_000);
 	const member = { username: 'gail', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	await admin.dispose();
 
 	await page.goto('/sign-in');

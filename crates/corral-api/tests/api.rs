@@ -574,6 +574,11 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
         "/api/admin/users/00000000-0000-0000-0000-000000000000/hostname-templates",
         Some(r#"{"templates": null}"#),
     ),
+    (
+        "POST",
+        "/api/admin/public/preview",
+        Some(r#"{"templates": ["{{ user }}.{{ domain }}"], "user": null}"#),
+    ),
     ("GET", "/api/admin/sandboxes", None),
     ("GET", "/api/admin/sandboxes/adam/main", None),
     ("DELETE", "/api/admin/sandboxes/adam/main", None),

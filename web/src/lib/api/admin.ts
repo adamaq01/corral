@@ -1,6 +1,9 @@
 import { api } from './client.js';
 import type {
 	AllowanceChange,
+	HostnamePreview,
+	HostnamePreviewRequest,
+	HostnamePreviews,
 	HostnameTemplatesChange,
 	OwnedSandbox,
 	SandboxDetails,
@@ -27,6 +30,21 @@ export function setHostnameTemplates(user: User, templates: string[] | null): Pr
 	return api.put<User>(`/api/admin/users/${user.id}/hostname-templates`, {
 		templates
 	} satisfies HostnameTemplatesChange);
+}
+
+/**
+ * The hostname each template gives `user` on its own, or the sentence refusing it, with `null`
+ * for the admin asking.
+ */
+export async function previewTemplates(
+	templates: string[],
+	user: string | null
+): Promise<HostnamePreview[]> {
+	const answer = await api.post<HostnamePreviews>('/api/admin/public/preview', {
+		templates,
+		user
+	} satisfies HostnamePreviewRequest);
+	return answer.previews;
 }
 
 /** Deletes the user with their sandboxes, keys and setup, or finishes a failed deletion. */

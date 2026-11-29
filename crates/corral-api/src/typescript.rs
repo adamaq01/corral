@@ -4,10 +4,11 @@ use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::dto::{
     AllowanceChange, CatalogChangeDto, CatalogDto, CatalogSettings, ConfirmDeletion,
-    DeleteFromInside, ExposeChange, HostnameTemplatesChange, KeyDto, LimitsChangeDto,
-    LimitsSettings, Me, NewKey, OwnedSandbox, PublicSettingsChangeDto, PublicSettingsDto,
-    ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
-    SandboxDetailsDto, SandboxDto, ScheduledDeletion, UserDto, Wake,
+    DeleteFromInside, ExposeChange, HostnamePreviewRequest, HostnamePreviewsDto,
+    HostnameTemplatesChange, KeyDto, LimitsChangeDto, LimitsSettings, Me, NewKey, OwnedSandbox,
+    PublicSettingsChangeDto, PublicSettingsDto, ReachSettingsChangeDto, ReachSettingsDto,
+    RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, SandboxDto, ScheduledDeletion,
+    UserDto, Wake,
 };
 use crate::error::ErrorBody;
 use crate::provider::ProviderListing;
@@ -62,6 +63,8 @@ impl TypeScript {
             .add::<UserDto>()
             .add::<AllowanceChange>()
             .add::<HostnameTemplatesChange>()
+            .add::<HostnamePreviewRequest>()
+            .add::<HostnamePreviewsDto>()
             .add::<CatalogSettings>()
             .add::<CatalogChangeDto>()
             .add::<LimitsSettings>()

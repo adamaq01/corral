@@ -8,10 +8,10 @@ use uuid::Uuid;
 
 use crate::auth::CurrentAdmin;
 use crate::dto::{
-    AllowanceChange, CatalogChangeDto, CatalogSettings, HostnameTemplatesChange, LimitsChangeDto,
-    LimitsSettings, OwnedSandbox, PublicSettingsChangeDto, PublicSettingsDto,
-    ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
-    SandboxDetailsDto, UserDto,
+    AllowanceChange, CatalogChangeDto, CatalogSettings, HostnamePreviewRequest,
+    HostnamePreviewsDto, HostnameTemplatesChange, LimitsChangeDto, LimitsSettings, OwnedSandbox,
+    PublicSettingsChangeDto, PublicSettingsDto, ReachSettingsChangeDto, ReachSettingsDto,
+    RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, UserDto,
 };
 use crate::error::ApiError;
 use crate::extract::{JsonBody, PathParam};
@@ -29,6 +29,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/admin/users/{id}/hostname-templates",
             put(set_hostname_templates),
         )
+        .route("/api/admin/public/preview", post(preview_hostnames))
         .route("/api/admin/sandboxes", get(sandboxes))
         .route(
             "/api/admin/sandboxes/{handle}/{name}",
@@ -129,6 +130,18 @@ async fn set_hostname_templates(
         .set_hostname_templates(&admin, UserId(id), templates)
         .await?;
     Ok(Json(with_allowance(&state, user).await?))
+}
+
+async fn preview_hostnames(
+    CurrentAdmin(admin): CurrentAdmin,
+    State(state): State<AppState>,
+    JsonBody(request): JsonBody<HostnamePreviewRequest>,
+) -> Result<Json<HostnamePreviewsDto>, ApiError> {
+    let user = request.user.unwrap_or_else(|| admin.handle().clone());
+    let previews = state
+        .sandboxes
+        .preview_hostnames(&admin, user, &request.templates)?;
+    Ok(Json(previews.into()))
 }
 
 async fn with_allowance(state: &AppState, user: User) -> Result<UserDto, ApiError> {

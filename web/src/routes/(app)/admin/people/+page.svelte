@@ -43,7 +43,8 @@
 			users,
 			accounts: listed,
 			limit: limits.maxSandboxesPerMember.value,
-			templates: exposing.templates.value
+			templates: exposing.templates.value,
+			tunnelAvailable: exposing.tunnelAvailable
 		};
 	});
 
@@ -223,6 +224,7 @@
 		bind:open
 		user={shown.user}
 		defaults={directory.value.templates}
+		previewed={directory.value.tunnelAvailable}
 		onsaved={templated}
 	/>
 {:else if shown?.dialog === 'disable'}

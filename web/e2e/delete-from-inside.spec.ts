@@ -1,14 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { request, type APIRequestContext, type Page } from '@playwright/test';
-import { expect, session, signIn, test } from './fixtures';
+import { expect, freshAccount, session, signIn, test } from './fixtures';
 
 /** Signs `page` in as a new member, whose deletion at the end takes their sandboxes with it. */
 async function newMember(page: Page, baseURL: string | undefined, username: string) {
 	const member = { username, password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	await admin.dispose();
 	await page.goto('/sign-in');
 	await signIn(page, member);

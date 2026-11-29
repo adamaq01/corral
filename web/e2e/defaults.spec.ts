@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { request } from '@playwright/test';
-import { expect, session, signIn, test } from './fixtures';
+import { expect, freshAccount, session, signIn, test } from './fixtures';
 
 test('the defaults a member saves on Account preselect the new sandbox dialog', async ({
 	page,
@@ -8,8 +8,7 @@ test('the defaults a member saves on Account preselect the new sandbox dialog', 
 }) => {
 	const member = { username: 'fern', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	await admin.dispose();
 
 	await page.goto('/sign-in');

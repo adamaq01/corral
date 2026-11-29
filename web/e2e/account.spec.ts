@@ -1,12 +1,11 @@
 import { request } from '@playwright/test';
-import { expect, session, signIn, test } from './fixtures';
+import { expect, freshAccount, session, signIn, test } from './fixtures';
 
 test('a local member changes their password from Account', async ({ page, baseURL }) => {
 	const gwen = { username: 'gwen', password: 'gwen, before the change' };
 	const changed = { ...gwen, password: 'gwen, after the change' };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...gwen, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, gwen, 'member');
 	await admin.dispose();
 
 	await page.goto('/sign-in');

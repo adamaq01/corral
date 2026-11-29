@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from '@playwright/test';
-import { expect, session, signIn, test } from './fixtures';
+import { expect, freshAccount, session, signIn, test } from './fixtures';
 import { sshOutput } from './ssh';
 
 const keyDir = mkdtempSync(join(tmpdir(), 'corral-web-journey-'));
@@ -37,8 +37,7 @@ test('a member keys, creates, reaches over SSH, configures and deletes a sandbox
 	test.setTimeout(240_000);
 	const member = { username: 'dora', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	await admin.dispose();
 
 	await test.step('sign in', async () => {
