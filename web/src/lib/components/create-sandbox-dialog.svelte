@@ -7,6 +7,7 @@
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import { bytesLabel } from '#lib/catalog.js';
 	import FormDialog from '#lib/components/form-dialog.svelte';
+	import ReachPorts from '#lib/components/reach-ports.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
@@ -16,12 +17,10 @@
 	import {
 		BRANCH_PATTERN,
 		BRANCH_RULE,
-		PORTS_RULE,
 		REPOSITORY_PATTERN,
 		REPOSITORY_RULE,
-		cloneDirectory,
-		parsePorts,
-		portLabel
+		chosenPorts,
+		cloneDirectory
 	} from '#lib/sandbox.js';
 	import { SHARING, chosenSetup, newSandboxSetup, replacement, where } from '#lib/setup.js';
 
@@ -95,15 +94,10 @@
 		repositoryUrl !== '' && branchName !== '' && !BRANCH_PATTERN.test(branchName)
 	);
 
-	const allowedPorts = $derived(catalog.reach.ports === 'any' ? undefined : catalog.reach.ports);
-	const typedPorts = $derived(parsePorts(ports));
-	const portsInvalid = $derived(!allowedPorts && ports.trim() !== '' && typedPorts === null);
 	const reachPorts = $derived<Port[]>(
-		!catalog.reach.offered || !reach
-			? []
-			: allowedPorts
-				? allowedPorts.filter((port) => checkedPorts.includes(portLabel(port)))
-				: (typedPorts ?? [])
+		catalog.reach.offered && reach
+			? (chosenPorts(catalog.reach.ports, ports, checkedPorts) ?? [])
+			: []
 	);
 	const reachMissing = $derived(catalog.reach.offered && reach && reachPorts.length === 0);
 
@@ -303,50 +297,13 @@
 					</Field.Description>
 				</Field.Content>
 			</Field.Field>
-			{#if reach && allowedPorts}
-				<Field.Description id="sandbox-ports-hint">The ports the admin allows.</Field.Description>
-				<ul class="grid gap-1" aria-label="Ports" aria-describedby="sandbox-ports-hint">
-					{#each allowedPorts as port (portLabel(port))}
-						{@const label = portLabel(port)}
-						<li>
-							<label
-								class="flex cursor-pointer items-center gap-3 rounded-md border px-3 py-2.5 has-disabled:cursor-not-allowed has-data-checked:border-primary/50 has-data-checked:bg-primary/5"
-							>
-								<Checkbox
-									bind:checked={
-										() => checkedPorts.includes(label),
-										(checked) =>
-											(checkedPorts = checked
-												? [...checkedPorts, label]
-												: checkedPorts.filter((chosen) => chosen !== label))
-									}
-									disabled={full}
-								/>
-								<span class="font-mono text-sm">{label}</span>
-							</label>
-						</li>
-					{/each}
-				</ul>
-			{:else if reach}
-				<Field.Field data-invalid={portsInvalid ? true : undefined}>
-					<Field.Label for="sandbox-ports">Ports</Field.Label>
-					<Input
-						id="sandbox-ports"
-						aria-describedby="sandbox-ports-rule"
-						aria-invalid={portsInvalid ? true : undefined}
-						bind:value={ports}
-						placeholder="8080/tcp 9000/udp"
-						autocomplete="off"
-						autocapitalize="none"
-						spellcheck={false}
-						disabled={full}
-					/>
-					{#if portsInvalid}
-						<Field.Error id="sandbox-ports-rule">{PORTS_RULE}</Field.Error>
-					{:else}
-						<Field.Description id="sandbox-ports-rule">{PORTS_RULE}</Field.Description>
-					{/if}
-				</Field.Field>
+			{#if reach}
+				<ReachPorts
+					offered={catalog.reach.ports}
+					bind:text={ports}
+					bind:checked={checkedPorts}
+					disabled={full}
+				/>
 			{/if}
 		</Field.Set>
 	{/if}

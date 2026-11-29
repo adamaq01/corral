@@ -212,15 +212,27 @@ const id = 'sbx-4f2a9c1e7b3d';
 const at = (minutes: number) => new Date(Date.UTC(2026, 10, 22, 10, minutes, 12)).toISOString();
 
 const failing: SandboxDetails = {
-	sandbox: sandbox(
-		'grace-hopper',
-		'compiler',
-		'dev',
-		'small',
-		true,
-		{ state: 'failed', detail: 'Pod is not ready' },
-		10
-	),
+	sandbox: {
+		...sandbox(
+			'grace-hopper',
+			'compiler',
+			'dev',
+			'small',
+			true,
+			{ state: 'failed', detail: 'Pod is not ready' },
+			10
+		),
+		reach: {
+			requested: [
+				{ number: 8080, protocol: 'tcp' },
+				{ number: 9000, protocol: 'udp' }
+			],
+			ports: [{ number: 8080, protocol: 'tcp' }],
+			address: '192.168.2.241',
+			pending: false,
+			stale: false
+		}
+	},
 	facts: [
 		fact('Namespace', 'corral-sandboxes'),
 		fact('Sandbox', id),
@@ -473,6 +485,22 @@ inEveryView((look) => {
 		await page.getByRole('link', { name: 'compiler.grace-hopper details' }).click();
 		await expect(page).toHaveURL('/admin/sandboxes/grace-hopper/compiler');
 		await page.getByText('OOMKilling').waitFor();
+		await expect(page.locator('header').filter({ hasText: 'SSH username' })).toHaveText(
+			/^\s*compiler\s*Failed\s*Default\s*GH\s*grace-hopper\s*SSH username\s*compiler\.grace-hopper\s*Local build · Small · Created/
+		);
+		const reach = page
+			.locator('[data-slot="card"]')
+			.filter({ has: page.getByRole('heading', { level: 2, name: 'Reach' }) });
+		await expect(reach.getByRole('figure')).toContainText('192.168.2.241');
+		await expect(reach.getByRole('list', { name: 'Ports' }).getByRole('listitem')).toHaveText([
+			'8080/tcp'
+		]);
+		await expect(reach.getByRole('button')).toHaveCount(1);
+		await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+			'Reach',
+			'What it runs on',
+			'Recent events'
+		]);
 		await look(page, 'admin-sandbox');
 	});
 

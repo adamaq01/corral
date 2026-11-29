@@ -1,5 +1,5 @@
 import { api } from './client.js';
-import type { Catalog, CreateSandbox, Sandbox, Wake } from './generated/index.js';
+import type { Catalog, CreateSandbox, ReachRequest, Sandbox, Wake } from './generated/index.js';
 
 const path = (name: string) => `/api/sandboxes/${encodeURIComponent(name)}`;
 
@@ -13,6 +13,11 @@ export const sandboxes = {
 	makeDefault: (name: string) => api.post(`${path(name)}/default`),
 	/** Cancels a deletion `corral delete` scheduled; the sandbox stays asleep. */
 	cancelDeletion: (name: string) => api.delete(`${path(name)}/deletion`),
+	/** Applied at the sandbox's next start. */
+	setReach: (name: string, request: ReachRequest) =>
+		api.put<Sandbox>(`${path(name)}/reach`, request),
+	/** The reach goes at the sandbox's next start. */
+	clearReach: (name: string) => api.delete<Sandbox>(`${path(name)}/reach`),
 	remove: (name: string) => api.delete(path(name)),
 	catalog: () => api.get<Catalog>('/api/catalog')
 };

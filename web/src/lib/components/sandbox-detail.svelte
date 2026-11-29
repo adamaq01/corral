@@ -11,16 +11,17 @@
 	import SearchXIcon from '@lucide/svelte/icons/search-x';
 	import StarIcon from '@lucide/svelte/icons/star';
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
-	import VariableIcon from '@lucide/svelte/icons/variable';
 	import { toast } from 'svelte-sonner';
 	import { goto } from '$app/navigation';
 	import { opksshLogin } from '#lib/api/auth.js';
 	import { failureMessage } from '#lib/api/client.js';
+	import type { Sandbox } from '#lib/api/generated/index.js';
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import ConfirmDialog from '#lib/components/confirm-dialog.svelte';
 	import CopySnippet from '#lib/components/copy-snippet.svelte';
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import RefreshStatus from '#lib/components/refresh-status.svelte';
+	import SandboxReach from '#lib/components/sandbox-reach.svelte';
 	import SandboxSetup from '#lib/components/sandbox-setup.svelte';
 	import SandboxStateBadge from '#lib/components/sandbox-state-badge.svelte';
 	import StateAnnouncer from '#lib/components/state-announcer.svelte';
@@ -83,8 +84,17 @@
 			stillStarting = !(await runPower(name, power));
 		} catch (error) {
 			failure = { action: powers[power].label, message: failureMessage(error) };
+			toast.error(`${failure.action} failed: ${failure.message}`);
 		}
 		await sandbox.reload();
+	}
+
+	function unapplied(current: Sandbox): string | null {
+		const reach = current.reach?.stale ?? false;
+		if (current.staleSetup) {
+			return reach ? 'Your setup and the reach' : 'Your setup';
+		}
+		return reach ? 'The reach' : null;
 	}
 
 	async function makeDefault() {
@@ -163,16 +173,16 @@
 		</div>
 		{#if sandbox.value}
 			<p class="text-sm text-muted-foreground">
-				{choiceLabel(catalog.value?.images, sandbox.value.image)} · {choiceLabel(
-					catalog.value?.sizes,
-					sandbox.value.size
-				)} · Created <Timestamp value={sandbox.value.createdAt} />
-			</p>
-			<p class="text-sm text-muted-foreground">
 				SSH username
 				<code class="font-mono text-xs wrap-anywhere text-foreground">
 					{sandbox.value.ssh.username}
 				</code>
+			</p>
+			<p class="text-sm text-muted-foreground">
+				{choiceLabel(catalog.value?.images, sandbox.value.image)} · {choiceLabel(
+					catalog.value?.sizes,
+					sandbox.value.size
+				)} · Created <Timestamp value={sandbox.value.createdAt} />
 			</p>
 		{/if}
 		<RefreshStatus remote={sandbox} />
@@ -243,19 +253,19 @@
 			</Alert.Root>
 		{/if}
 
-		{#if current.staleSetup}
+		{@const changed = unapplied(current)}
+		{#if changed}
 			<Alert.Root>
-				<VariableIcon />
-				<Alert.Title>Restart to apply your setup changes</Alert.Title>
+				<RotateCwIcon />
+				<Alert.Title>Restart to apply your changes</Alert.Title>
 				<Alert.Description>
-					Its setup changed after this sandbox started. Until it restarts, its SSH sessions and home
-					get what it started with.
+					{changed} changed after this sandbox started. Until it restarts, it keeps what it started with.
 				</Alert.Description>
 			</Alert.Root>
 		{/if}
 
 		{#if presentation.manageable && !current.deleteAt}
-			{@const available = current.staleSetup ? (['restart', 'stop'] as const) : presentation.powers}
+			{@const available = changed ? (['restart', 'stop'] as const) : presentation.powers}
 			<div class="grid gap-3">
 				<div class="flex flex-wrap gap-2">
 					{#each available as action, index (action)}
@@ -359,6 +369,14 @@
 					Retry
 				</Button>
 			</p>
+		{/if}
+
+		{#if catalog.value}
+			<SandboxReach
+				sandbox={current}
+				offer={catalog.value.reach}
+				onchanged={() => sandbox.reload()}
+			/>
 		{/if}
 
 		<SandboxSetup sandbox={name} onchanged={() => sandbox.reload()} />

@@ -1,4 +1,4 @@
-import type { Port, Protocol } from '#lib/api/generated/index.js';
+import type { OfferedPorts, Port, Protocol } from '#lib/api/generated/index.js';
 
 /** The repository URLs the server takes: no login in an https:// one, no password in any. */
 export const REPOSITORY_PATTERN =
@@ -52,4 +52,14 @@ export function parsePorts(text: string): Port[] | null {
 		}
 	}
 	return ports.length > MAX_PORTS ? null : ports;
+}
+
+/**
+ * The ports a member chose: those `text` lists when any port goes, else those of the admin's
+ * list whose labels are `checked`. Null when the text breaks the rule.
+ */
+export function chosenPorts(offered: OfferedPorts, text: string, checked: string[]): Port[] | null {
+	return offered === 'any'
+		? parsePorts(text)
+		: offered.filter((port) => checked.includes(portLabel(port)));
 }

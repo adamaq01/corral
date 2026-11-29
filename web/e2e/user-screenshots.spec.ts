@@ -3,6 +3,7 @@ import type {
 	AttachedEntry,
 	Catalog,
 	Me,
+	Reach,
 	Sandbox,
 	SandboxStatus,
 	SetupEntry,
@@ -28,10 +29,28 @@ const catalog: Catalog = {
 	reach: { offered: false, ports: 'any' }
 };
 
+const offering: Catalog = { ...catalog, reach: { offered: true, ports: 'any' } };
+
+const reached: Reach = {
+	requested: [
+		{ number: 8080, protocol: 'tcp' },
+		{ number: 9000, protocol: 'udp' }
+	],
+	ports: [
+		{ number: 8080, protocol: 'tcp' },
+		{ number: 9000, protocol: 'udp' }
+	],
+	address: '192.168.2.241',
+	pending: false,
+	stale: false
+};
+
 function sandbox(
 	name: string,
 	status: SandboxStatus,
-	extra: Partial<Pick<Sandbox, 'image' | 'size' | 'isDefault' | 'staleSetup' | 'deleteAt'>> = {}
+	extra: Partial<
+		Pick<Sandbox, 'image' | 'size' | 'isDefault' | 'staleSetup' | 'deleteAt' | 'reach'>
+	> = {}
 ): Sandbox {
 	return {
 		name,
@@ -286,16 +305,80 @@ inEveryView((look) => {
 			'/api/sandboxes/main': sandboxes[0],
 			'/api/sandboxes/main/setup': attached,
 			'/api/setup': entries,
-			'/api/catalog': catalog
+			'/api/catalog': offering
 		});
 		await page.goto('/sandboxes/main');
 		await page.getByText('Connect', { exact: true }).waitFor();
 		await page.getByRole('list', { name: 'Attached to main' }).waitFor();
+		await expect(page.locator('header').filter({ hasText: 'SSH username' })).toHaveText(
+			/^\s*main\s*Running\s*Default\s*SSH username\s*main\.bob\s*Development · Small, 2 CPUs and 4 GB · Created/
+		);
+		await expect(page.locator('[data-slot="card-title"]')).toHaveText([
+			'Connect',
+			'Reach',
+			'Setup',
+			'Delete this sandbox'
+		]);
 		await look(page, 'sandbox');
 
 		await page.getByRole('button', { name: 'Delete sandbox' }).click();
 		await page.getByRole('alertdialog').waitFor();
 		await look(page, 'sandbox-delete', { fullPage: false });
+	});
+
+	test('a sandbox with reach', async ({ page }) => {
+		const reachCard = page
+			.locator('[data-slot="card"]')
+			.filter({ has: page.locator('[data-slot="card-title"]', { hasText: /^Reach$/ }) });
+		for (const [name, shown, waitFor] of [
+			['sandbox-reach', sandbox('main', { state: 'running' }, { reach: reached }), '192.168.2.241'],
+			[
+				'sandbox-reach-pending',
+				sandbox(
+					'main',
+					{ state: 'running' },
+					{
+						reach: {
+							...reached,
+							ports: [],
+							address: null,
+							pending: true,
+							stale: true
+						}
+					}
+				),
+				'Restart to apply the ports you changed.'
+			],
+			[
+				'sandbox-reach-asleep',
+				sandbox('main', { state: 'sleeping' }, { reach: reached }),
+				'Asleep, it does not answer on this address.'
+			]
+		] as const) {
+			await serve(page, {
+				'/api/sandboxes/main': shown,
+				'/api/sandboxes/main/setup': [],
+				'/api/setup': [],
+				'/api/catalog': offering
+			});
+			await page.goto('/sandboxes/main');
+			await reachCard.getByText(waitFor).waitFor();
+			await look(page, name);
+		}
+	});
+
+	test('a sandbox asking for reach', async ({ page }) => {
+		await serve(page, {
+			'/api/sandboxes/main': sandboxes[0],
+			'/api/sandboxes/main/setup': [],
+			'/api/setup': [],
+			'/api/catalog': offering
+		});
+		await page.goto('/sandboxes/main');
+		await page.getByRole('button', { name: 'Ask for reach' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Ask for reach' });
+		await dialog.getByLabel('Ports').fill('8080/tcp 9000/udp');
+		await look(page, 'sandbox-ask-reach', { fullPage: false });
 	});
 
 	test('a sandbox scheduled for deletion', async ({ page }) => {
@@ -334,7 +417,7 @@ inEveryView((look) => {
 			'/api/catalog': catalog
 		});
 		await page.goto('/sandboxes/agents');
-		await page.getByText('Restart to apply your setup changes').waitFor();
+		await page.getByText('Restart to apply your changes').waitFor();
 		await look(page, 'sandbox-stale-setup');
 	});
 

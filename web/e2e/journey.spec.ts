@@ -187,7 +187,7 @@ test('a member keys, creates, reaches over SSH, configures and deletes a sandbox
 		await attach.getByRole('button', { name: 'Attach 2' }).click();
 		await expect(attach).toBeHidden();
 		await expect(section.getByRole('listitem')).toHaveCount(4);
-		await expect(page.getByText('Restart to apply your setup changes')).toBeVisible();
+		await expect(page.getByText('Restart to apply your changes')).toBeVisible();
 
 		await page.getByRole('button', { name: 'Override for this sandbox: JOURNEY_TOKEN' }).click();
 		const own = page.getByRole('dialog', { name: 'Override JOURNEY_TOKEN for main' });
@@ -227,7 +227,7 @@ test('a member keys, creates, reaches over SSH, configures and deletes a sandbox
 		await page.getByRole('button', { name: 'Detach ~/.journey/notes' }).click();
 		await confirm.getByRole('button', { name: 'Detach' }).click();
 		await expect(section.getByRole('listitem')).toHaveCount(3);
-		await expect(page.getByText('Restart to apply your setup changes')).toBeVisible();
+		await expect(page.getByText('Restart to apply your changes')).toBeVisible();
 
 		await page.getByRole('button', { name: 'Restart' }).click();
 		const restarting = page.getByRole('button', { name: 'Restarting…' });
