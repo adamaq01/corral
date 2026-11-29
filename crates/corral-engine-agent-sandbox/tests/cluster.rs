@@ -81,6 +81,11 @@ impl Cluster {
             overlay_image: checkout_image("CORRAL_OVERLAY_IMAGE"),
             image_pull_secrets: Vec::new(),
             reach: ReachConfig::default(),
+            connector_resources: serde_json::from_value(json!({
+                "requests": {"cpu": "50m", "memory": "64Mi"},
+                "limits": {"memory": "256Mi"},
+            }))
+            .unwrap(),
         };
         let sandbox = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("agents.x-k8s.io", "v1beta1", "Sandbox"),
@@ -818,6 +823,100 @@ async fn inspection(cluster: Arc<Cluster>, id: SandboxId) {
     assert_eq!(fact(&stopped, "Home volume claim"), Some(claim.as_str()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_that_exposes_something_gets_a_connector_beside_it() {
+    let _namespace = NAMESPACE.lock().await;
+    let Some(cluster) = Cluster::connect(1).await else {
+        return;
+    };
+    let cluster = Arc::new(cluster);
+    let id = cluster.create("exposing").await;
+    let scenario = tokio::spawn(connector(cluster.clone(), id.clone())).await;
+    cluster.engine.delete(&id).await.unwrap();
+    if let Err(failure) = scenario {
+        std::panic::resume_unwind(failure.into_panic());
+    }
+    wait_until("the exposing sandbox removed", GONE_WITHIN, || async {
+        cluster.sandboxes.get_opt(&id.0).await.unwrap().is_none()
+    })
+    .await;
+}
+
+async fn connector(cluster: Arc<Cluster>, id: SandboxId) {
+    let exposing = SandboxSpec {
+        connector: true,
+        ..spec("exposing")
+    };
+    let mut first = boot(&[]);
+    first.files.insert(
+        HomePath::parse(".config/corral/sandbox.json").unwrap(),
+        HomeFile {
+            mode: FileMode::OWNER_ONLY,
+            content: SecretSlice::from(
+                br#"{"api": "http://corral.invalid", "web": "http://corral.invalid",
+                     "sandbox": "exposing", "token": "corral_sbx_test", "repository": null}"#
+                    .to_vec(),
+            ),
+        },
+    );
+    let started = cluster
+        .engine
+        .start(&id, Some(&exposing), first, READY_WITHIN)
+        .await
+        .unwrap();
+    assert!(matches!(started.readiness, Readiness::Ready) && started.booted);
+    let containers = cluster
+        .pods
+        .get(&id.0)
+        .await
+        .unwrap()
+        .spec
+        .unwrap()
+        .containers;
+    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["sandbox", "connector"]);
+    let resources = |index: usize| serde_json::to_value(&containers[index].resources).unwrap();
+    assert_eq!(
+        resources(1),
+        json!({"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "256Mi"}})
+    );
+    assert_eq!(
+        resources(0),
+        json!({
+            "requests": {"cpu": "100m", "memory": "134217728"},
+            "limits": {"cpu": "1000m", "memory": "1073741824"},
+        }),
+        "the sandbox keeps its own size"
+    );
+    wait_until("the connector running", READY_WITHIN, || async {
+        let inspection = cluster.engine.inspect(&id).await.unwrap();
+        fact(&inspection, "Connector").is_some_and(|state| state.starts_with("Running since "))
+    })
+    .await;
+
+    cluster.engine.stop(&id).await.unwrap();
+    let started = cluster
+        .engine
+        .start(&id, Some(&spec("exposing")), boot(&[]), READY_WITHIN)
+        .await
+        .unwrap();
+    assert!(matches!(started.readiness, Readiness::Ready) && started.booted);
+    let containers = cluster
+        .pods
+        .get(&id.0)
+        .await
+        .unwrap()
+        .spec
+        .unwrap()
+        .containers;
+    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["sandbox"],
+        "the next start from stopped without exposures has no connector"
+    );
+}
+
 fn fact<'a>(inspection: &'a Inspection, label: &str) -> Option<&'a str> {
     inspection
         .facts
@@ -864,6 +963,7 @@ fn spec(name: &str) -> SandboxSpec {
             home_bytes: NonZeroU64::new(1 << 30).unwrap(),
         },
         reach: None,
+        connector: false,
     }
 }
 

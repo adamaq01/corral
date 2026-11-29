@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 
@@ -90,8 +90,12 @@ impl Repository {
 
 impl SandboxFile {
     pub fn read(home: &Path) -> Result<Self, String> {
-        let path: PathBuf = home.join(PATH);
-        let text = std::fs::read_to_string(&path).map_err(|error| {
+        Self::read_at(&home.join(PATH))
+    }
+
+    /// The file at `path`, where the connector beside the sandbox has it.
+    pub fn read_at(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
             format!(
                 "cannot read {}: {error}. Corral writes it at every start of the sandbox; \
                  restart the sandbox from the web UI if it is missing",

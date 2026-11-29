@@ -183,6 +183,7 @@ async fn upgrades_keeping_every_credential(databases: Databases) {
                     image: "base".to_owned(),
                     resources: catalog().size(None).unwrap().resources,
                     reach: None,
+                    connector: false,
                 },
             )
             .await

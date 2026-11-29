@@ -9,7 +9,7 @@ use super::{
     VARIABLE_LIMIT,
 };
 use crate::Error;
-use crate::app::{CreateSandbox, SANDBOX_FILE};
+use crate::app::CreateSandbox;
 use crate::domain::{
     Entry, EntryId, Glimpse, HomePath, Kept, Repository, Sandbox, SandboxName, SandboxToken,
     SecretId, Shared, Target, User, UserId,
@@ -18,6 +18,7 @@ use crate::fakes::{
     World, admin_proof, bytes, entry, exposed, file, request, sandbox_name, shared_file,
     shared_variable, unchanged, variable, variable_name,
 };
+use crate::ports::SANDBOX_FILE;
 use crate::ports::{SecretStore, SetupRepo};
 
 async fn attached(w: &World, owner: &User, sandbox: &Sandbox) -> Vec<String> {

@@ -49,9 +49,9 @@ mod tests {
     use std::time::Duration;
 
     use chrono::{TimeDelta, Utc};
-    use corral_core::app::SANDBOX_FILE;
     use corral_core::domain::HomePath;
     use corral_core::fakes::{World, sandbox_name};
+    use corral_core::ports::SANDBOX_FILE;
     use secrecy::ExposeSecret;
     use tokio_util::sync::CancellationToken;
 

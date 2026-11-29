@@ -12,7 +12,7 @@ mod settings;
 mod setup;
 mod tunnels;
 
-pub use engine::{Boot, Readiness, SandboxEngine, SandboxSpec, Started, VariableMap};
+pub use engine::{Boot, Readiness, SANDBOX_FILE, SandboxEngine, SandboxSpec, Started, VariableMap};
 pub use identity::{Identity, IdentityProvider};
 pub use inspection::{EngineEvent, EventKind, Fact, Inspection, utc};
 pub use registry::{ImageRegistry, RegistryAccess, RegistryLogin, RegistryLogins};

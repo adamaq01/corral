@@ -9,6 +9,6 @@ mod session_files;
 mod status;
 mod streams;
 
-pub use config::DockerConfig;
+pub use config::{ConnectorResources, DockerConfig};
 pub use engine::DockerEngine;
 pub use streams::DockerStreams;

@@ -628,8 +628,8 @@ fn in_force(requested: Option<&ReachRequest>, reached: Option<&Reached>) -> bool
 }
 
 /// What the sandbox is made from now, from the catalog entries it was made from, disabled or not,
-/// with its reach while the settings offer reach. None once the catalog no longer has its image or
-/// its size.
+/// with its reach while the settings offer reach, and a connector while it exposes something.
+/// None once the catalog no longer has its image or its size.
 fn spec_of(
     catalog: &Catalog,
     sandbox: &Sandbox,
@@ -647,6 +647,7 @@ fn spec_of(
         image,
         resources: catalog.size(Some(&sandbox.size)).ok()?.resources,
         reach: sandbox.reach.clone().filter(|_| reach_offered),
+        connector: !sandbox.exposures.ports.is_empty(),
     })
 }
 
@@ -703,7 +704,8 @@ mod tests {
     use crate::app::{
         Allowance, AllowedPorts, Catalog, CatalogChange, LimitsChange, NamedImages, ReachChange,
     };
-    use crate::domain::{Admin, Handle, Port, ReachRequest, Reached, SandboxName};
+    use crate::domain::SandboxName;
+    use crate::domain::{Admin, Exposure, Exposures, Handle, Port, ReachRequest, Reached};
     use crate::domain::{Entry, Sandbox, SandboxStatus, SizeKey, User};
     use crate::fakes::{EngineCall, Logs};
     use crate::fakes::{
@@ -721,7 +723,7 @@ mod tests {
             ..unchanged(entry)
         }
     }
-    use crate::ports::{EventKind, Fact, Readiness, SandboxEngine, UserRepo};
+    use crate::ports::{EventKind, Fact, Readiness, SandboxEngine, SandboxRepo, UserRepo};
 
     #[tokio::test]
     async fn each_action_and_refusal_is_logged_without_a_members_values() {
@@ -1895,6 +1897,41 @@ mod tests {
         ask(&b.name, &["3000/tcp"]).await.unwrap();
         w.sandboxes.restart(&adam, &b.name).await.unwrap();
         assert_eq!(in_force(&b).await, Some(at("10.0.0.2", &["3000/tcp"])));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_that_exposes_something_starts_from_sleep_with_a_connector() {
+        let w = World::new();
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let connector = || match w.engine.calls().last() {
+            Some(EngineCall::Start {
+                spec: Some(spec), ..
+            }) => spec.connector,
+            other => panic!("{other:?}"),
+        };
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert!(!connector());
+
+        let mut exposures = Exposures::default();
+        let private = Exposure::Private {
+            port: Port::parse("5432/tcp").unwrap(),
+            pending: false,
+        };
+        exposures.expose(private).unwrap();
+        w.sandbox_repo
+            .set_exposures(&main.id, &exposures, None)
+            .await
+            .unwrap();
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert!(connector());
+
+        w.sandbox_repo
+            .set_exposures(&main.id, &Exposures::default(), None)
+            .await
+            .unwrap();
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert!(!connector());
     }
 
     #[tokio::test]

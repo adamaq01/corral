@@ -207,6 +207,42 @@ impl DockerEngine {
         self.inspect(id).await?.ok_or_else(|| missing(id))
     }
 
+    /// Makes the connector beside the sandbox's container `sandbox` as the engine would make it
+    /// today when `spec` asks for one, or without a spec when the sandbox has one, and removes it
+    /// otherwise. Says whether the sandbox has one.
+    async fn converge_connector(
+        &self,
+        id: &SandboxId,
+        spec: Option<&SandboxSpec>,
+        sandbox: &ContainerInspectResponse,
+    ) -> Result<bool> {
+        let name = container::connector_name(id);
+        let current = self.inspect_named(&name).await?;
+        if !spec.map_or(current.is_some(), |spec| spec.connector) {
+            if current.is_some() {
+                self.remove(&name, true).await?;
+                debug!(sandbox = %id.0, "removed a connector");
+            }
+            return Ok(false);
+        }
+        let body = container::connector_body(sandbox, &self.overlay, &self.config.connector)?;
+        if current.is_some_and(|current| container::is_made_from(&current, &body, &self.overlay)) {
+            return Ok(true);
+        }
+        self.remove(&name, true).await?;
+        self.create_container(&name, body).await?;
+        debug!(sandbox = %id.0, "made a connector");
+        Ok(true)
+    }
+
+    async fn upload(&self, name: &str, archive: Vec<u8>, what: &str) -> Result<()> {
+        let at_root = UploadToContainerOptionsBuilder::default().path("/").build();
+        self.docker
+            .upload_to_container(name, Some(at_root), body_full(archive.into()))
+            .await
+            .map_err(|err| Error::internal(format!("write {what} of {name}"), err))
+    }
+
     fn wiring(&self) -> container::Wiring<'_> {
         container::Wiring {
             network: &self.config.network,
@@ -258,17 +294,25 @@ impl DockerEngine {
             )));
         }
         let current = self.converge(id, spec, current).await?;
+        let connector = self.converge_connector(id, spec, &current).await?;
         let name = container::name(id);
-        let files = session_files::archive(boot);
-        let at_root = UploadToContainerOptionsBuilder::default().path("/").build();
-        self.docker
-            .upload_to_container(&name, Some(at_root), body_full(files.into()))
-            .await
-            .map_err(|err| Error::internal(format!("write the session files of {name}"), err))?;
+        self.upload(&name, session_files::archive(boot), "the session files")
+            .await?;
         self.docker
             .start_container(&name, None)
             .await
             .map_err(|err| Error::internal(format!("start {name}"), err))?;
+        if connector {
+            let connector = container::connector_name(id);
+            let file = session_files::connector_archive(boot);
+            self.upload(&connector, file, "the sandbox file").await?;
+            // One that ran on after its sandbox stopped by itself is still in the network
+            // namespace the sandbox had then, which only a restart leaves.
+            self.docker
+                .restart_container(&connector, None)
+                .await
+                .map_err(|err| Error::internal(format!("start {connector}"), err))?;
+        }
         Ok(current)
     }
 
@@ -380,17 +424,30 @@ impl SandboxEngine for DockerEngine {
     }
 
     async fn stop(&self, id: &SandboxId) -> Result<()> {
-        let name = container::name(id);
-        let stopped = match self.docker.stop_container(&name, None).await {
-            Err(err) if is_not_found(&err) => Err(missing(id)),
-            stopped => stopped.map_err(|err| Error::internal(format!("stop {name}"), err)),
+        let stopped = async {
+            let connector = container::connector_name(id);
+            match self.docker.stop_container(&connector, None).await {
+                Err(err) if !is_not_found(&err) => {
+                    return Err(Error::internal(format!("stop {connector}"), err));
+                }
+                _ => {}
+            }
+            let name = container::name(id);
+            match self.docker.stop_container(&name, None).await {
+                Err(err) if is_not_found(&err) => Err(missing(id)),
+                stopped => stopped.map_err(|err| Error::internal(format!("stop {name}"), err)),
+            }
         };
-        logged("stop", id, stopped)
+        logged("stop", id, stopped.await)
     }
 
     async fn delete(&self, id: &SandboxId) -> Result<()> {
         let deleted = async {
-            for name in [container::name(id), container::replacement_name(id)] {
+            for name in [
+                container::connector_name(id),
+                container::name(id),
+                container::replacement_name(id),
+            ] {
                 self.remove(&name, true).await?;
             }
             let volume = container::volume_name(id);

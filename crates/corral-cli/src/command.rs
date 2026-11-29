@@ -25,6 +25,8 @@ pub enum Command {
     FirstStart(Part),
     /// Run by `corral-init` at each start, after the home files.
     AgentsApply,
+    /// Run by the engine in the connector's container beside the sandbox.
+    Connector,
     Help,
 }
 
@@ -38,6 +40,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         ["first-start", "dotfiles"] => Ok(Command::FirstStart(Part::Dotfiles)),
         ["first-start", "repository"] => Ok(Command::FirstStart(Part::Repository)),
         ["agents-apply"] => Ok(Command::AgentsApply),
+        ["connector"] => Ok(Command::Connector),
         ["delete"] => Ok(Command::Delete(None)),
         ["delete", "--confirm", name] => Ok(Command::Delete(Some((*name).to_owned()))),
         ["delete", confirm] if confirm.starts_with("--confirm=") => Ok(Command::Delete(Some(
@@ -84,6 +87,7 @@ mod tests {
             Ok(Command::FirstStart(Part::Repository))
         );
         assert_eq!(parsed("agents-apply"), Ok(Command::AgentsApply));
+        assert_eq!(parsed("connector"), Ok(Command::Connector));
         for wrong in [
             "keep-awake 4h",
             "keep-awake off",
@@ -96,6 +100,7 @@ mod tests {
             "reach now",
             "first-start",
             "first-start home",
+            "connector now",
         ] {
             assert!(parsed(wrong).is_err(), "{wrong}");
         }

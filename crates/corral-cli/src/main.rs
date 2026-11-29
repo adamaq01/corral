@@ -1,9 +1,10 @@
 //! `corral`, in a sandbox: acts on that sandbox through Corral's API, with the token Corral wrote
-//! into the home at the sandbox's start.
+//! into the home at the sandbox's start. Beside a sandbox, `corral connector` runs its tunnel.
 
 mod agents;
 mod client;
 mod command;
+mod connector;
 mod first_start;
 mod notices;
 mod sandbox_file;
@@ -45,6 +46,10 @@ fn main() -> ExitCode {
                 }
             }
             return ExitCode::SUCCESS;
+        }
+        Command::Connector => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            return connector::run(Path::new(connector::FILE), &path);
         }
         _ => {}
     }
@@ -110,7 +115,9 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
             Ok(reach(&reply)
                 .map_or_else(|| "No reach".to_owned(), |reach| labelled("Reach", &reach)))
         }
-        Command::Help | Command::FirstStart(_) | Command::AgentsApply => Ok(USAGE.to_owned()),
+        Command::Help | Command::FirstStart(_) | Command::AgentsApply | Command::Connector => {
+            Ok(USAGE.to_owned())
+        }
     }
 }
 

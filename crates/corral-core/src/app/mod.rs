@@ -14,7 +14,7 @@ pub use accounts::Accounts;
 pub use catalog::{Catalog, CatalogDefaults, ImageOption, NamedImages, SizePreset, Source};
 pub use deletion::DELETION_GRACE;
 pub use failure_window::{Attempt, FailureWindow, Network};
-pub use inside::{CallingSandbox, SANDBOX_FILE, SandboxLinks};
+pub use inside::{CallingSandbox, SandboxLinks};
 pub use keys::Keys;
 pub use lobby::{Choice, Entrance, Lobby, Made, Offer};
 pub use sandboxes::{

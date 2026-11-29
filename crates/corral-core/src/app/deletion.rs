@@ -105,7 +105,7 @@ mod tests {
             .unwrap()
             .sandbox;
         let files = w.engine.files_of(&sandbox.id).unwrap();
-        let file = &files[&HomePath::parse(crate::app::SANDBOX_FILE).unwrap()];
+        let file = &files[&HomePath::parse(crate::ports::SANDBOX_FILE).unwrap()];
         let contents: serde_json::Value =
             serde_json::from_slice(secrecy::ExposeSecret::expose_secret(&file.content)).unwrap();
         let token = contents["token"].as_str().unwrap().to_owned();

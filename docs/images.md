@@ -27,6 +27,8 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
   for SSH.
 - Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `restart`,
   `sleep`, `delete --confirm`).
+- Cloudflare's `cloudflared`, for the connector beside a sandbox that exposes something (below).
+  It is in `/opt/corral/libexec`, off the `PATH` of sessions.
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
   `ps` still has them.
 - tini, which runs as PID 1 and reaps orphaned processes.
@@ -177,6 +179,33 @@ A new overlay reaches a sandbox at its next start from sleep: Docker remakes the
 home kept, and Kubernetes starts the pod from a new template. On Docker a changed reach does the
 same; on Kubernetes that start applies the reach Service, or removes it once the reach is
 removed.
+
+## The connector beside a sandbox
+
+A sandbox that exposes something has a connector beside it, outside its size: a start from sleep
+adds it once the sandbox exposes something, and removes it once the sandbox exposes nothing. The
+connector is a container of its own from the overlay image, in the sandbox's network namespace.
+It runs `/bin/tini -- /bin/corral connector` as root with `NET_ADMIN` as its one capability, and
+has the sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-only at
+`/etc/corral/sandbox.json`. Nothing of it runs in the sandbox.
+
+- Docker: the container `corral-<id>-connector`, which gets the file before each start. It starts
+  after the sandbox's container, sleeps with it and is removed with it. Its resources are
+  `cpu_request`, `memory_request` and `memory_limit` under `[engine.connector]`, by default
+  `50m`, `64Mi` and `256Mi`.
+- Kubernetes: the container `connector` in the sandbox's pod, which reads the file from the
+  sandbox's home files Secret, `<id>-home`. Its resources are `connector_resources` under
+  `[engine]`, by default `requests = { cpu = "50m", memory = "64Mi" }` and
+  `limits = { memory = "256Mi" }`. Inspection shows its state as **Connector**.
+
+`corral connector` asks Corral for the sandbox's tunnel with that token, every 15 seconds while
+there is none and every 60 seconds while there is one. While there is one, it runs
+`cloudflared tunnel --no-autoupdate run` with the tunnel's token, its output on the connector's
+standard error. When `cloudflared` ends, the connector runs it again 5 seconds later, and at once
+when the token or the tunnel's ingress changes. It puts the sandbox's private address on `lo` as a
+`/32` while Corral names one, and takes it off once Corral names none. An answer without a tunnel
+ends `cloudflared`, and the connector keeps asking. While Corral does not answer, what runs keeps
+running. The connector never prints a token.
 
 ## Baking the overlay in
 

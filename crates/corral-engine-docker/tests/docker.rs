@@ -107,6 +107,7 @@ fn spec(name: &str) -> SandboxSpec {
             home_bytes: NonZeroU64::new(1 << 30).unwrap(),
         },
         reach: None,
+        connector: false,
     }
 }
 
@@ -187,6 +188,7 @@ impl Lab {
                 network: self.network.clone(),
                 overlay_image: overlay.to_owned(),
                 host_address: HOST,
+                ..DockerConfig::default()
             },
             Arc::new(Fixed(max_running)),
             Arc::new(FakeRegistry::default()),
@@ -276,7 +278,13 @@ impl Drop for Lab {
             .iter()
         {
             let name = container_name(id);
-            docker(&["rm", "--force", &name, &format!("{name}-next")]);
+            docker(&[
+                "rm",
+                "--force",
+                &format!("{name}-connector"),
+                &name,
+                &format!("{name}-next"),
+            ]);
             docker(&["volume", "rm", &format!("corral-home-{}", id.0)]);
         }
         docker(&["network", "rm", &self.network]);
@@ -975,6 +983,7 @@ async fn connect_makes_a_missing_network() {
             network: missing.clone(),
             overlay_image: overlay(),
             host_address: HOST,
+            ..DockerConfig::default()
         },
         Arc::new(Fixed(1)),
         Arc::new(FakeRegistry::default()),
@@ -1255,6 +1264,135 @@ async fn a_port_another_sandbox_holds_is_refused_naming_it() {
         Some(reached_at_host(&[port, other_protocol])),
         "the port is free once its holder's next start removed its reach"
     );
+}
+
+/// Corral's answer to the connector, served in the sandbox on 127.0.0.1:8080, which writes each
+/// request's path and token to /tmp/asked.
+const FAKE_CORRAL: &str = r#"
+import http.server
+
+class Corral(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open("/tmp/asked", "a") as asked:
+            asked.write(f"{self.path} {self.headers['Authorization']}\n")
+        body = b'{"token": null, "privateAddress": "100.64.0.7", "ingressVersion": 0}'
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+http.server.HTTPServer(("127.0.0.1", 8080), Corral).serve_forever()
+"#;
+
+/// What `command` prints in the container, waiting up to 40 seconds for it to be `expected`,
+/// since the connector asks again every 15 seconds while it has no tunnel.
+async fn eventually(container: &str, command: &str, expected: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let printed = docker(&["exec", container, "/opt/corral/bin/sh", "-c", command]);
+        let printed = String::from_utf8_lossy(&printed.stdout)
+            .trim_end()
+            .to_owned();
+        if printed == expected || Instant::now() > deadline {
+            return printed;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_with_exposures_gets_a_connector_beside_it() {
+    let Some(lab) = Lab::open("connector") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let exposing = SandboxSpec {
+        connector: true,
+        ..spec("main")
+    };
+    let id = lab.create_from(&engine, &exposing).await;
+    let name = container_name(&id);
+    let connector = format!("{name}-connector");
+    let sandbox_file = r#"{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid",
+        "sandbox": "main", "token": "corral_sbx_connector", "repository": null}"#;
+    let boot = Boot {
+        env: VariableMap::new(),
+        files: home_files(&[(".config/corral/sandbox.json", 0o600, sandbox_file)]),
+    };
+    let started = engine
+        .start(&id, Some(&exposing), boot, WAKE)
+        .await
+        .unwrap();
+    assert!(started.booted && started.readiness == Readiness::Ready);
+    lab.ssh(&id, "echo kept > ~/kept").await;
+
+    assert_eq!(inspect(&connector, "{{.State.Running}}"), "true");
+    assert_eq!(
+        inspect(&connector, "{{.HostConfig.NetworkMode}}"),
+        format!("container:{}", inspect(&name, "{{.Id}}")),
+        "it is in the sandbox's network namespace"
+    );
+    assert_eq!(inspect(&connector, "{{.Image}}"), image_id(&overlay()));
+    assert_eq!(
+        inspect(&connector, "{{json .Config.Entrypoint}} {{.Config.User}}"),
+        r#"["/bin/tini","--","/bin/corral","connector"] 0:0"#
+    );
+    assert_eq!(
+        inspect(
+            &connector,
+            "{{json .HostConfig.CapAdd}} {{json .HostConfig.CapDrop}}"
+        ),
+        r#"["NET_ADMIN"] ["ALL"]"#
+    );
+    assert_eq!(
+        inspect(
+            &connector,
+            "{{.HostConfig.CpuShares}} {{.HostConfig.MemoryReservation}} {{.HostConfig.Memory}}"
+        ),
+        format!("51 {} {}", 64 << 20, 256 << 20),
+        "50m of CPU and 64Mi requested, at most 256Mi"
+    );
+    assert_eq!(
+        inspect(&name, "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}"),
+        format!("1000000000 {}", 1u64 << 30),
+        "the sandbox keeps its own size"
+    );
+    assert_eq!(
+        docker_ok(&[
+            "exec",
+            &connector,
+            "/bin/busybox",
+            "cat",
+            "/etc/corral/sandbox.json"
+        ]),
+        sandbox_file
+    );
+
+    docker_ok(&["exec", "--detach", &name, "python3", "-c", FAKE_CORRAL]);
+    let asked = "/api/sandbox/connector Bearer corral_sbx_connector";
+    assert_eq!(
+        eventually(&name, "head -n 1 /tmp/asked", asked).await,
+        asked,
+        "the connector asks Corral with the sandbox's own token, over the sandbox's network"
+    );
+    assert_eq!(
+        eventually(
+            &name,
+            "/opt/corral/bin/busybox ip -4 -o addr show dev lo | grep -o 100.64.0.7/32",
+            "100.64.0.7/32"
+        )
+        .await,
+        "100.64.0.7/32",
+        "the private address is on the sandbox's lo"
+    );
+
+    engine.stop(&id).await.unwrap();
+    assert!(start_from(&engine, &id, &spec("main")).await.unwrap());
+    assert!(
+        !exists("container", &connector),
+        "the next start from stopped without exposures removes it"
+    );
+    assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

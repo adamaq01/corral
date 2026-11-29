@@ -7,9 +7,7 @@ use crate::domain::{
     FileMode, HomeFile, HomePath, Repository, Sandbox, SandboxId, SandboxName, SandboxStatus,
     SandboxToken, TokenHash, User, UserStatus,
 };
-
-/// Where the `corral` command in a sandbox finds what it needs, relative to the home.
-pub const SANDBOX_FILE: &str = ".config/corral/sandbox.json";
+use crate::ports::SANDBOX_FILE;
 
 /// Where a sandbox reaches Corral.
 #[derive(Clone, Debug, PartialEq, Eq)]

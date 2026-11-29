@@ -12,6 +12,8 @@ use corral_core::ports::{SandboxSpec, labels};
 use corral_core::{Error, Result};
 use sha2::{Digest, Sha256};
 
+use crate::ConnectorResources;
+
 const LABEL_DOMAIN: &str = "corral.adamaq01.fr/";
 const DEFINITION: &str = "corral.adamaq01.fr/definition";
 
@@ -25,6 +27,11 @@ const ENTRYPOINT: [&str; 4] = [
     "docker",
 ];
 const ROOT: &str = "0:0";
+const CONNECTOR_ENTRYPOINT: [&str; 4] = ["/bin/tini", "--", "/bin/corral", "connector"];
+/// Where the connector reads the sandbox's own token file.
+pub(crate) const CONNECTOR_FILE: &str = "/etc/corral/sandbox.json";
+/// The weight Docker gives a container that asks for a whole CPU.
+const SHARES_PER_CPU: u64 = 1024;
 /// A tmpfs, so empty at every start, where `corral-init` marks the sandbox ready for sessions.
 pub(crate) const RUN_DIR: &str = "/run/corral";
 const NANOS_PER_MILLI: u64 = 1_000_000;
@@ -36,6 +43,10 @@ pub(crate) fn name(id: &SandboxId) -> String {
 /// Where a recreate makes the new container before it takes the sandbox's name.
 pub(crate) fn replacement_name(id: &SandboxId) -> String {
     format!("{}-next", name(id))
+}
+
+pub(crate) fn connector_name(id: &SandboxId) -> String {
+    format!("{}-connector", name(id))
 }
 
 pub(crate) fn volume_name(id: &SandboxId) -> String {
@@ -85,19 +96,8 @@ impl Definition {
             .host_config
             .as_ref()
             .ok_or_else(|| unreadable("host config"))?;
-        // Docker adds the image's labels to the container's.
-        let identity = config
-            .labels
-            .iter()
-            .flatten()
-            .filter(|(key, _)| {
-                (key.as_str() == MANAGED_BY || key.starts_with(LABEL_DOMAIN))
-                    && key.as_str() != DEFINITION
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
         Ok(Self {
-            identity,
+            identity: identity_of(container),
             image: config.image.clone().ok_or_else(|| unreadable("image"))?,
             nano_cpus: host.nano_cpus.ok_or_else(|| unreadable("CPU limit"))?,
             memory: host.memory.ok_or_else(|| unreadable("memory limit"))?,
@@ -163,7 +163,7 @@ pub(crate) fn body(
         }),
         ..HostConfig::default()
     };
-    let mut body = ContainerCreateBody {
+    digested(ContainerCreateBody {
         image: Some(definition.image.clone()),
         user: Some(ROOT.to_owned()),
         entrypoint: Some(ENTRYPOINT.map(ToOwned::to_owned).to_vec()),
@@ -171,7 +171,46 @@ pub(crate) fn body(
         labels: Some(labels),
         host_config: Some(host_config),
         ..ContainerCreateBody::default()
+    })
+}
+
+/// The connector beside a sandbox that exposes something, outside the sandbox's size: the
+/// overlay image's `corral connector` as root, with `NET_ADMIN` its one capability, in the network
+/// namespace of the sandbox's container `sandbox`. Docker records the namespace it joins by the
+/// container's ID, which this names too, so that a remade sandbox remakes its connector.
+pub(crate) fn connector_body(
+    sandbox: &ContainerInspectResponse,
+    overlay: &str,
+    resources: &ConnectorResources,
+) -> Result<ContainerCreateBody> {
+    let sandbox_id = sandbox.id.as_deref().ok_or_else(|| {
+        Error::internal("the sandbox's container", "has no ID to join its network")
+    })?;
+    let shares = resources.cpu_request.get().saturating_mul(SHARES_PER_CPU) / 1000;
+    let host_config = HostConfig {
+        network_mode: Some(format!("container:{sandbox_id}")),
+        cap_add: Some(vec!["NET_ADMIN".to_owned()]),
+        cap_drop: Some(vec!["ALL".to_owned()]),
+        restart_policy: Some(RestartPolicy {
+            name: Some(RestartPolicyNameEnum::NO),
+            maximum_retry_count: None,
+        }),
+        cpu_shares: Some(docker_quantity(Some(shares))?),
+        memory_reservation: Some(docker_quantity(Some(resources.memory_request.get()))?),
+        memory: Some(docker_quantity(Some(resources.memory_limit.get()))?),
+        ..HostConfig::default()
     };
+    Ok(digested(ContainerCreateBody {
+        image: Some(overlay.to_owned()),
+        user: Some(ROOT.to_owned()),
+        entrypoint: Some(CONNECTOR_ENTRYPOINT.map(ToOwned::to_owned).to_vec()),
+        labels: Some(identity_of(sandbox)),
+        host_config: Some(host_config),
+        ..ContainerCreateBody::default()
+    }))
+}
+
+fn digested(mut body: ContainerCreateBody) -> ContainerCreateBody {
     let digest = digest(&body);
     body.labels
         .get_or_insert_default()
@@ -263,6 +302,24 @@ fn identity_labels(id: &SandboxId, spec: &SandboxSpec) -> HashMap<String, String
     labels::of(id, spec).into_iter().collect()
 }
 
+/// The identity labels `container` was made with. Docker adds the image's labels to the
+/// container's.
+fn identity_of(container: &ContainerInspectResponse) -> HashMap<String, String> {
+    let labels = container
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref());
+    labels
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            (key.as_str() == MANAGED_BY || key.starts_with(LABEL_DOMAIN))
+                && key.as_str() != DEFINITION
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn docker_quantity(value: Option<u64>) -> Result<i64> {
     value
         .and_then(|value| i64::try_from(value).ok())
@@ -308,6 +365,7 @@ mod tests {
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
             reach: None,
+            connector: false,
         }
     }
 

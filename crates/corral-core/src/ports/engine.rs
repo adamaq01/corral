@@ -13,6 +13,11 @@ use crate::domain::{
 
 pub type VariableMap = BTreeMap<VariableName, SecretString>;
 
+/// The home file every boot carries, relative to the home: where the sandbox reaches Corral and
+/// the token of its start. The `corral` command in the sandbox reads it, and so does a connector
+/// beside the sandbox.
+pub const SANDBOX_FILE: &str = ".config/corral/sandbox.json";
+
 /// What a sandbox gets when it starts from stopped.
 #[derive(Clone, Debug, Default)]
 pub struct Boot {
@@ -39,6 +44,9 @@ pub struct SandboxSpec {
     pub resources: Resources,
     /// The ports to reach it on from the home network, at an address the platform assigns.
     pub reach: Option<ReachRequest>,
+    /// Whether a connector runs beside it, outside its size, for the tunnel its exposures go
+    /// through.
+    pub connector: bool,
 }
 
 /// Whether a started sandbox takes sessions yet.

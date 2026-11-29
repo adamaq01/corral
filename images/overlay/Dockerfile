@@ -56,6 +56,9 @@ ARG BASH_SHA256=0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba
 ARG HERDR_CORE_VERSION=0.1.21
 ARG HERDR_CORE_SHA256_AMD64=78424755c10a40dde38a0bdb55c20ac19706e9ae05ed68fc2acf1fcff0d941c1
 ARG HERDR_CORE_SHA256_ARM64=e844a2bfab48a226097679d076bc83042fe57fccef5387ef802e5b24e78b529a
+ARG CLOUDFLARED_VERSION=2026.11.2
+ARG CLOUDFLARED_SHA256_AMD64=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
+ARG CLOUDFLARED_SHA256_ARM64=04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281
 ARG P=/opt/corral
 RUN apk add --no-cache bash build-base linux-headers curl perl busybox-static tini-static \
       openssl-dev openssl-libs-static ncurses-dev ncurses-static
@@ -127,6 +130,17 @@ RUN install -m 0755 /bin/busybox.static /out$P/bin/busybox \
     done \
  && strip /out$P/bin/sudo /out$P/bin/bash /out$P/sbin/sshd /out$P/libexec/*
 
+# For the connector beside a sandbox, off the PATH of the sandbox's sessions.
+RUN case "$TARGETARCH" in \
+      amd64) sha=$CLOUDFLARED_SHA256_AMD64 ;; \
+      arm64) sha=$CLOUDFLARED_SHA256_ARM64 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL -o cloudflared \
+      "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$TARGETARCH" \
+ && echo "$sha  cloudflared" | sha256sum -c - \
+ && install -m 0755 cloudflared /out$P/libexec/cloudflared
+
 COPY --from=corral-command /corral /out/opt/corral/bin/corral
 COPY --chmod=0755 images/overlay/corral-init images/overlay/corral-shell /out/opt/corral/bin/
 COPY --chmod=0755 images/overlay/corral-sshd /out/opt/corral/libexec/
@@ -140,3 +154,5 @@ COPY images/overlay/skel/ /out/opt/corral/etc/skel/
 
 FROM scratch
 COPY --from=build /out/opt/corral/ /
+# Only the connector runs this image as a container; sandboxes mount it and never see this.
+ENV PATH=/bin:/libexec
