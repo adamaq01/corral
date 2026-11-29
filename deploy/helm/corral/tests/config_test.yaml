@@ -224,6 +224,28 @@ tests:
           path: data["config.toml"]
           pattern: '\[reach\]\s+enabled = true\s+ports = "any"\n'
 
+  - it: has no tunnel until Cloudflare is on
+    asserts:
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'tunnel|cloudflare|CLOUDFLARE'
+
+  - it: maps Cloudflare values to the [tunnel] keys, naming the API token's variable and never its value
+    set:
+      tunnel.cloudflare:
+        enabled: true
+        accountId: acc-1
+        zoneId: zone-1
+        domain: example.com
+        apiToken: { value: cf-api-token }
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[tunnel\]\s+account_id = "acc-1"\s+api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"\s+domain = "example\.com"\s+kind = "cloudflare"\s+zone_id = "zone-1"\n'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'cf-api-token'
+
   - it: runs the gate on its port with the host key it mounts, asking Corral at the internal Service
     asserts:
       - matchRegex:

@@ -36,6 +36,7 @@ pub fn api(world: &World) -> Api {
         sandboxes: world.sandboxes.clone(),
         settings: world.settings.clone(),
         password_present: Arc::new(|variable: &str| variable == "CORRAL_TEST_PASSWORD"),
+        tunnels: None,
         ssh: SshEndpoint {
             host: "corral.example.com".to_owned(),
             port: 48291,

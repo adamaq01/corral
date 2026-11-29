@@ -574,6 +574,66 @@
         }
       }
     },
+    "tunnel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cloudflare": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "accountId": {
+              "type": "string"
+            },
+            "zoneId": {
+              "type": "string"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "apiToken": {
+              "$ref": "#/$defs/secretValue"
+            }
+          },
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "accountId",
+              "zoneId",
+              "domain",
+              "apiToken"
+            ],
+            "properties": {
+              "accountId": {
+                "minLength": 1
+              },
+              "zoneId": {
+                "minLength": 1
+              },
+              "domain": {
+                "description": "The zone's domain: two or more lowercase labels.",
+                "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+              },
+              "apiToken": {
+                "$ref": "#/$defs/secretSet"
+              }
+            }
+          }
+        }
+      }
+    },
     "catalog": {
       "type": "object",
       "additionalProperties": false,

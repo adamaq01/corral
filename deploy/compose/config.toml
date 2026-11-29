@@ -17,3 +17,13 @@ public_host = "corral.example.lan"
 # [engine]
 # kind = "docker"
 # host_address = "192.168.1.10"
+
+# Public reach goes through one Cloudflare Tunnel per sandbox that exposes a port, with its
+# public hostnames under domain, the zone's domain. Set the API token in .env as the variable
+# api_token_env names.
+# [tunnel]
+# kind = "cloudflare"
+# api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
+# account_id = "0123456789abcdef0123456789abcdef"
+# zone_id = "fedcba9876543210fedcba9876543210"
+# domain = "example.com"

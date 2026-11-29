@@ -240,3 +240,32 @@ registryPasswords:
 # expect: at '/registryPasswords/CORRAL_GHCR_TOKEN': missing property 'existingSecret'
 registryPasswords:
   CORRAL_GHCR_TOKEN: {}
+---
+# expect: at '/tunnel/cloudflare/accountId': minLength: got 0, want 1
+tunnel:
+  cloudflare:
+    enabled: true
+---
+# expect: at '/tunnel/cloudflare/apiToken': missing property 'existingSecret'
+tunnel:
+  cloudflare:
+    enabled: true
+    accountId: acc-1
+    zoneId: zone-1
+    domain: example.com
+---
+# expect: at '/tunnel/cloudflare/domain': 'Example.com' does not match pattern
+tunnel:
+  cloudflare:
+    enabled: true
+    accountId: acc-1
+    zoneId: zone-1
+    domain: Example.com
+    apiToken:
+      existingSecret: corral-cloudflare
+      key: api-token
+---
+# expect: at '/tunnel': additional properties 'ngrok' not allowed
+tunnel:
+  ngrok:
+    enabled: true

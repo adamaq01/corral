@@ -6,9 +6,10 @@ use corral_frontdoor_gate::GateSecret;
 use corral_identity_oidc::OidcConfig;
 use corral_secrets_database::Keyring;
 use corral_secrets_vault::{VaultAuth, VaultConfig};
+use corral_tunnel_cloudflare::CloudflareConfig;
 use secrecy::SecretString;
 
-use crate::config::{Config, Engine, Secrets};
+use crate::config::{Config, Engine, Secrets, Tunnel};
 use crate::keys::{self, GATE_SECRET, SECRETS_KEY, SESSION_KEY};
 
 const DATABASE_URL: &str = "DATABASE_URL";
@@ -24,6 +25,7 @@ pub struct Adapters {
     pub secrets: SecretsChoice,
     pub engine: EngineChoice,
     pub oidc: Option<Oidc>,
+    pub tunnel: Option<TunnelChoice>,
 }
 
 pub enum SecretsChoice {
@@ -41,6 +43,16 @@ pub struct Oidc {
     pub client_secret: SecretString,
 }
 
+pub enum TunnelChoice {
+    Cloudflare {
+        config: CloudflareConfig,
+        api_token: SecretString,
+    },
+    Memory {
+        domain: String,
+    },
+}
+
 impl Adapters {
     pub fn resolve(config: &Config) -> Result<Self> {
         Self::read(config, |name| std::env::var(name).ok())
@@ -53,6 +65,10 @@ impl Adapters {
             &config.secrets,
             Secrets::Vault(vault) if matches!(vault.auth, VaultAuth::Token { .. })
         );
+        let cloudflare = match &config.tunnel {
+            Some(Tunnel::Cloudflare(cloudflare)) => Some(cloudflare),
+            Some(Tunnel::Memory { .. }) | None => None,
+        };
         let missing: Vec<&str> = [
             (SESSION_KEY, true),
             (SECRETS_KEY, matches!(config.secrets, Secrets::Database {})),
@@ -61,6 +77,7 @@ impl Adapters {
             (OIDC_CLIENT_SECRET, config.identity.oidc.is_some()),
         ]
         .into_iter()
+        .chain(cloudflare.map(|cloudflare| (cloudflare.api_token_env.as_str(), true)))
         .filter(|(name, needed)| *needed && var(name).is_none())
         .map(|(name, _)| name)
         .collect();
@@ -95,6 +112,15 @@ impl Adapters {
                 config,
                 client_secret: secret(OIDC_CLIENT_SECRET),
             }),
+            tunnel: config.tunnel.as_ref().map(|tunnel| match tunnel {
+                Tunnel::Cloudflare(cloudflare) => TunnelChoice::Cloudflare {
+                    config: cloudflare.clone(),
+                    api_token: secret(&cloudflare.api_token_env),
+                },
+                Tunnel::Memory { domain } => TunnelChoice::Memory {
+                    domain: domain.clone(),
+                },
+            }),
         })
     }
 }
@@ -119,7 +145,7 @@ mod tests {
     use corral_secrets_vault::VaultAuth;
     use secrecy::ExposeSecret;
 
-    use super::{Adapters, EngineChoice, SecretsChoice};
+    use super::{Adapters, EngineChoice, SecretsChoice, TunnelChoice};
     use crate::config::Config;
     use crate::keys;
 
@@ -182,6 +208,44 @@ mod tests {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         assert!(read(&config, &vars).is_ok());
+    }
+
+    fn pairs(vars: &[(String, String)]) -> Vec<(&str, &str)> {
+        vars.iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_cloudflare_tunnel_reads_its_api_token_from_the_variable_it_names_at_start() {
+        let cloudflare = config(
+            "[tunnel]\nkind = \"cloudflare\"\napi_token_env = \"CORRAL_CLOUDFLARE_API_TOKEN\"\n\
+             account_id = \"acc-1\"\nzone_id = \"zone-1\"\ndomain = \"corral.example\"",
+        );
+        let mut vars = generated();
+        let message = read(&cloudflare, &pairs(&vars)).err().unwrap().to_string();
+        assert!(message.contains("CORRAL_CLOUDFLARE_API_TOKEN"), "{message}");
+        vars.push((
+            "CORRAL_CLOUDFLARE_API_TOKEN".to_owned(),
+            "cf-api-token".to_owned(),
+        ));
+        let adapters = read(&cloudflare, &pairs(&vars)).unwrap();
+        assert!(matches!(
+            adapters.tunnel,
+            Some(TunnelChoice::Cloudflare { config, api_token })
+                if config.zone_id == "zone-1" && api_token.expose_secret() == "cf-api-token"
+        ));
+    }
+
+    #[test]
+    fn a_memory_tunnel_needs_no_variable() {
+        let vars = generated();
+        assert!(read(&config(""), &pairs(&vars)).unwrap().tunnel.is_none());
+        let memory = config("[tunnel]\nkind = \"memory\"\ndomain = \"corral.example\"");
+        assert!(matches!(
+            read(&memory, &pairs(&vars)).unwrap().tunnel,
+            Some(TunnelChoice::Memory { domain }) if domain == "corral.example"
+        ));
     }
 
     #[test]

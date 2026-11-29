@@ -3,7 +3,8 @@
 # from the pod network for the internet. The keys and host key come from existing Secrets, as
 # under Argo CD, which renders with helm template. The running limit and the catalog are locked
 # in Settings, and a registry the admin adds there reads its password from CORRAL_GHCR_TOKEN.
-# A sandbox with reach takes its address from the MetalLB pool named default.
+# A sandbox with reach takes its address from the MetalLB pool named default. Public reach goes
+# through Cloudflare Tunnel, under the example.com zone, with the API token from a Secret.
 baseUrl: https://corral.example.com
 trustForwardedFor: true
 ssh:
@@ -44,6 +45,15 @@ limits:
   maxRunning: 10
 reach:
   addressPool: default
+tunnel:
+  cloudflare:
+    enabled: true
+    accountId: 0123456789abcdef0123456789abcdef
+    zoneId: fedcba9876543210fedcba9876543210
+    domain: example.com
+    apiToken:
+      existingSecret: corral-cloudflare
+      key: api-token
 catalog:
   images:
     - key: ubuntu

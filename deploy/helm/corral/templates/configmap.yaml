@@ -104,6 +104,14 @@
   "ssh" (dict "public_host" .Values.ssh.publicHost "public_port" (int .Values.ssh.publicPort) "wake_deadline_secs" (int .Values.ssh.wakeDeadlineSecs)) }}
 {{- with $limits }}{{ $_ := set $config "limits" . }}{{ end }}
 {{- with $reach }}{{ $_ := set $config "reach" . }}{{ end }}
+{{- with .Values.tunnel.cloudflare }}{{ if .enabled }}
+{{- $_ := set $config "tunnel" (dict
+  "kind" "cloudflare"
+  "api_token_env" "CORRAL_CLOUDFLARE_API_TOKEN"
+  "account_id" .accountId
+  "zone_id" .zoneId
+  "domain" .domain) }}
+{{- end }}{{ end }}
 {{- with $catalog }}{{ $_ := set $config "catalog" . }}{{ end }}
 {{- with $registries }}{{ $_ := set $config "registries" . }}{{ end }}
 apiVersion: v1

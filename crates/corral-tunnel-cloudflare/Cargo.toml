@@ -1,0 +1,21 @@
+[package]
+name = "corral-tunnel-cloudflare"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+corral-core = { path = "../corral-core" }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+url = { version = "2.5.9", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+wiremock = "0.6.5"
+
+[lints]
+workspace = true

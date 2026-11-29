@@ -345,3 +345,7 @@ configuration; `crates/corral-server/config.example.toml` shows a Kubernetes ins
   `<path_prefix>/<user id>/<value id>`. The token needs `create`, `read`, `update`, `delete` and
   `list` on the prefix's data and metadata paths. The adapter speaks the Vault KV v2 API, which
   HashiCorp Vault and OpenBao both serve.
+- Cloudflare Tunnel: add a `[tunnel]` section with `kind = "cloudflare"`, `account_id`, `zone_id`,
+  the zone's `domain` and `api_token_env`, and set that variable in `.env` to a Cloudflare API
+  token, as the commented block in `config.toml` shows. Public reach goes through it, and
+  `[public]` with `enabled = true` is refused without it.

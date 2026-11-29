@@ -189,6 +189,25 @@ reach:
   # reach.annotations are added to each Service.
   annotations: {}
 
+# tunnel is the tunnel public reach goes through, which carries sandboxes' ports outside the home
+# network. Without one, public reach cannot be turned on.
+tunnel:
+  cloudflare:
+    # tunnel.cloudflare.enabled manages Cloudflare Tunnels, the DNS records of their public
+    # hostnames and their Access applications through the Cloudflare API.
+    enabled: false
+    # tunnel.cloudflare.accountId is the Cloudflare account the tunnels and Access applications
+    # are in.
+    accountId: ""
+    # tunnel.cloudflare.zoneId is the zone that holds the public hostnames' DNS records.
+    zoneId: ""
+    # tunnel.cloudflare.domain is the zone's domain, such as example.com, which every public
+    # hostname is under.
+    domain: ""
+    # tunnel.cloudflare.apiToken is the Cloudflare API token, a secret value as for
+    # identity.oidc.clientSecret, which Corral reads from CORRAL_CLOUDFLARE_API_TOKEN.
+    apiToken: {}
+
 # The images and sizes set here are shown locked in the web UI's Settings, where the admin adds
 # more.
 catalog:

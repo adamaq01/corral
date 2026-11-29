@@ -102,8 +102,8 @@ plain `helm install` without `--version`.
    ```
 
    `../examples/` holds complete values files: `minimal.yaml`, `homelab.yaml` (OIDC,
-   CloudNativePG, OpenBao, Gateway API, MetalLB) and `postgres-ingress.yaml` (an existing
-   Postgres, a Vault token, an Ingress, a NodePort).
+   CloudNativePG, OpenBao, Gateway API, MetalLB, Cloudflare Tunnel) and `postgres-ingress.yaml`
+   (an existing Postgres, a Vault token, an Ingress, a NodePort).
 
 2. Install:
 
@@ -146,13 +146,17 @@ with the path of the offending value. The required combinations:
   `read`, `update`, `delete` and `list` on `<mount>/data/<pathPrefix>/*` and
   `<mount>/metadata/<pathPrefix>/*`.
 - With `database.kind: postgres`: `database.postgres.url`.
+- With `tunnel.cloudflare.enabled`: `accountId`, `zoneId`, the zone's `domain` and `apiToken`.
+  The config names the variable `CORRAL_CLOUDFLARE_API_TOKEN`, which the chart sets from
+  `apiToken`, so the token never sits in the ConfigMap.
 - With `catalog.defaults`: both `image` and `size`.
 - Either `ingress` or `httpRoute`, not both.
 
 A secret value (`identity.oidc.clientSecret`, `secretStore.vault.auth.token`,
-`database.postgres.url`, a registry's `password`) is either `existingSecret` and `key`, naming a
-Secret in the release namespace, or `value`, which the chart stores in a Secret of its own.
-`value` puts the secret in your values file and in the release history; prefer `existingSecret`.
+`database.postgres.url`, a registry's `password`, `tunnel.cloudflare.apiToken`) is either
+`existingSecret` and `key`, naming a Secret in the release namespace, or `value`, which the chart
+stores in a Secret of its own. `value` puts the secret in your values file and in the release
+history; prefer `existingSecret`.
 
 `keys.existingSecret` names a Secret with `CORRAL_SESSION_KEY`, `CORRAL_SECRETS_KEY` and
 `CORRAL_GATE_SECRET`, such as one made from `corral-server keys generate`.

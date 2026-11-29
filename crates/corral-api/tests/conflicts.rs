@@ -63,6 +63,7 @@ async fn app(databases: &Databases) -> Router {
         sandboxes,
         settings,
         password_present: Arc::new(|_: &str| false),
+        tunnels: None,
         ssh: SshEndpoint {
             host: "corral.example.com".to_owned(),
             port: 22,

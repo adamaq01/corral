@@ -90,6 +90,17 @@ max_running = 6
 # The range private addresses come from.
 # private_pool = "100.64.0.0/16"
 
+# The tunnel public reach goes through: one Cloudflare Tunnel per sandbox that exposes a port,
+# with its public hostnames under domain, the zone's domain. [public] enabled = true needs it.
+# Corral reads the API token from the variable api_token_env names when it starts.
+# kind = "memory", with only domain, makes tunnels that reach nothing, for tests.
+# [tunnel]
+# kind = "cloudflare"
+# api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
+# account_id = "0123456789abcdef0123456789abcdef"
+# zone_id = "fedcba9876543210fedcba9876543210"
+# domain = "adamaq01.fr"
+
 # The catalog entries here are locked in the web UI's Settings, where the admin adds more.
 # Users may also name images of their own from these registries, up to this download size.
 [catalog.named_images]
