@@ -101,6 +101,13 @@ kind = "docker"
 network = "${this.network}"
 overlay_image = "${overlayImage}"
 
+[tunnel]
+kind = "memory"
+domain = "corral.example"
+
+[public]
+enabled = true
+
 [[catalog.images]]
 key = "dev"
 label = "Local build"

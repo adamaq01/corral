@@ -45,7 +45,7 @@
 	import { powerInFlight, runPower, unsettled } from '#lib/sandbox-actions.svelte.js';
 	import { states, type Power } from '#lib/sandbox-status.js';
 
-	let { name, handle }: { name: string; handle: string } = $props();
+	let { name, handle, email }: { name: string; handle: string; email: string | null } = $props();
 
 	const sandbox = new Remote(() => sandboxes.get(name));
 	const catalog = new Remote(sandboxes.catalog);
@@ -375,6 +375,8 @@
 			<SandboxReach
 				sandbox={current}
 				offer={catalog.value.reach}
+				publicOffer={catalog.value.public}
+				{email}
 				onchanged={() => sandbox.reload()}
 			/>
 		{/if}

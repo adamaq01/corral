@@ -341,7 +341,9 @@ test.describe('an admin', () => {
 				await save(page);
 				await expect(page.getByText('Unsaved changes')).toBeHidden();
 				await kira.reload();
-				await expect(kira.getByText('Reach is not offered on this Corral.')).toBeVisible();
+				await expect(
+					card.getByRole('group', { name: 'Home network' }).getByText('Not offered on this Corral.')
+				).toBeVisible();
 				await expect(kira.getByRole('button', { name: 'Ask for reach' })).toHaveCount(0);
 			});
 
