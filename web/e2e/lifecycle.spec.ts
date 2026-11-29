@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { request, type Page, type Route } from '@playwright/test';
-import { expect, session, signIn, test } from './fixtures';
+import { expect, freshAccount, session, signIn, test } from './fixtures';
 
 /** Holds the requests to `path` until `release` is called, then lets them reach Corral. */
 async function hold(page: Page, path: string) {
@@ -32,8 +32,7 @@ test('the sandbox page and the list keep up with a power action while it runs an
 	test.setTimeout(240_000);
 	const member = { username: 'erin', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	await admin.dispose();
 
 	await page.goto('/sign-in');
@@ -128,8 +127,7 @@ test('a sandbox made with reach waits on its address, and reach past the allowan
 	test.setTimeout(240_000);
 	const member = { username: 'rhea', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	const offered = await admin.put('/api/admin/settings/reach', { data: { enabled: true } });
 	expect(offered.ok(), await offered.text()).toBe(true);
 	const port = 20_000 + (randomBytes(2).readUInt16BE() % 10_000);
@@ -186,8 +184,7 @@ test('reach asked for on the sandbox page waits for a restart, sleeps with it, a
 	test.setTimeout(300_000);
 	const member = { username: 'nell', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	const offered = await admin.put('/api/admin/settings/reach', { data: { enabled: true } });
 	expect(offered.ok(), await offered.text()).toBe(true);
 	const port = `${20_000 + (randomBytes(2).readUInt16BE() % 10_000)}/tcp`;
@@ -270,8 +267,7 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 	test.setTimeout(240_000);
 	const member = { username: 'tess', password: randomBytes(18).toString('base64') };
 	const admin = await request.newContext({ baseURL, storageState: session('admin') });
-	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
-	expect(created.ok(), await created.text()).toBe(true);
+	await freshAccount(admin, member, 'member');
 	await admin.dispose();
 
 	try {

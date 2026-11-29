@@ -18,7 +18,7 @@ import type {
 	SharedEntry,
 	SizeSetting
 } from '../src/lib/api/generated/index.js';
-import { account, expect, previewing, session, test } from './fixtures';
+import { account, expect, freshAccount, previewing, session, test } from './fixtures';
 import { sshOutput } from './ssh';
 
 type Size = Omit<SizeSetting, 'source' | 'enabled'>;
@@ -1046,10 +1046,7 @@ async function sharedSetup(page: Page): Promise<SharedEntry[]> {
 /** A member signed in with a local account made for one test, which deletes it with `/api/me`. */
 async function newMember(page: Page, baseURL: string, username: string) {
 	const account = { username, password: randomBytes(18).toString('base64') };
-	const made = await page.request.post('/auth/local/accounts', {
-		data: { ...account, role: 'member' }
-	});
-	expect(made.ok(), await made.text()).toBe(true);
+	await freshAccount(page.request, account, 'member');
 	const member = await request.newContext({ baseURL });
 	const signedIn = await member.post('/auth/local/login', { data: account });
 	expect(signedIn.ok(), await signedIn.text()).toBe(true);

@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import { account, expect, signIn, test } from './fixtures';
+import { account, expect, freshAccount, signIn, test } from './fixtures';
 
 test.describe('an admin', () => {
 	test.use({ role: 'admin' });
@@ -96,10 +96,11 @@ test.describe('an admin', () => {
 	});
 
 	test('deletes a local account no one has signed in with', async ({ page }) => {
-		const made = await page.request.post('/auth/local/accounts', {
-			data: { username: 'erin', password: 'erin, never signed in', role: 'member' }
-		});
-		expect(made.ok(), await made.text()).toBe(true);
+		await freshAccount(
+			page.request,
+			{ username: 'erin', password: 'erin, never signed in' },
+			'member'
+		);
 
 		await page.goto('/admin/people');
 		const people = page.getByRole('table', { name: 'People' });
@@ -148,10 +149,7 @@ test.describe('an admin', () => {
 	test("sees what runs a member's sandbox from All sandboxes", async ({ page, browser }) => {
 		test.setTimeout(120_000);
 		const dana = { username: 'dana', password: 'dana, keeper of sandboxes' };
-		const made = await page.request.post('/auth/local/accounts', {
-			data: { ...dana, role: 'member' }
-		});
-		expect(made.ok(), await made.text()).toBe(true);
+		await freshAccount(page.request, dana, 'member');
 		const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
 		const member = await context.newPage();
 		await member.goto('/sign-in');
