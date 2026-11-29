@@ -238,7 +238,8 @@ test.describe('an admin', () => {
 		await people.getByRole('button', { name: `Actions for ${username}` }).click();
 		await expect(page.getByRole('menu').getByRole('menuitem')).toHaveText([
 			'Account',
-			'Sandbox allowance…'
+			'Sandbox allowance…',
+			'Hostname templates…'
 		]);
 		await page.getByRole('menuitem', { name: 'Sandbox allowance…' }).click();
 		const dialog = page.getByRole('dialog', { name: `Sandbox allowance for ${username}` });

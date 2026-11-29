@@ -23,18 +23,22 @@ async function insideDeleteSetting(api: APIRequestContext): Promise<boolean> {
 
 /** The token Corral wrote into the sandbox's home at its start, read as the sandbox user. */
 function sandboxToken(owner: string, sandbox: string): string {
-	const container = execFileSync(
-		'docker',
-		[
-			'ps',
-			'--quiet',
-			'--filter',
-			`label=corral.adamaq01.fr/owner=${owner}`,
-			'--filter',
-			`label=corral.adamaq01.fr/sandbox=${sandbox}`
-		],
-		{ encoding: 'utf8' }
-	).trim();
+	const container =
+		execFileSync(
+			'docker',
+			[
+				'ps',
+				'--format',
+				'{{.Names}}',
+				'--filter',
+				`label=corral.adamaq01.fr/owner=${owner}`,
+				'--filter',
+				`label=corral.adamaq01.fr/sandbox=${sandbox}`
+			],
+			{ encoding: 'utf8' }
+		)
+			.split('\n')
+			.find((name) => name !== '' && !name.endsWith('-connector')) ?? '';
 	expect(container, `the running container of ${sandbox}.${owner}`).not.toBe('');
 	const file = execFileSync(
 		'docker',
