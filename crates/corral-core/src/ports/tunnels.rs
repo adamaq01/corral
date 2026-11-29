@@ -42,8 +42,9 @@ pub trait Tunnels: Send + Sync {
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)>;
     /// Sets the tunnel's ingress to `rules`, in place of the rules it had.
     async fn set_ingress(&self, tunnel: &TunnelRef, rules: &[Ingress]) -> Result<()>;
-    /// Points `hostname` at the tunnel for `audience`, `email` being who "Only me" lets in, and
-    /// reuses what already exists for the hostname.
+    /// Points `hostname` at the tunnel for `audience`, `email` being who "Only me" lets in. It
+    /// reuses what the tunnel already has for the hostname, and refuses with `Conflict` a
+    /// hostname that already points elsewhere.
     async fn publish(
         &self,
         tunnel: &TunnelRef,
@@ -51,13 +52,15 @@ pub trait Tunnels: Send + Sync {
         audience: &Audience,
         email: Option<&str>,
     ) -> Result<()>;
-    /// Removes what `publish` made for `hostname`, and succeeds when there is nothing to remove.
-    async fn unpublish(&self, hostname: &Hostname) -> Result<()>;
-    /// Routes `address` of the private network through the tunnel, and reuses a route that
-    /// already exists for it.
+    /// Removes what `publish` made for `hostname` on the tunnel, leaves a hostname that points
+    /// elsewhere alone, and succeeds when there is nothing to remove.
+    async fn unpublish(&self, tunnel: &TunnelRef, hostname: &Hostname) -> Result<()>;
+    /// Routes `address` of the private network through the tunnel. It reuses the tunnel's route
+    /// for it, and refuses with `Conflict` an address routed through another tunnel.
     async fn route(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()>;
-    /// Removes the route of `address`, and succeeds when there is none.
-    async fn unroute(&self, address: Ipv4Addr) -> Result<()>;
+    /// Removes the tunnel's route of `address`, leaves another tunnel's alone, and succeeds when
+    /// there is none.
+    async fn unroute(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()>;
     /// Deletes the tunnel, and succeeds when it is already gone.
     async fn delete(&self, tunnel: &TunnelRef) -> Result<()>;
 }

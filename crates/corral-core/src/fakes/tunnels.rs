@@ -14,9 +14,9 @@ pub enum TunnelCall {
     Create(String),
     SetIngress(TunnelRef, Vec<Ingress>),
     Publish(TunnelRef, Hostname, Audience, Option<String>),
-    Unpublish(Hostname),
+    Unpublish(TunnelRef, Hostname),
     Route(TunnelRef, Ipv4Addr),
-    Unroute(Ipv4Addr),
+    Unroute(TunnelRef, Ipv4Addr),
     Delete(TunnelRef),
 }
 
@@ -105,16 +105,16 @@ impl Tunnels for MemoryTunnels {
         ))
     }
 
-    async fn unpublish(&self, hostname: &Hostname) -> Result<()> {
-        self.call(TunnelCall::Unpublish(hostname.clone()))
+    async fn unpublish(&self, tunnel: &TunnelRef, hostname: &Hostname) -> Result<()> {
+        self.call(TunnelCall::Unpublish(tunnel.clone(), hostname.clone()))
     }
 
     async fn route(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()> {
         self.call(TunnelCall::Route(tunnel.clone(), address))
     }
 
-    async fn unroute(&self, address: Ipv4Addr) -> Result<()> {
-        self.call(TunnelCall::Unroute(address))
+    async fn unroute(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()> {
+        self.call(TunnelCall::Unroute(tunnel.clone(), address))
     }
 
     async fn delete(&self, tunnel: &TunnelRef) -> Result<()> {
@@ -161,8 +161,8 @@ mod tests {
             .await
             .unwrap();
         tunnels.route(&main, address).await.unwrap();
-        tunnels.unroute(address).await.unwrap();
-        tunnels.unpublish(&hostname).await.unwrap();
+        tunnels.unroute(&main, address).await.unwrap();
+        tunnels.unpublish(&main, &hostname).await.unwrap();
         tunnels.delete(&main).await.unwrap();
         let (recreated, _) = tunnels.create("corral-main").await.unwrap();
         assert_ne!(recreated, main);
@@ -180,8 +180,8 @@ mod tests {
                     Some("adam@example.com".to_owned())
                 ),
                 TunnelCall::Route(main.clone(), address),
-                TunnelCall::Unroute(address),
-                TunnelCall::Unpublish(hostname),
+                TunnelCall::Unroute(main.clone(), address),
+                TunnelCall::Unpublish(main.clone(), hostname),
                 TunnelCall::Delete(main),
                 TunnelCall::Create("corral-main".to_owned()),
             ]

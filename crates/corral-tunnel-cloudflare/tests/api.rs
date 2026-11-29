@@ -13,6 +13,7 @@ use wiremock::{Mock, MockBuilder, MockServer, ResponseTemplate};
 
 const TOKEN: &str = "cf-api-token-Zx81";
 const TUNNEL: &str = "c1744f8b-faa1-48a4-9e5c-02ac921467fa";
+const OTHER_TUNNEL: &str = "9d2f4a61-3b8e-4c0d-b5a7-e1f2c3d4b5a6";
 const NAME: &str = "corral-6f1c2e0a-9b1d-4c8e-a7f3-2d5b8e9c0a11";
 const HOSTNAME: &str = "adam.corral.example";
 const EMAIL: &str = "adam@example.com";
@@ -107,14 +108,31 @@ async fn record_is_made(server: &MockServer) {
         .await;
 }
 
-async fn existing_record(server: &MockServer) {
+async fn record_pointing_at(server: &MockServer, kind: &str, content: &str) {
     api("GET", "/zones/zone-1/dns_records")
         .and(query_param("name", HOSTNAME))
         .respond_with(answer(json!([{
             "id": "record-1",
-            "type": "CNAME",
+            "type": kind,
             "name": HOSTNAME,
-            "content": format!("{TUNNEL}.cfargotunnel.com"),
+            "content": content,
+        }])))
+        .mount(server)
+        .await;
+}
+
+async fn existing_record(server: &MockServer) {
+    record_pointing_at(server, "CNAME", &format!("{TUNNEL}.cfargotunnel.com")).await;
+}
+
+async fn route_through(server: &MockServer, tunnel_id: &str) {
+    api("GET", "/accounts/acc-1/teamnet/routes")
+        .and(query_param("network_subset", "100.64.0.5/32"))
+        .and(query_param("is_deleted", "false"))
+        .respond_with(answer(json!([{
+            "id": "route-1",
+            "network": "100.64.0.5/32",
+            "tunnel_id": tunnel_id,
         }])))
         .mount(server)
         .await;
@@ -384,7 +402,10 @@ async fn unpublish_deletes_the_application_then_the_record() {
         .mount(&server)
         .await;
 
-    tunnels.unpublish(&hostname(HOSTNAME)).await.unwrap();
+    tunnels
+        .unpublish(&tunnel(), &hostname(HOSTNAME))
+        .await
+        .unwrap();
     let deletes: Vec<String> = calls(&server)
         .await
         .into_iter()
@@ -400,6 +421,59 @@ async fn unpublish_deletes_the_application_then_the_record() {
 }
 
 #[tokio::test]
+async fn publish_refuses_a_hostname_whose_record_is_not_this_tunnel_s() {
+    let elsewhere = format!("{OTHER_TUNNEL}.cfargotunnel.com");
+    for (kind, content) in [("CNAME", elsewhere.as_str()), ("A", "203.0.113.7")] {
+        let (server, tunnels) = cloudflare().await;
+        record_pointing_at(&server, kind, content).await;
+
+        let refused = tunnels
+            .publish(
+                &tunnel(),
+                &hostname(HOSTNAME),
+                &Audience::OnlyMe,
+                Some(EMAIL),
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(Error::Conflict(message)) if message
+                    == "hostname adam.corral.example already has a DNS record that is not this tunnel's"
+            ),
+            "{kind}: {refused:?}"
+        );
+        assert_eq!(
+            calls(&server).await,
+            ["GET /zones/zone-1/dns_records"],
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unpublish_leaves_a_hostname_whose_record_is_not_this_tunnel_s() {
+    let (server, tunnels) = cloudflare().await;
+    record_pointing_at(
+        &server,
+        "CNAME",
+        &format!("{OTHER_TUNNEL}.cfargotunnel.com"),
+    )
+    .await;
+    existing_application(&server).await;
+
+    tunnels
+        .unpublish(&tunnel(), &hostname(HOSTNAME))
+        .await
+        .unwrap();
+    let calls = calls(&server).await;
+    assert!(
+        calls.iter().all(|call| call.starts_with("GET")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
 async fn unpublish_with_nothing_to_remove_succeeds() {
     let (server, tunnels) = cloudflare().await;
     no_record(&server).await;
@@ -408,7 +482,10 @@ async fn unpublish_with_nothing_to_remove_succeeds() {
         .mount(&server)
         .await;
 
-    tunnels.unpublish(&hostname(HOSTNAME)).await.unwrap();
+    tunnels
+        .unpublish(&tunnel(), &hostname(HOSTNAME))
+        .await
+        .unwrap();
     let calls = calls(&server).await;
     assert!(
         calls.iter().all(|call| call.starts_with("GET")),
@@ -442,15 +519,7 @@ async fn route_routes_the_address_as_a_32_through_the_tunnel() {
 #[tokio::test]
 async fn route_reuses_the_route_for_the_address() {
     let (server, tunnels) = cloudflare().await;
-    api("GET", "/accounts/acc-1/teamnet/routes")
-        .and(query_param("network_subset", "100.64.0.5/32"))
-        .respond_with(answer(json!([{
-            "id": "route-1",
-            "network": "100.64.0.5/32",
-            "tunnel_id": TUNNEL,
-        }])))
-        .mount(&server)
-        .await;
+    route_through(&server, TUNNEL).await;
     api("POST", "/accounts/acc-1/teamnet/routes")
         .respond_with(answer(json!({"id": "route-2"})))
         .expect(0)
@@ -463,23 +532,40 @@ async fn route_reuses_the_route_for_the_address() {
 #[tokio::test]
 async fn unroute_finds_the_route_by_its_network_and_deletes_it() {
     let (server, tunnels) = cloudflare().await;
-    api("GET", "/accounts/acc-1/teamnet/routes")
-        .and(query_param("network_subset", "100.64.0.5/32"))
-        .and(query_param("is_deleted", "false"))
-        .respond_with(answer(json!([{
-            "id": "route-1",
-            "network": "100.64.0.5/32",
-            "tunnel_id": TUNNEL,
-        }])))
-        .mount(&server)
-        .await;
+    route_through(&server, TUNNEL).await;
     api("DELETE", "/accounts/acc-1/teamnet/routes/route-1")
         .respond_with(answer(json!({"id": "route-1"})))
         .expect(1)
         .mount(&server)
         .await;
 
-    tunnels.unroute(ADDRESS).await.unwrap();
+    tunnels.unroute(&tunnel(), ADDRESS).await.unwrap();
+}
+
+#[tokio::test]
+async fn route_refuses_an_address_routed_to_another_tunnel() {
+    let (server, tunnels) = cloudflare().await;
+    route_through(&server, OTHER_TUNNEL).await;
+
+    let refused = tunnels.route(&tunnel(), ADDRESS).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::Conflict(message))
+                if message == "private address 100.64.0.5 is routed to another tunnel"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(calls(&server).await, ["GET /accounts/acc-1/teamnet/routes"]);
+}
+
+#[tokio::test]
+async fn unroute_leaves_another_tunnel_s_route() {
+    let (server, tunnels) = cloudflare().await;
+    route_through(&server, OTHER_TUNNEL).await;
+
+    tunnels.unroute(&tunnel(), ADDRESS).await.unwrap();
+    assert_eq!(calls(&server).await, ["GET /accounts/acc-1/teamnet/routes"]);
 }
 
 #[tokio::test]
@@ -490,7 +576,7 @@ async fn unroute_with_no_route_succeeds() {
         .mount(&server)
         .await;
 
-    tunnels.unroute(ADDRESS).await.unwrap();
+    tunnels.unroute(&tunnel(), ADDRESS).await.unwrap();
     assert_eq!(calls(&server).await, ["GET /accounts/acc-1/teamnet/routes"]);
 }
 
@@ -583,7 +669,7 @@ async fn a_rate_limit_is_waited_out_and_the_call_made_once_more() {
         .await;
 
     let began = Instant::now();
-    tunnels.unroute(ADDRESS).await.unwrap();
+    tunnels.unroute(&tunnel(), ADDRESS).await.unwrap();
     assert!(began.elapsed() >= Duration::from_secs(1));
     assert_eq!(
         calls(&server).await,
@@ -603,7 +689,7 @@ async fn a_second_rate_limit_fails_the_call() {
         .mount(&server)
         .await;
 
-    let failed = tunnels.unroute(ADDRESS).await.unwrap_err();
+    let failed = tunnels.unroute(&tunnel(), ADDRESS).await.unwrap_err();
     assert!(matches!(failed, Error::Internal { .. }), "{failed:?}");
     assert_eq!(
         failed.to_string(),

@@ -26,6 +26,32 @@ struct Created {
     id: String,
 }
 
+/// Whose a hostname's DNS record or an address's route is.
+enum Claim {
+    /// The tunnel's, by this id.
+    Ours(String),
+    Theirs,
+    Free,
+}
+
+impl Claim {
+    fn of(listed: &[Value], ours: impl Fn(&Value) -> bool) -> Self {
+        let id = listed
+            .iter()
+            .filter(|item| ours(item))
+            .find_map(|item| item["id"].as_str());
+        match id {
+            Some(id) => Self::Ours(id.to_owned()),
+            None if listed.is_empty() => Self::Free,
+            None => Self::Theirs,
+        }
+    }
+}
+
+fn target(tunnel: &TunnelRef) -> String {
+    format!("{}.cfargotunnel.com", tunnel.id)
+}
+
 impl CloudflareTunnels {
     pub fn new(config: CloudflareConfig, token: SecretString) -> Result<Self> {
         Ok(Self {
@@ -36,6 +62,21 @@ impl CloudflareTunnels {
         })
     }
 
+    /// The listed items whose `field` is exactly `value`.
+    async fn listed(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        field: &str,
+        value: &str,
+    ) -> Result<Vec<Value>> {
+        let listed: Vec<Value> = self.api.get(path, query).await?;
+        Ok(listed
+            .into_iter()
+            .filter(|item| item[field] == value)
+            .collect())
+    }
+
     /// The id of the listed item whose `field` is exactly `value`.
     async fn find(
         &self,
@@ -44,18 +85,24 @@ impl CloudflareTunnels {
         field: &str,
         value: &str,
     ) -> Result<Option<String>> {
-        let listed: Vec<Value> = self.api.get(path, query).await?;
+        let listed = self.listed(path, query, field, value).await?;
         Ok(listed
             .iter()
-            .find(|item| item[field] == value)
-            .and_then(|item| item["id"].as_str())
+            .find_map(|item| item["id"].as_str())
             .map(str::to_owned))
     }
 
-    async fn record(&self, hostname: &Hostname) -> Result<Option<String>> {
+    /// The tunnel's record is a CNAME to it; any other record for the name is someone else's.
+    async fn record(&self, tunnel: &TunnelRef, hostname: &Hostname) -> Result<Claim> {
         let name = hostname.as_str();
         let records = format!("{}/dns_records", self.zone);
-        self.find(&records, &[("name", name)], "name", name).await
+        let listed = self
+            .listed(&records, &[("name", name)], "name", name)
+            .await?;
+        let target = target(tunnel);
+        Ok(Claim::of(&listed, |record| {
+            record["type"] == "CNAME" && record["content"] == target.as_str()
+        }))
     }
 
     async fn application(&self, hostname: &Hostname) -> Result<Option<String>> {
@@ -65,10 +112,17 @@ impl CloudflareTunnels {
         self.find(&apps, &query, "domain", domain).await
     }
 
-    async fn route_of(&self, network: &str) -> Result<Option<String>> {
+    async fn route_of(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<Claim> {
+        let network = format!("{address}/32");
         let routes = format!("{}/teamnet/routes", self.account);
-        let query = [("network_subset", network), ("is_deleted", "false")];
-        self.find(&routes, &query, "network", network).await
+        let query = [
+            ("network_subset", network.as_str()),
+            ("is_deleted", "false"),
+        ];
+        let listed = self.listed(&routes, &query, "network", &network).await?;
+        Ok(Claim::of(&listed, |route| {
+            route["tunnel_id"] == tunnel.id.as_str()
+        }))
     }
 
     async fn make(&self, path: &str, body: &Value) -> Result<String> {
@@ -133,15 +187,23 @@ impl Tunnels for CloudflareTunnels {
                 "\"Only me\" needs an email address".to_owned(),
             ));
         }
-        if self.record(hostname).await?.is_none() {
-            let body = json!({
-                "type": "CNAME",
-                "proxied": true,
-                "name": hostname.as_str(),
-                "content": format!("{}.cfargotunnel.com", tunnel.id),
-            });
-            self.make(&format!("{}/dns_records", self.zone), &body)
-                .await?;
+        match self.record(tunnel, hostname).await? {
+            Claim::Ours(_) => {}
+            Claim::Theirs => {
+                return Err(Error::Conflict(format!(
+                    "hostname {hostname} already has a DNS record that is not this tunnel's"
+                )));
+            }
+            Claim::Free => {
+                let body = json!({
+                    "type": "CNAME",
+                    "proxied": true,
+                    "name": hostname.as_str(),
+                    "content": target(tunnel),
+                });
+                self.make(&format!("{}/dns_records", self.zone), &body)
+                    .await?;
+            }
         }
         let (Audience::OnlyMe, Some(email)) = (audience, email) else {
             return Ok(());
@@ -172,30 +234,42 @@ impl Tunnels for CloudflareTunnels {
             .map(drop)
     }
 
-    async fn unpublish(&self, hostname: &Hostname) -> Result<()> {
+    /// Acts only when the hostname's record is the tunnel's: `publish` makes the record before
+    /// the application and this deletes the application first, so the tunnel's application never
+    /// outlives its record.
+    async fn unpublish(&self, tunnel: &TunnelRef, hostname: &Hostname) -> Result<()> {
+        let Claim::Ours(record) = self.record(tunnel, hostname).await? else {
+            return Ok(());
+        };
         if let Some(app) = self.application(hostname).await? {
             let app = format!("{}/access/apps/{app}", self.account);
             self.api.delete(&app).await?;
         }
-        if let Some(record) = self.record(hostname).await? {
-            let record = format!("{}/dns_records/{record}", self.zone);
-            self.api.delete(&record).await?;
-        }
-        Ok(())
+        let record = format!("{}/dns_records/{record}", self.zone);
+        self.api.delete(&record).await
     }
 
     async fn route(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()> {
-        let network = format!("{address}/32");
-        if self.route_of(&network).await?.is_none() {
-            let body = json!({"network": network, "tunnel_id": tunnel.id, "comment": "corral"});
-            self.make(&format!("{}/teamnet/routes", self.account), &body)
-                .await?;
+        match self.route_of(tunnel, address).await? {
+            Claim::Ours(_) => Ok(()),
+            Claim::Theirs => Err(Error::Conflict(format!(
+                "private address {address} is routed to another tunnel"
+            ))),
+            Claim::Free => {
+                let body = json!({
+                    "network": format!("{address}/32"),
+                    "tunnel_id": tunnel.id,
+                    "comment": "corral",
+                });
+                self.make(&format!("{}/teamnet/routes", self.account), &body)
+                    .await
+                    .map(drop)
+            }
         }
-        Ok(())
     }
 
-    async fn unroute(&self, address: Ipv4Addr) -> Result<()> {
-        if let Some(route) = self.route_of(&format!("{address}/32")).await? {
+    async fn unroute(&self, tunnel: &TunnelRef, address: Ipv4Addr) -> Result<()> {
+        if let Claim::Ours(route) = self.route_of(tunnel, address).await? {
             let route = format!("{}/teamnet/routes/{route}", self.account);
             self.api.delete(&route).await?;
         }
