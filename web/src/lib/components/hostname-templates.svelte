@@ -10,7 +10,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { MAX_TEMPLATES, TEMPLATES_HELP } from '#lib/settings.js';
+	import { MAX_TEMPLATES, TEMPLATES_HELP, templatesChange } from '#lib/settings.js';
 
 	/**
 	 * An ordered list of hostname templates, one per line, to add to, remove from and reorder, each
@@ -42,11 +42,12 @@
 	const opposite = { up: 'down', down: 'up' } as const;
 	const full = $derived(templates.length >= MAX_TEMPLATES);
 
+	const sent = $derived(templatesChange(templates));
 	let previews = $state<HostnamePreview[]>([]);
 	let previewed = false;
 
 	$effect(() => {
-		const asked = $state.snapshot(templates);
+		const asked = sent;
 		const handle = user;
 		if (!handle || asked.length === 0) {
 			return;
@@ -71,7 +72,7 @@
 	/** The preview of the line at `index`, while it is of the template there now. */
 	function previewAt(index: number): HostnamePreview | undefined {
 		const preview = previews[index];
-		return preview?.template === templates[index] ? preview : undefined;
+		return preview?.template === sent[index] ? preview : undefined;
 	}
 
 	async function edited(focus: string) {

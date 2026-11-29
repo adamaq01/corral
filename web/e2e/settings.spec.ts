@@ -541,6 +541,31 @@ test.describe('an admin', () => {
 		]);
 	});
 
+	test('previews a template typed with spaces around it as saving sends it', async ({ page }) => {
+		const { username } = account('admin');
+		const trimmed = '{{ sandbox }}-{{ user }}.{{ domain }}';
+		await page.route('**/api/admin/settings/public', (route) =>
+			route.fulfill({ json: configuredPublic })
+		);
+		const asked = await previewing(page, {
+			[defaultTemplates[0]]: `${username}.corral.example`,
+			[defaultTemplates[1]]: `q4m8x2k7w9t3r6z1-${username}.corral.example`,
+			[trimmed]: `main-${username}.corral.example`
+		});
+		await page.goto('/admin/settings/reach');
+		const templates = settingsCard(page, 'Public').getByRole('group', {
+			name: 'Hostname templates'
+		});
+		await expect(templates.getByRole('listitem')).toHaveCount(2);
+
+		await templates.getByLabel('Template 1', { exact: true }).fill(`  ${trimmed} `);
+		await expect(templates.getByRole('listitem')).toHaveText([
+			`→ main-${username}.corral.example`,
+			`→ q4m8x2k7w9t3r6z1-${username}.corral.example`
+		]);
+		expect(asked.at(-1)).toEqual({ templates: [trimmed, defaultTemplates[1]], user: username });
+	});
+
 	test('previews the templates through Corral, under its tunnel domain', async ({ page }) => {
 		const { username } = account('admin');
 		await page.goto('/admin/settings/reach');

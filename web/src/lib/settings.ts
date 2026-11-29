@@ -197,7 +197,7 @@ export function publicChange(view: PublicView): PublicSettingsChange {
 	};
 }
 
-/** Hostname templates as a save sends them, each without the spaces around it. */
+/** Hostname templates as a save or a preview sends them, each without the spaces around it. */
 export function templatesChange(templates: string[]): string[] {
 	return templates.map((template) => template.trim());
 }
