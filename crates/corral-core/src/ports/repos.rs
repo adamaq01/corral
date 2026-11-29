@@ -1,10 +1,12 @@
+use std::net::Ipv4Addr;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::domain::{
-    Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
-    TokenHash, User, UserId,
+    Exposures, Handle, Hostname, HostnameTemplates, ReachRequest, Sandbox, SandboxDefaults,
+    SandboxId, SandboxName, SshKey, SshPublicKey, TokenHash, User, UserId,
 };
 use crate::{Error, Result};
 
@@ -14,6 +16,7 @@ pub trait UserRepo: Send + Sync {
     async fn by_handle(&self, handle: &Handle) -> Result<Option<User>>;
     async fn get(&self, id: UserId) -> Result<Option<User>>;
     async fn insert(&self, user: &User) -> Result<()>;
+    /// Leaves the user's `hostname_templates`, which `set_hostname_templates` changes.
     async fn update(&self, user: &User) -> Result<()>;
     async fn list(&self) -> Result<Vec<User>>;
     /// Whether the user existed.
@@ -26,6 +29,13 @@ pub trait UserRepo: Send + Sync {
     async fn sandbox_defaults(&self, id: UserId) -> Result<Option<SandboxDefaults>>;
     /// Does nothing unless the user exists.
     async fn set_sandbox_defaults(&self, id: UserId, defaults: &SandboxDefaults) -> Result<()>;
+    /// With `None`, the user's hostnames come from the settings' templates. Does nothing unless
+    /// the user exists.
+    async fn set_hostname_templates(
+        &self,
+        id: UserId,
+        templates: Option<&HostnameTemplates>,
+    ) -> Result<()>;
 }
 
 #[async_trait]
@@ -49,7 +59,8 @@ pub trait SandboxRepo: Send + Sync {
     async fn list_all(&self) -> Result<Vec<Sandbox>>;
     async fn by_name(&self, owner: UserId, name: &SandboxName) -> Result<Option<Sandbox>>;
     /// Refuses with `LimitReached` when the owner already has `max_per_owner` sandboxes, checked
-    /// atomically with the insert.
+    /// atomically with the insert. The sandbox starts without exposures, which `set_exposures`
+    /// gives it.
     async fn insert(&self, sandbox: &Sandbox, max_per_owner: usize) -> Result<()>;
     async fn delete(&self, owner: UserId, name: &SandboxName) -> Result<bool>;
     /// The sandbox the owner picked as default, if it still exists.
@@ -88,6 +99,21 @@ pub trait SandboxRepo: Send + Sync {
         at: DateTime<Utc>,
         max_per_member: Option<usize>,
     ) -> Result<()>;
+    /// Keeps `exposures` in place of the sandbox's. With `max_per_member`, a change that exposes
+    /// more ports than the sandbox did is refused with `past_exposure_allowance` when its owner
+    /// would expose more than that many, checked atomically with the change. A hostname or a
+    /// private address another sandbox holds is refused with `Conflict`, even when that one
+    /// takes it at the same moment. Does nothing unless the sandbox exists.
+    async fn set_exposures(
+        &self,
+        id: &SandboxId,
+        exposures: &Exposures,
+        max_per_member: Option<usize>,
+    ) -> Result<()>;
+    /// Every hostname some sandbox exposes a port at.
+    async fn hostnames_taken(&self) -> Result<Vec<Hostname>>;
+    /// Every private address some sandbox holds.
+    async fn private_addresses_taken(&self) -> Result<Vec<Ipv4Addr>>;
     /// What a client adapter of the front door last kept for the sandbox.
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>>;
     /// Keeps `state` for the client adapter in place of what it kept before. Does nothing unless
@@ -105,5 +131,14 @@ pub fn past_reach_allowance(max_per_member: usize) -> Error {
     };
     Error::LimitReached(format!(
         "you already have {max_per_member} {sandboxes} with reach, the most this Corral allows"
+    ))
+}
+
+/// What `SandboxRepo::set_exposures` refuses with past the allowance.
+#[must_use]
+pub fn past_exposure_allowance(max_per_member: usize) -> Error {
+    let ports = if max_per_member == 1 { "port" } else { "ports" };
+    Error::LimitReached(format!(
+        "you already expose {max_per_member} {ports}, the most this Corral allows"
     ))
 }

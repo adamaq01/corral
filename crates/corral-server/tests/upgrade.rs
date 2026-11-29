@@ -203,6 +203,7 @@ async fn upgrades_keeping_every_credential(databases: Databases) {
             store.clone(),
             store.clone(),
             Configured::default(),
+            false,
         ),
         Timeouts {
             wake_deadline: Duration::from_secs(1),

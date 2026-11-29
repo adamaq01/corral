@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::Result;
-use crate::app::{Allowance, CatalogChange, LimitsChange, ReachChange, Registry};
+use crate::app::{Allowance, CatalogChange, LimitsChange, PublicChange, ReachChange, Registry};
 use crate::domain::UserId;
 
 /// The database part of settings, which the admin edits. Entries read back are
@@ -16,6 +16,9 @@ pub trait SettingsRepo: Send + Sync {
     /// `None` until the admin first saves the reach settings.
     async fn reach(&self) -> Result<Option<ReachChange>>;
     async fn set_reach(&self, reach: &ReachChange) -> Result<()>;
+    /// `None` until the admin first saves the public settings.
+    async fn public(&self) -> Result<Option<PublicChange>>;
+    async fn set_public(&self, public: &PublicChange) -> Result<()>;
     async fn registries(&self) -> Result<Vec<Registry>>;
     async fn set_registries(&self, registries: &[Registry]) -> Result<()>;
     /// Gone once the user is deleted.

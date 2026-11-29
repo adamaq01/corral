@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use corral_core::app::{AllowedPorts, Configured, Registry, Source};
-use corral_core::domain::Port;
+use corral_core::domain::{HostnameTemplates, Port};
 use corral_engine_agent_sandbox::AgentSandboxConfig;
 use corral_engine_docker::DockerConfig;
 use corral_frontdoor_gate::GateConfig;
 use corral_identity_oidc::OidcConfig;
 use corral_secrets_vault::VaultConfig;
+use ipnet::Ipv4Net;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -34,6 +35,8 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub reach: Reach,
+    #[serde(default)]
+    pub public: Public,
     #[serde(default)]
     pub catalog: ConfiguredCatalog,
     #[serde(default)]
@@ -206,6 +209,18 @@ pub struct Reach {
     pub ports: Option<AllowedPorts>,
 }
 
+/// A public setting the config leaves out is the admin's to set in the web UI.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Public {
+    pub enabled: Option<bool>,
+    pub max_per_member: Option<usize>,
+    /// Jinja templates for public hostnames, tried first to last.
+    pub templates: Option<HostnameTemplates>,
+    /// The range private addresses come from, such as `100.64.0.0/16`.
+    pub private_pool: Option<Ipv4Net>,
+}
+
 fn allowed_ports<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<AllowedPorts>, D::Error> {
@@ -253,6 +268,10 @@ impl Config {
             "[reach] max_per_member must be at least 1"
         );
         ensure!(
+            config.public.max_per_member != Some(0),
+            "[public] max_per_member must be at least 1"
+        );
+        ensure!(
             config.identity.local.is_some() || config.identity.oidc.is_some(),
             "no login method: add [identity.local], [identity.oidc] or both"
         );
@@ -273,8 +292,8 @@ impl Config {
         Ok(config)
     }
 
-    /// What the config sets of the catalog, limits, reach and registries, which settings show
-    /// locked.
+    /// What the config sets of the catalog, limits, reach, public reach and registries, which
+    /// settings show locked.
     #[must_use]
     pub fn configured(&self) -> Configured {
         let catalog = &self.catalog;
@@ -299,6 +318,10 @@ impl Config {
             reach_enabled: self.reach.enabled,
             reach_max_per_member: self.reach.max_per_member,
             reach_ports: self.reach.ports.clone(),
+            public_enabled: self.public.enabled,
+            public_max_per_member: self.public.max_per_member,
+            public_templates: self.public.templates.clone(),
+            public_private_pool: self.public.private_pool,
         }
     }
 }
@@ -308,7 +331,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use corral_core::app::{AllowedPorts, Registry, Source};
-    use corral_core::domain::Port;
+    use corral_core::domain::{HostnameTemplates, Port};
     use corral_engine_agent_sandbox::ReachConfig;
     use corral_identity_oidc::ExpiryPolicy;
     use corral_secrets_vault::VaultAuth;
@@ -833,6 +856,73 @@ mod tests {
         ] {
             let message = rejection(&format!("{MINIMAL}\n[reach]\n{reach}"));
             assert!(message.contains(expected), "{reach}: {message}");
+        }
+    }
+
+    #[test]
+    fn public_is_read_into_configured() {
+        let public = |text: &str| {
+            let configured = Config::parse(text).unwrap().configured();
+            (
+                configured.public_enabled,
+                configured.public_max_per_member,
+                configured.public_templates,
+                configured.public_private_pool,
+            )
+        };
+        assert_eq!(public(MINIMAL), (None, None, None, None));
+        let own = HostnameTemplates::new(vec![
+            "{{ sandbox }}-{{ user }}.{{ domain }}".to_owned(),
+            "{{ hash(8, user, sandbox, port) }}.{{ domain }}".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            public(&format!(
+                "{MINIMAL}\n[public]\nenabled = true\nmax_per_member = 2\n\
+                 templates = [\"{{{{ sandbox }}}}-{{{{ user }}}}.{{{{ domain }}}}\", \
+                 \"{{{{ hash(8, user, sandbox, port) }}}}.{{{{ domain }}}}\"]\n\
+                 private_pool = \"100.64.0.0/16\""
+            )),
+            (
+                Some(true),
+                Some(2),
+                Some(own),
+                Some("100.64.0.0/16".parse().unwrap())
+            )
+        );
+        assert_eq!(
+            public(&format!("{MINIMAL}\n[public]\nenabled = false")),
+            (Some(false), None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_bad_template_in_public_is_refused() {
+        for (public, expected) in [
+            (
+                r#"templates = ["{{ user }}.{{ domain }}", "{{ prot }}.{{ domain }}"]"#,
+                r#"template 2: unknown name "prot""#,
+            ),
+            (
+                "templates = []",
+                "a hostname template list needs at least one template",
+            ),
+            (
+                r#"templates = ["{{ random(2) }}.{{ domain }}"]"#,
+                "template 1: invalid operation: random(n) takes n from 4 to 32",
+            ),
+            (
+                r#"private_pool = "100.64.0.0/33""#,
+                "invalid IP address syntax",
+            ),
+            (
+                "max_per_member = 0",
+                "[public] max_per_member must be at least 1",
+            ),
+            (r#"domain = "corral.example""#, "unknown field `domain`"),
+        ] {
+            let message = rejection(&format!("{MINIMAL}\n[public]\n{public}"));
+            assert!(message.contains(expected), "{public}: {message}");
         }
     }
 

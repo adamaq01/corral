@@ -4,11 +4,14 @@ use async_trait::async_trait;
 use chrono::Utc;
 use corral_core::app::{
     Allowance, AllowedPorts, CatalogChange, CatalogDefaults, ImageOption, LimitsChange,
-    NamedImages, ReachChange, Registry, SizePreset, Source,
+    NamedImages, PublicChange, ReachChange, Registry, SizePreset, Source,
 };
-use corral_core::domain::{Allocation, ImageKey, Port, Resources, SizeKey, UserId};
+use corral_core::domain::{
+    Allocation, HostnameTemplates, ImageKey, Port, Resources, SizeKey, UserId,
+};
 use corral_core::ports::SettingsRepo;
 use corral_core::{Error, Result};
+use ipnet::Ipv4Net;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +70,14 @@ struct ReachDoc {
     enabled: Option<bool>,
     max_per_member: Option<u64>,
     ports: Option<PortsDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PublicDoc {
+    enabled: Option<bool>,
+    max_per_member: Option<u64>,
+    templates: Option<Vec<String>>,
+    private_pool: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,6 +268,44 @@ impl TryFrom<ReachDoc> for ReachChange {
     }
 }
 
+impl From<&PublicChange> for PublicDoc {
+    fn from(public: &PublicChange) -> Self {
+        Self {
+            enabled: public.enabled,
+            max_per_member: public
+                .max_per_member
+                .map(|count| u64::try_from(count).unwrap_or(u64::MAX)),
+            templates: public
+                .templates
+                .as_ref()
+                .map(|templates| templates.as_slice().to_vec()),
+            private_pool: public.private_pool.map(|pool| pool.to_string()),
+        }
+    }
+}
+
+impl TryFrom<PublicDoc> for PublicChange {
+    type Error = Error;
+
+    fn try_from(doc: PublicDoc) -> Result<Self> {
+        Ok(Self {
+            enabled: doc.enabled,
+            max_per_member: doc
+                .max_per_member
+                .map(|count| parsed("public", usize::try_from(count)))
+                .transpose()?,
+            templates: doc
+                .templates
+                .map(|templates| parsed("public", HostnameTemplates::new(templates)))
+                .transpose()?,
+            private_pool: doc
+                .private_pool
+                .map(|pool| parsed("public", pool.parse::<Ipv4Net>()))
+                .transpose()?,
+        })
+    }
+}
+
 impl From<&Registry> for RegistryDoc {
     fn from(row: &Registry) -> Self {
         Self {
@@ -344,6 +393,17 @@ impl SettingsRepo for Store {
 
     async fn set_reach(&self, reach: &ReachChange) -> Result<()> {
         set_document(&self.pool, "reach", &ReachDoc::from(reach)).await
+    }
+
+    async fn public(&self) -> Result<Option<PublicChange>> {
+        document::<PublicDoc>(&self.pool, "public")
+            .await?
+            .map(PublicChange::try_from)
+            .transpose()
+    }
+
+    async fn set_public(&self, public: &PublicChange) -> Result<()> {
+        set_document(&self.pool, "public", &PublicDoc::from(public)).await
     }
 
     async fn registries(&self) -> Result<Vec<Registry>> {

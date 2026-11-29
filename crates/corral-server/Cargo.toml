@@ -22,6 +22,7 @@ corral-secrets-database = { path = "../corral-secrets-database" }
 corral-secrets-vault = { path = "../corral-secrets-vault" }
 corral-sql = { path = "../corral-sql" }
 corral-store-sql = { path = "../corral-store-sql" }
+ipnet = { workspace = true, features = ["serde"] }
 kube.workspace = true
 rpassword = "7.5.5"
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }

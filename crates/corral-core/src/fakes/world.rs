@@ -269,6 +269,7 @@ impl World {
             sandbox_repo.clone(),
             users.clone(),
             configured,
+            false,
         );
         let setup = Setup::new(
             setup_repo.clone(),

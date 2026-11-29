@@ -37,6 +37,7 @@ async fn app(databases: &Databases) -> Router {
         store.clone(),
         store.clone(),
         Configured::default(),
+        false,
     );
     let sandboxes = Sandboxes::new(
         store.clone(),

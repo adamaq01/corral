@@ -10,9 +10,9 @@ use ts_rs::TS;
 
 use super::{Catalog, ImageOption, Settings, Setup, SizePreset};
 use crate::domain::{
-    Admin, EntryId, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached, Repository,
-    Sandbox, SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken,
-    SizeKey, User, UserId,
+    Admin, EntryId, Exposures, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached,
+    Repository, Sandbox, SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus,
+    SandboxToken, SizeKey, User, UserId,
 };
 use crate::ports::{
     ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, UserRepo,
@@ -228,6 +228,7 @@ impl Sandboxes {
             reach: None,
             reach_changed_at: None,
             reach_applied: None,
+            exposures: Exposures::default(),
         };
         self.repo
             .insert(&sandbox, self.max_sandboxes_for(owner).await?)

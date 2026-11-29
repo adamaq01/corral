@@ -77,6 +77,19 @@ max_running = 6
 # The ports members may ask for: "any", or a list.
 # ports = ["8080/tcp", "25565/tcp", "25565/udp"]
 
+# Public reach exposes sandboxes' ports outside the home network: HTTP and HTTPS ports at public
+# hostnames, any TCP or UDP port at a private address. Each field set here is locked in the web
+# UI's Settings; one left out is set there. It is off until enabled.
+# [public]
+# enabled = true
+# Exposed ports at once, per member.
+# max_per_member = 4
+# Jinja templates that name public hostnames, tried first to last, with user, sandbox, port,
+# domain, random(n) and hash(n, ...). A member's own list replaces these.
+# templates = ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"]
+# The range private addresses come from.
+# private_pool = "100.64.0.0/16"
+
 # The catalog entries here are locked in the web UI's Settings, where the admin adds more.
 # Users may also name images of their own from these registries, up to this download size.
 [catalog.named_images]

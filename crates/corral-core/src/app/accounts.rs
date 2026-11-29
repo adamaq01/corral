@@ -197,6 +197,7 @@ impl Accounts {
             role,
             status: UserStatus::Active,
             created_at: Utc::now(),
+            hostname_templates: None,
         };
         self.users.insert(&user).await?;
         info!(user = %user.handle, role = ?user.role, "added a user at their first sign-in");

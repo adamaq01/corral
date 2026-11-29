@@ -2,12 +2,13 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ipnet::Ipv4Net;
 use tracing::info;
 
 use super::{Catalog, CatalogDefaults, ImageOption, NamedImages, SizePreset, Source};
 use crate::domain::{
-    Admin, ImageKey, Port, ReachRequest, Sandbox, SandboxImage, SizeKey, User, UserId,
-    refuse_repeated,
+    Admin, HostnameTemplates, ImageKey, Port, ReachRequest, Sandbox, SandboxImage, SizeKey, User,
+    UserId, refuse_repeated,
 };
 use crate::ports::{RunningLimit, SandboxRepo, SettingsRepo, UserRepo};
 use crate::{Error, Result};
@@ -123,6 +124,28 @@ impl ReachSettings {
     }
 }
 
+/// Whether members may expose their sandboxes' ports outside the home network, how many at once
+/// per member, the templates that name public hostnames, and the range private addresses come
+/// from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicSettings {
+    pub enabled: bool,
+    pub max_per_member: usize,
+    pub templates: HostnameTemplates,
+    pub private_pool: Option<Ipv4Net>,
+}
+
+impl Default for PublicSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_per_member: 4,
+            templates: HostnameTemplates::default(),
+            private_pool: None,
+        }
+    }
+}
+
 /// What the config file sets, which settings show locked.
 #[derive(Clone, Debug, Default)]
 pub struct Configured {
@@ -136,6 +159,10 @@ pub struct Configured {
     pub reach_enabled: Option<bool>,
     pub reach_max_per_member: Option<usize>,
     pub reach_ports: Option<AllowedPorts>,
+    pub public_enabled: Option<bool>,
+    pub public_max_per_member: Option<usize>,
+    pub public_templates: Option<HostnameTemplates>,
+    pub public_private_pool: Option<Ipv4Net>,
 }
 
 /// The database part of the catalog, as the admin saves it.
@@ -196,6 +223,23 @@ pub struct ReachChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicView {
+    pub enabled: Locked<bool>,
+    pub max_per_member: Locked<usize>,
+    pub templates: Locked<HostnameTemplates>,
+    pub private_pool: Locked<Option<Ipv4Net>>,
+}
+
+/// The database part of the public settings. `None` leaves the built-in default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublicChange {
+    pub enabled: Option<bool>,
+    pub max_per_member: Option<usize>,
+    pub templates: Option<HostnameTemplates>,
+    pub private_pool: Option<Ipv4Net>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistriesView {
     pub registries: Vec<Registry>,
     /// Hosts of stored rows the config also sets.
@@ -210,21 +254,25 @@ pub struct Settings {
     sandboxes: Arc<dyn SandboxRepo>,
     users: Arc<dyn UserRepo>,
     configured: Arc<Configured>,
+    tunnel_available: bool,
 }
 
 impl Settings {
+    /// `tunnel_available` says whether the config sets a tunnel, which exposing needs.
     #[must_use]
     pub fn new(
         repo: Arc<dyn SettingsRepo>,
         sandboxes: Arc<dyn SandboxRepo>,
         users: Arc<dyn UserRepo>,
         configured: Configured,
+        tunnel_available: bool,
     ) -> Self {
         Self {
             repo,
             sandboxes,
             users,
             configured: Arc::new(configured),
+            tunnel_available,
         }
     }
 
@@ -368,6 +416,78 @@ impl Settings {
         }
         self.repo.set_reach(&change).await?;
         changed(admin, "reach");
+        Ok(())
+    }
+
+    pub async fn public(&self) -> Result<PublicSettings> {
+        let view = self.public_view().await?;
+        Ok(PublicSettings {
+            enabled: view.enabled.value,
+            max_per_member: view.max_per_member.value,
+            templates: view.templates.value,
+            private_pool: view.private_pool.value,
+        })
+    }
+
+    pub async fn public_view(&self) -> Result<PublicView> {
+        let stored = self.repo.public().await?.unwrap_or_default();
+        let builtin = PublicSettings::default();
+        let configured = &self.configured;
+        Ok(PublicView {
+            enabled: locked(configured.public_enabled, stored.enabled, builtin.enabled),
+            max_per_member: locked(
+                configured.public_max_per_member,
+                stored.max_per_member,
+                builtin.max_per_member,
+            ),
+            templates: locked(
+                configured.public_templates.clone(),
+                stored.templates,
+                builtin.templates,
+            ),
+            private_pool: locked(
+                configured.public_private_pool.map(Some),
+                stored.private_pool.map(Some),
+                builtin.private_pool,
+            ),
+        })
+    }
+
+    /// Refuses what the config sets, and turning exposing on in a Corral without a tunnel.
+    pub async fn set_public(&self, admin: &Admin, change: PublicChange) -> Result<()> {
+        let configured = &self.configured;
+        refuse_locked(
+            "public.enabled",
+            configured.public_enabled.as_ref(),
+            change.enabled.as_ref(),
+        )?;
+        refuse_locked(
+            "public.max_per_member",
+            configured.public_max_per_member.as_ref(),
+            change.max_per_member.as_ref(),
+        )?;
+        refuse_locked(
+            "public.templates",
+            configured.public_templates.as_ref(),
+            change.templates.as_ref(),
+        )?;
+        refuse_locked(
+            "public.private_pool",
+            configured.public_private_pool.as_ref(),
+            change.private_pool.as_ref(),
+        )?;
+        if change.max_per_member == Some(0) {
+            return Err(Error::Invalid(
+                "public.max_per_member must be at least 1".to_owned(),
+            ));
+        }
+        if change.enabled == Some(true) && !self.tunnel_available {
+            return Err(Error::Invalid(
+                "this Corral has no tunnel; set [tunnel] in the config file first".to_owned(),
+            ));
+        }
+        self.repo.set_public(&change).await?;
+        changed(admin, "public");
         Ok(())
     }
 
@@ -745,15 +865,16 @@ mod tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
+    use ipnet::Ipv4Net;
     use uuid::Uuid;
 
     use super::{
         Allowance, AllowedPorts, CatalogChange, Configured, Limits, LimitsChange, Locked,
-        ReachChange, ReachSettings, Registry, Settings,
+        PublicChange, PublicSettings, ReachChange, ReachSettings, Registry, Settings,
     };
     use crate::app::{Catalog, CatalogDefaults, ImageOption, NamedImages, Source};
     use crate::domain::Shared;
-    use crate::domain::{ImageKey, Port, SizeKey, UserId};
+    use crate::domain::{HostnameTemplates, ImageKey, Port, SizeKey, UserId};
     use crate::fakes::{
         Logs, MAX_SANDBOXES, MemorySettingsRepo, World, admin_proof, catalog, catalog_change,
         image_option, shared_variable,
@@ -782,6 +903,7 @@ mod tests {
             w.sandbox_repo.clone(),
             w.users.clone(),
             configured,
+            false,
         )
     }
 
@@ -872,6 +994,7 @@ mod tests {
             w.sandbox_repo.clone(),
             w.users.clone(),
             Configured::default(),
+            false,
         );
         assert_eq!(settings.catalog().await.unwrap(), Catalog::builtin());
         assert_eq!(
@@ -1070,6 +1193,7 @@ mod tests {
                 images: vec![disabled(image_option("ubuntu", "ubuntu:24.04"))],
                 ..Configured::default()
             },
+            false,
         );
         assert!(matches!(
             settings.catalog().await,
@@ -1378,6 +1502,219 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(w.settings.reach().await.unwrap().ports, AllowedPorts::Any);
+    }
+
+    fn tunnelled(w: &World, configured: Configured) -> Settings {
+        Settings::new(
+            w.settings_repo.clone(),
+            w.sandbox_repo.clone(),
+            w.users.clone(),
+            configured,
+            true,
+        )
+    }
+
+    fn templates(list: &[&str]) -> HostnameTemplates {
+        HostnameTemplates::new(list.iter().map(|text| (*text).to_owned()).collect()).unwrap()
+    }
+
+    fn pool(text: &str) -> Ipv4Net {
+        text.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_is_off_by_default() {
+        let w = World::new();
+        assert_eq!(
+            w.settings.public().await.unwrap(),
+            PublicSettings {
+                enabled: false,
+                max_per_member: 4,
+                templates: templates(&[
+                    "{{ user }}.{{ domain }}",
+                    "{{ random(16) }}-{{ user }}.{{ domain }}"
+                ]),
+                private_pool: None,
+            }
+        );
+        let view = w.settings.public_view().await.unwrap();
+        assert_eq!(
+            [
+                view.enabled.source,
+                view.max_per_member.source,
+                view.templates.source,
+                view.private_pool.source
+            ],
+            [Source::Database; 4]
+        );
+    }
+
+    #[tokio::test]
+    async fn public_settings_lock_per_field() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let own = templates(&["{{ sandbox }}-{{ user }}.{{ domain }}"]);
+        let configured = tunnelled(
+            &w,
+            Configured {
+                public_max_per_member: Some(2),
+                public_templates: Some(own.clone()),
+                ..Configured::default()
+            },
+        );
+        let view = configured.public_view().await.unwrap();
+        assert_eq!(
+            (
+                view.enabled,
+                view.max_per_member,
+                view.templates,
+                view.private_pool
+            ),
+            (
+                Locked {
+                    value: false,
+                    source: Source::Database,
+                },
+                Locked {
+                    value: 2,
+                    source: Source::Config,
+                },
+                Locked {
+                    value: own.clone(),
+                    source: Source::Config,
+                },
+                Locked {
+                    value: None,
+                    source: Source::Database,
+                },
+            )
+        );
+        for (change, message) in [
+            (
+                PublicChange {
+                    max_per_member: Some(3),
+                    ..PublicChange::default()
+                },
+                "public.max_per_member is set in config",
+            ),
+            (
+                PublicChange {
+                    templates: Some(HostnameTemplates::default()),
+                    ..PublicChange::default()
+                },
+                "public.templates is set in config",
+            ),
+        ] {
+            assert_eq!(invalid(configured.set_public(&root, change).await), message);
+        }
+        let storing = PublicChange {
+            enabled: Some(true),
+            private_pool: Some(pool("100.64.0.0/16")),
+            ..PublicChange::default()
+        };
+        configured.set_public(&root, storing).await.unwrap();
+        assert_eq!(
+            configured.public().await.unwrap(),
+            PublicSettings {
+                enabled: true,
+                max_per_member: 2,
+                templates: own,
+                private_pool: Some(pool("100.64.0.0/16")),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn public_enabled_and_pool_lock_when_the_config_sets_them() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let enabled_in_config = tunnelled(
+            &w,
+            Configured {
+                public_enabled: Some(true),
+                public_private_pool: Some(pool("10.99.0.0/24")),
+                ..Configured::default()
+            },
+        );
+        let view = enabled_in_config.public_view().await.unwrap();
+        assert_eq!(
+            (view.enabled.source, view.private_pool),
+            (
+                Source::Config,
+                Locked {
+                    value: Some(pool("10.99.0.0/24")),
+                    source: Source::Config,
+                }
+            )
+        );
+        assert_eq!(view.max_per_member.value, 4);
+        for (change, message) in [
+            (
+                PublicChange {
+                    enabled: Some(false),
+                    ..PublicChange::default()
+                },
+                "public.enabled is set in config",
+            ),
+            (
+                PublicChange {
+                    private_pool: Some(pool("100.64.0.0/16")),
+                    ..PublicChange::default()
+                },
+                "public.private_pool is set in config",
+            ),
+            (
+                PublicChange {
+                    max_per_member: Some(0),
+                    ..PublicChange::default()
+                },
+                "public.max_per_member must be at least 1",
+            ),
+        ] {
+            assert_eq!(
+                invalid(enabled_in_config.set_public(&root, change).await),
+                message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_is_enabled_only_with_a_tunnel() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let enabling = PublicChange {
+            enabled: Some(true),
+            ..PublicChange::default()
+        };
+        assert_eq!(
+            invalid(w.settings.set_public(&root, enabling.clone()).await),
+            "this Corral has no tunnel; set [tunnel] in the config file first"
+        );
+        assert!(!w.settings.public().await.unwrap().enabled);
+        let logs = Logs::capture();
+        let disabling = PublicChange {
+            enabled: Some(false),
+            max_per_member: Some(6),
+            ..PublicChange::default()
+        };
+        w.settings.set_public(&root, disabling).await.unwrap();
+        assert_eq!(w.settings.public().await.unwrap().max_per_member, 6);
+        tunnelled(&w, Configured::default())
+            .set_public(&root, enabling)
+            .await
+            .unwrap();
+        assert!(w.settings.public().await.unwrap().enabled);
+        let changed: Vec<String> = logs
+            .of("changed the settings")
+            .into_iter()
+            .map(|line| {
+                line.split("changed the settings ")
+                    .nth(1)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(changed, ["admin=root kind=public"; 2]);
     }
 
     #[tokio::test]

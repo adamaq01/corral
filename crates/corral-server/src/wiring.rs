@@ -55,6 +55,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         store.clone(),
         store.clone(),
         config.configured(),
+        false,
     );
     let logins = Arc::new(EnvRegistryLogins::new(settings.clone(), |name: &str| {
         std::env::var(name).ok()
@@ -256,6 +257,7 @@ mod tests {
                 "_store_migrations",
                 "credentials",
                 "credentials_to_adopt",
+                "exposures",
                 "local_accounts",
                 "member_allowances",
                 "sandbox_client_states",

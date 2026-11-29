@@ -4,7 +4,8 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::{
-    Handle, ImageKey, ImageReference, ReachRequest, Repository, SandboxName, SizeKey, UserId,
+    Exposures, Handle, ImageKey, ImageReference, ReachRequest, Repository, SandboxName, SizeKey,
+    UserId,
 };
 use crate::Result;
 
@@ -95,6 +96,8 @@ pub struct Sandbox {
     pub reach_changed_at: Option<DateTime<Utc>>,
     /// The reach its last start from stopped applied, which it holds until its next one.
     pub reach_applied: Option<ReachRequest>,
+    /// The ports it exposes outside the home network, through its tunnel.
+    pub exposures: Exposures,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

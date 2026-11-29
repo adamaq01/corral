@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use ssh_key::PublicKey;
@@ -7,9 +9,10 @@ use uuid::Uuid;
 use super::{at, new_user, seed_user, unique};
 use crate::Error;
 use crate::domain::{
-    Handle, ImageKey, ImageReference, Port, ReachRequest, Repository, Role, Sandbox,
-    SandboxDefaults, SandboxId, SandboxImage, SandboxName, SizeKey, SshKey, SshPublicKey,
-    TokenHash, User, UserId, UserStatus,
+    Audience, Exposure, Exposures, Handle, Hostname, HostnameTemplates, ImageKey, ImageReference,
+    Origin, Port, ReachRequest, Repository, Role, Sandbox, SandboxDefaults, SandboxId,
+    SandboxImage, SandboxName, SecretId, SizeKey, SshKey, SshPublicKey, TokenHash, Tunnel,
+    TunnelPhase, TunnelRef, User, UserId, UserStatus,
 };
 use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
 
@@ -27,6 +30,12 @@ pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dy
     sandbox_limit_holds_under_concurrent_inserts(users, sandboxes).await;
     reach_allowance_holds_under_concurrent_requests(users, sandboxes).await;
     a_removed_reach_counts_until_the_next_start(users, sandboxes).await;
+    hostname_templates_per_user_round_trip(users).await;
+    exposures_round_trip_and_the_taken_sets_list_them(users, sandboxes).await;
+    exposures_are_replaced_whole_and_a_delete_frees_them(users, sandboxes).await;
+    a_hostname_or_address_another_sandbox_holds_is_a_conflict(users, sandboxes).await;
+    an_allowance_of_one_port_says_so(users, sandboxes).await;
+    exposure_allowance_holds_under_concurrent_requests(users, sandboxes).await;
     deleting_a_user_leaves_nothing_of_them(users, keys, sandboxes).await;
 }
 
@@ -818,6 +827,480 @@ async fn a_removed_reach_counts_until_the_next_start(
         .expect("the place a start without reach left");
 }
 
+async fn hostname_templates_per_user_round_trip(users: &dyn UserRepo) {
+    let adam = seed_user(users, "adam").await;
+    let eve = seed_user(users, "eve").await;
+    assert_eq!(adam.hostname_templates, None);
+    let own = HostnameTemplates::new(vec![
+        "{{ sandbox }}-{{ user }}.{{ domain }}".to_owned(),
+        "{{ hash(8, user, sandbox) }}.{{ domain }}".to_owned(),
+    ])
+    .expect("valid templates");
+    users
+        .set_hostname_templates(adam.id, Some(&HostnameTemplates::default()))
+        .await
+        .expect("set templates");
+    users
+        .set_hostname_templates(adam.id, Some(&own))
+        .await
+        .expect("replace templates");
+    users
+        .set_hostname_templates(UserId(Uuid::new_v4()), Some(&own))
+        .await
+        .expect("set templates for nobody");
+    let with_own = User {
+        hostname_templates: Some(own.clone()),
+        ..adam.clone()
+    };
+    assert_eq!(users.get(adam.id).await.unwrap(), Some(with_own.clone()));
+    assert_eq!(
+        users.by_handle(&adam.handle).await.unwrap(),
+        Some(with_own.clone())
+    );
+    assert!(users.list().await.unwrap().contains(&with_own));
+    assert_eq!(users.get(eve.id).await.unwrap(), Some(eve));
+
+    users
+        .update(&User {
+            email: None,
+            ..adam.clone()
+        })
+        .await
+        .expect("update the user");
+    assert_eq!(
+        users
+            .get(adam.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hostname_templates,
+        Some(own),
+        "an update leaves the templates"
+    );
+    users
+        .set_hostname_templates(adam.id, None)
+        .await
+        .expect("clear templates");
+    assert_eq!(
+        users
+            .get(adam.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hostname_templates,
+        None
+    );
+}
+
+/// One exposure of each kind, at `first` and `second` and two more, through a live tunnel.
+fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) -> Exposures {
+    let mut exposed = Exposures {
+        tunnel: Some(Tunnel {
+            r#ref: TunnelRef {
+                id: unique("tunnel"),
+            },
+            token: SecretId::generate(),
+            phase: TunnelPhase::Live,
+        }),
+        private_address: Some(address),
+        ingress_version: 3,
+        ports: Vec::new(),
+    };
+    for exposure in [
+        Exposure::Hostname {
+            port: port("8080/tcp"),
+            origin: Origin::Http,
+            audience: Audience::OnlyMe,
+            hostname: first.clone(),
+            pending: false,
+        },
+        Exposure::Hostname {
+            port: port("8443/tcp"),
+            origin: Origin::Https { insecure: true },
+            audience: Audience::Anyone,
+            hostname: second.clone(),
+            pending: true,
+        },
+        Exposure::Hostname {
+            port: port("9443/tcp"),
+            origin: Origin::Https { insecure: false },
+            audience: Audience::OnlyMe,
+            hostname: hostname("api"),
+            pending: false,
+        },
+        Exposure::Private {
+            port: port("53/udp"),
+            pending: true,
+        },
+        Exposure::Private {
+            port: port("5432/tcp"),
+            pending: false,
+        },
+    ] {
+        exposed.expose(exposure).expect("a valid exposure");
+    }
+    exposed
+}
+
+async fn exposures_of(sandboxes: &dyn SandboxRepo, sandbox: &Sandbox) -> Option<Exposures> {
+    let read = sandboxes.by_name(sandbox.owner, &sandbox.name).await;
+    read.unwrap().map(|sandbox| sandbox.exposures)
+}
+
+async fn exposures_round_trip_and_the_taken_sets_list_them(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let (web, db) = (
+        new_sandbox(adam.id, "web", 1),
+        new_sandbox(adam.id, "db", 2),
+    );
+    for sandbox in [&web, &db] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    let address = Ipv4Addr::new(100, 64, 0, 7);
+    let exposed = every_kind_exposed(&hostname("web"), &hostname("docs"), address);
+    sandboxes
+        .set_exposures(&web.id, &exposed, Some(5))
+        .await
+        .expect("set exposures");
+    sandboxes
+        .set_exposures(&SandboxId(unique("sbx")), &exposed, Some(5))
+        .await
+        .expect("expose nothing");
+    let web = Sandbox {
+        exposures: exposed.clone(),
+        ..web
+    };
+    assert_eq!(
+        sandboxes.by_name(adam.id, &web.name).await.unwrap(),
+        Some(web.clone())
+    );
+    assert_eq!(
+        sandboxes.list(adam.id).await.unwrap(),
+        vec![web.clone(), db.clone()]
+    );
+    assert!(sandboxes.list_all().await.unwrap().contains(&web));
+    let presented = TokenHash::of(&unique("token"));
+    sandboxes
+        .record_start(&web.id, at(4), &presented, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sandboxes
+            .by_token(&presented)
+            .await
+            .unwrap()
+            .map(|s| s.exposures),
+        Some(exposed.clone())
+    );
+    let taken = sandboxes.hostnames_taken().await.unwrap();
+    for hostname in exposed.ports.iter().filter_map(exposed_hostname) {
+        assert!(taken.contains(hostname), "{hostname} in {taken:?}");
+    }
+    let addresses = sandboxes.private_addresses_taken().await.unwrap();
+    assert!(addresses.contains(&address), "{addresses:?}");
+    assert_eq!(
+        exposures_of(sandboxes, &db).await,
+        Some(Exposures::default())
+    );
+}
+
+async fn exposures_are_replaced_whole_and_a_delete_frees_them(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let web = new_sandbox(adam.id, "web", 1);
+    sandboxes.insert(&web, 5).await.expect("insert sandbox");
+    let (first, second) = (hostname("web"), hostname("docs"));
+    let address = Ipv4Addr::new(100, 64, 0, 8);
+    let exposed = every_kind_exposed(&first, &second, address);
+    sandboxes
+        .set_exposures(&web.id, &exposed, None)
+        .await
+        .expect("set exposures");
+    let fewer = Exposures {
+        tunnel: exposed.tunnel.clone().map(|tunnel| Tunnel {
+            phase: TunnelPhase::Deleting,
+            ..tunnel
+        }),
+        private_address: None,
+        ingress_version: 4,
+        ports: exposed
+            .ports
+            .iter()
+            .filter(|exposure| exposed_hostname(exposure) == Some(&second))
+            .cloned()
+            .collect(),
+    };
+    sandboxes
+        .set_exposures(&web.id, &fewer, None)
+        .await
+        .expect("replace exposures");
+    assert_eq!(exposures_of(sandboxes, &web).await, Some(fewer));
+    let taken = sandboxes.hostnames_taken().await.unwrap();
+    assert!(
+        taken.contains(&second) && !taken.contains(&first),
+        "{taken:?}"
+    );
+    let addresses = sandboxes.private_addresses_taken().await.unwrap();
+    assert!(!addresses.contains(&address), "{addresses:?}");
+
+    let made_exposed = Sandbox {
+        exposures: exposed,
+        ..new_sandbox(adam.id, "made", 3)
+    };
+    sandboxes
+        .insert(&made_exposed, 5)
+        .await
+        .expect("insert sandbox");
+    assert_eq!(
+        exposures_of(sandboxes, &made_exposed).await,
+        Some(Exposures::default()),
+        "a sandbox starts without exposures"
+    );
+
+    assert!(sandboxes.delete(adam.id, &web.name).await.unwrap());
+    assert!(!sandboxes.hostnames_taken().await.unwrap().contains(&second));
+}
+
+async fn a_hostname_or_address_another_sandbox_holds_is_a_conflict(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let eve = seed_user(users, "eve").await;
+    let (adams, eves) = (
+        new_sandbox(adam.id, "main", 1),
+        new_sandbox(eve.id, "main", 2),
+    );
+    for sandbox in [&adams, &eves] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    let name = hostname("main");
+    let address = Ipv4Addr::new(100, 64, 1, 1);
+    let exposing = |hostname: &Hostname, address: Option<Ipv4Addr>| {
+        let mut exposures = Exposures {
+            private_address: address,
+            ..Exposures::default()
+        };
+        exposures
+            .expose(Exposure::Hostname {
+                port: port("8080/tcp"),
+                origin: Origin::Http,
+                audience: Audience::OnlyMe,
+                hostname: hostname.clone(),
+                pending: true,
+            })
+            .expect("a valid exposure");
+        exposures
+    };
+    sandboxes
+        .set_exposures(&adams.id, &exposing(&name, Some(address)), None)
+        .await
+        .expect("adam's exposures");
+    for (exposures, message) in [
+        (
+            exposing(&name, None),
+            format!("hostname {name} is already taken"),
+        ),
+        (
+            exposing(&hostname("eve"), Some(address)),
+            format!("private address {address} is already taken"),
+        ),
+    ] {
+        assert!(
+            matches!(
+                sandboxes.set_exposures(&eves.id, &exposures, None).await,
+                Err(Error::Conflict(refused)) if refused == message
+            ),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        sandboxes
+            .by_name(eve.id, &eves.name)
+            .await
+            .unwrap()
+            .map(|s| s.exposures),
+        Some(Exposures::default())
+    );
+    sandboxes
+        .set_exposures(&adams.id, &exposing(&name, Some(address)), None)
+        .await
+        .expect("a sandbox keeps its own hostname and address");
+
+    let contested = hostname("contested");
+    let mut candidates = Vec::new();
+    for n in 0..4 {
+        let owner = seed_user(users, &format!("rival-{n}")).await;
+        let sandbox = new_sandbox(owner.id, "main", 3);
+        sandboxes.insert(&sandbox, 5).await.expect("insert sandbox");
+        candidates.push(sandbox);
+    }
+    let wanted = exposing(&contested, None);
+    let outcomes = join_all(
+        candidates
+            .iter()
+            .map(|sandbox| sandboxes.set_exposures(&sandbox.id, &wanted, None)),
+    )
+    .await;
+    let (mut admitted, mut refused) = (0, 0);
+    for outcome in outcomes {
+        match outcome {
+            Ok(()) => admitted += 1,
+            Err(Error::Conflict(_)) => refused += 1,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((admitted, refused), (1, 3));
+}
+
+fn one_exposed(text: &str) -> Exposures {
+    let mut exposures = Exposures::default();
+    exposures
+        .expose(Exposure::Private {
+            port: port(text),
+            pending: true,
+        })
+        .expect("a valid exposure");
+    exposures
+}
+
+async fn an_allowance_of_one_port_says_so(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
+    let eve = seed_user(users, "eve").await;
+    let (main, dev) = (
+        new_sandbox(eve.id, "main", 1),
+        new_sandbox(eve.id, "dev", 2),
+    );
+    for sandbox in [&main, &dev] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    sandboxes
+        .set_exposures(&main.id, &one_exposed("8080/tcp"), Some(1))
+        .await
+        .expect("eve's exposure");
+    assert!(matches!(
+        sandboxes.set_exposures(&dev.id, &one_exposed("8080/tcp"), Some(1)).await,
+        Err(Error::LimitReached(message))
+            if message == "you already expose 1 port, the most this Corral allows"
+    ));
+}
+
+async fn exposure_allowance_holds_under_concurrent_requests(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    const MAX: usize = 3;
+    let adam = seed_user(users, "adam").await;
+    let candidates: Vec<Sandbox> = (0..4 * MAX)
+        .map(|n| new_sandbox(adam.id, &format!("box-{n}"), 1))
+        .collect();
+    for sandbox in &candidates {
+        sandboxes
+            .insert(sandbox, 4 * MAX)
+            .await
+            .expect("insert sandbox");
+    }
+    let web = one_exposed("8080/tcp");
+    let outcomes = join_all(
+        candidates
+            .iter()
+            .map(|sandbox| sandboxes.set_exposures(&sandbox.id, &web, Some(MAX))),
+    )
+    .await;
+    let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+    for (sandbox, outcome) in candidates.iter().zip(outcomes) {
+        match outcome {
+            Ok(()) => admitted.push(sandbox),
+            Err(Error::LimitReached(message)) => {
+                assert_eq!(
+                    message,
+                    "you already expose 3 ports, the most this Corral allows"
+                );
+                refused.push(sandbox);
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((admitted.len(), refused.len()), (MAX, 3 * MAX));
+    let exposed = async || {
+        let theirs = sandboxes.list(adam.id).await.unwrap();
+        let mut names: Vec<String> = theirs
+            .into_iter()
+            .filter(|sandbox| !sandbox.exposures.ports.is_empty())
+            .map(|sandbox| sandbox.name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let names = |picked: &[&Sandbox]| {
+        let mut names: Vec<String> = picked.iter().map(|s| s.name.to_string()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(exposed().await, names(&admitted));
+
+    let mut two = one_exposed("8080/tcp");
+    two.expose(Exposure::Private {
+        port: port("53/udp"),
+        pending: true,
+    })
+    .expect("a valid exposure");
+    assert!(matches!(
+        sandboxes
+            .set_exposures(&admitted[0].id, &two, Some(MAX))
+            .await,
+        Err(Error::LimitReached(_))
+    ));
+    for (sandbox, exposures, max, expected) in [
+        (
+            admitted[0],
+            one_exposed("3000/tcp"),
+            MAX,
+            "changes its port at the allowance",
+        ),
+        (
+            admitted[1],
+            one_exposed("3000/tcp"),
+            1,
+            "keeps its ports past a lowered one",
+        ),
+        (admitted[2], Exposures::default(), MAX, "unexposes"),
+        (refused[0], web.clone(), MAX, "takes the place it left"),
+    ] {
+        sandboxes
+            .set_exposures(&sandbox.id, &exposures, Some(max))
+            .await
+            .expect(expected);
+    }
+    sandboxes
+        .set_exposures(&refused[1].id, &two, None)
+        .await
+        .expect("no allowance counts nothing");
+    assert_eq!(
+        exposed().await,
+        names(&[admitted[0], admitted[1], refused[0], refused[1]])
+    );
+}
+
+fn hostname(label: &str) -> Hostname {
+    Hostname::parse(&format!("{}.corral.example", unique(label))).expect("valid hostname")
+}
+
+fn exposed_hostname(exposure: &Exposure) -> Option<&Hostname> {
+    match exposure {
+        Exposure::Hostname { hostname, .. } => Some(hostname),
+        Exposure::Private { .. } => None,
+    }
+}
+
+fn port(text: &str) -> Port {
+    Port::parse(text).expect("valid port")
+}
+
 /// Deletes the way `Accounts` does, sandboxes and keys before the user, and returns the user.
 pub async fn deleting_a_user_leaves_nothing_of_them(
     users: &dyn UserRepo,
@@ -944,13 +1427,10 @@ pub(super) fn new_sandbox(owner: UserId, name: &str, created: i64) -> Sandbox {
         reach: None,
         reach_changed_at: None,
         reach_applied: None,
+        exposures: Exposures::default(),
     }
 }
 
 fn reach(ports: &[&str]) -> ReachRequest {
-    let ports = ports
-        .iter()
-        .map(|port| Port::parse(port).expect("valid port"))
-        .collect();
-    ReachRequest::new(ports).expect("valid reach")
+    ReachRequest::new(ports.iter().map(|text| port(text)).collect()).expect("valid reach")
 }
