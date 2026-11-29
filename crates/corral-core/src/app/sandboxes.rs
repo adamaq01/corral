@@ -58,7 +58,8 @@ pub struct SandboxView {
     /// Runs without the latest change to its setup, which a restart applies.
     pub stale_setup: bool,
     pub reach: Option<SandboxReach>,
-    /// Runs without the connector that public reach gives every sandbox, which a restart adds.
+    /// Runs without the connector that public reach, or a port it still exposes, gives it, which a
+    /// restart adds.
     pub needs_connector: bool,
 }
 
@@ -638,11 +639,12 @@ impl Sandboxes {
         let needs_connector = running
             && sandbox.started_at.is_some()
             && !sandbox.connector_applied
-            && self
-                .settings
-                .public()
-                .await
-                .is_ok_and(|public| public.enabled);
+            && (!sandbox.exposures.ports.is_empty()
+                || self
+                    .settings
+                    .public()
+                    .await
+                    .is_ok_and(|public| public.enabled));
         SandboxView {
             sandbox,
             owner,
@@ -668,8 +670,8 @@ fn in_force(requested: Option<&ReachRequest>, reached: Option<&Reached>) -> bool
 
 /// What the sandbox is made from now, from the catalog entries it was made from, disabled or not,
 /// with its reach while the settings offer reach, and a connector while public reach is on, so
-/// that a first exposure needs no restart. None once the catalog no longer has its image or its
-/// size.
+/// that a first exposure needs no restart, or while it still exposes something, so that what it
+/// exposes answers until unexposed. None once the catalog no longer has its image or its size.
 fn spec_of(
     catalog: &Catalog,
     sandbox: &Sandbox,
@@ -688,7 +690,7 @@ fn spec_of(
         image,
         resources: catalog.size(Some(&sandbox.size)).ok()?.resources,
         reach: sandbox.reach.clone().filter(|_| reach_offered),
-        connector: public_on,
+        connector: public_on || !sandbox.exposures.ports.is_empty(),
     })
 }
 
@@ -743,11 +745,11 @@ mod tests {
     use super::{CreateSandbox, SandboxReach, SandboxView, UserDefaults};
     use crate::app::EntryChange;
     use crate::app::{
-        Allowance, AllowedPorts, Catalog, CatalogChange, LimitsChange, NamedImages, PublicChange,
-        ReachChange,
+        Allowance, AllowedPorts, Catalog, CatalogChange, ExposeHow, LimitsChange, NamedImages,
+        PublicChange, ReachChange,
     };
     use crate::domain::SandboxName;
-    use crate::domain::{Admin, Exposure, Exposures, Handle, Port, ReachRequest, Reached};
+    use crate::domain::{Admin, Handle, Port, ReachRequest, Reached};
     use crate::domain::{Entry, Sandbox, SandboxStatus, SizeKey, User};
     use crate::fakes::{EngineCall, Logs};
     use crate::fakes::{
@@ -765,7 +767,7 @@ mod tests {
             ..unchanged(entry)
         }
     }
-    use crate::ports::{EventKind, Fact, Readiness, SandboxEngine, SandboxRepo, UserRepo};
+    use crate::ports::{EventKind, Fact, Readiness, SandboxEngine, UserRepo};
 
     #[tokio::test]
     async fn each_action_and_refusal_is_logged_without_a_members_values() {
@@ -1986,25 +1988,49 @@ mod tests {
     async fn no_sandbox_starts_with_a_connector_while_public_reach_is_off() {
         let w = World::tunnelled();
         let adam = w.member("adam").await;
-        let main = w.sandbox(&adam, "main").await;
+        w.sandbox(&adam, "main").await;
         assert!(!started_a_connector(&w));
+    }
 
-        let mut exposures = Exposures::default();
-        let private = Exposure::Private {
-            port: Port::parse("5432/tcp").unwrap(),
-            pending: false,
-            removing: false,
+    #[tokio::test]
+    async fn what_a_sandbox_still_exposes_keeps_its_connector_after_public_reach_is_off() {
+        let w = World::tunnelled();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let public = |enabled| PublicChange {
+            enabled: Some(enabled),
+            ..PublicChange::default()
         };
-        exposures.expose(private).unwrap();
-        w.sandbox_repo
-            .set_exposures(&main.id, &exposures, None)
+        let database = Port::parse("5432/tcp").unwrap();
+        w.settings.set_public(&root, public(true)).await.unwrap();
+        w.sandboxes
+            .expose(&adam, &main.name, database, ExposeHow::Private)
+            .await
+            .unwrap();
+        w.settings.set_public(&root, public(false)).await.unwrap();
+        let needs_connector = async || {
+            let view = w.sandboxes.get(&adam, &main.name).await.unwrap();
+            view.needs_connector
+        };
+        assert!(
+            needs_connector().await,
+            "started before public reach was on, it still exposes a port"
+        );
+
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert!(
+            started_a_connector(&w),
+            "what it still exposes keeps answering"
+        );
+        assert!(!needs_connector().await);
+
+        w.sandboxes
+            .unexpose(&adam, &main.name, database)
             .await
             .unwrap();
         w.sandboxes.restart(&adam, &main.name).await.unwrap();
-        assert!(
-            !started_a_connector(&w),
-            "the exposures it has left do not start one"
-        );
+        assert!(!started_a_connector(&w), "once it exposes nothing");
     }
 
     #[tokio::test]

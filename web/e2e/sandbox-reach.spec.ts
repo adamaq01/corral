@@ -583,6 +583,21 @@ test('a sandbox started before public reach was turned on says a restart applies
 	await expect(staleAlert(page)).toHaveCount(0);
 });
 
+test('the list says a restart applies public reach to a sandbox started before it was on', async ({
+	page
+}) => {
+	const started = exposing({ state: 'running' }, [atHostname(tcp(8080), 'bob.corral.example')]);
+	const before = { ...started, exposures: { ...started.exposures, needsRestart: true } };
+	const docs = { ...started, name: 'docs', isDefault: false };
+	await page.route('**/api/sandboxes', (route) => route.fulfill({ json: [before, docs] }));
+	await page.goto('/sandboxes');
+	const rows = page.getByRole('list', { name: 'Sandboxes' }).getByRole('listitem');
+	await expect(rows.nth(0)).toContainText('Restart to apply your changes.');
+	await expect(rows.nth(0).getByRole('button', { name: 'Restart main' })).toBeVisible();
+	await expect(rows.nth(1)).toContainText('docs');
+	await expect(rows.nth(1)).not.toContainText('Restart to apply');
+});
+
 test('unexposing asks first, without a typed name, and the port goes', async ({ page }) => {
 	const database = atPrivate(tcp(5432));
 	const { card, exposed, answer } = await open(
