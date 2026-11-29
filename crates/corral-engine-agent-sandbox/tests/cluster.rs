@@ -897,9 +897,9 @@ async fn connector(cluster: Arc<Cluster>, id: SandboxId) {
         resources(0),
         json!({
             "requests": {"cpu": "100m", "memory": "134217728"},
-            "limits": {"cpu": "1000m", "memory": "1073741824"},
+            "limits": {"cpu": "1", "memory": "1073741824"},
         }),
-        "the sandbox keeps its own size"
+        "the sandbox keeps its own size, with the CPU limit as the API server writes it back"
     );
     wait_until("the connector running", READY_WITHIN, || async {
         let inspection = cluster.engine.inspect(&id).await.unwrap();
