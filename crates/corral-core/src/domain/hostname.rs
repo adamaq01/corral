@@ -21,6 +21,7 @@ const DEFAULTS: [&str; 2] = [
     "{{ user }}.{{ domain }}",
     "{{ random(16) }}-{{ user }}.{{ domain }}",
 ];
+const EXAMPLE_DRAW: &str = "q4m8x2k7w9t3r6z1b5n0c8v2l7h4j9f3";
 
 validated_string!(Hostname, check);
 
@@ -84,35 +85,11 @@ pub struct HostnameTemplates(Vec<String>);
 impl HostnameTemplates {
     /// Refuses a template that names anything else or fails to render.
     pub fn new(templates: Vec<String>) -> Result<Self> {
-        if templates.is_empty() {
-            return Err(Error::Invalid(
-                "a hostname template list needs at least one template".to_owned(),
-            ));
-        }
-        if templates.len() > MAX_TEMPLATES {
-            return Err(Error::Invalid(format!(
-                "a hostname template list holds at most {MAX_TEMPLATES} templates"
-            )));
-        }
+        counted(&templates)?;
         let draws = Draws::shared();
         let environment = environment(&draws);
-        let sample = context("user", "sandbox", 8080, "example.com");
-        let mut sample_draw = || "a".repeat(*RANDOM_LENGTHS.end());
         for (index, source) in templates.iter().enumerate() {
-            let number = index + 1;
-            let template = compiled(&environment, number, source)?;
-            let mut unknown: Vec<String> = template
-                .undeclared_variables(false)
-                .into_iter()
-                .filter(|name| !NAMES.contains(&name.as_str()))
-                .collect();
-            unknown.sort();
-            if let Some(name) = unknown.first() {
-                return Err(Error::Invalid(format!(
-                    "template {number}: unknown name {name:?}"
-                )));
-            }
-            rendered(&template, number, &sample, &draws, &mut sample_draw)?;
+            vetted(&environment, &draws, index + 1, source)?;
         }
         Ok(Self(templates))
     }
@@ -161,6 +138,37 @@ impl HostnameTemplates {
             tried.join(", ")
         )))
     }
+
+    /// What each template gives on its own, as `render` gives it with nothing taken and each
+    /// `random(n)` the head of one example draw. A template that `new` or `render` refuses
+    /// gets the sentence in its place; a list that `new` refuses as a whole is refused.
+    pub fn preview(templates: &[String], input: &TemplateInput) -> Result<Vec<HostnamePreview>> {
+        counted(templates)?;
+        let draws = Draws::shared();
+        let environment = environment(&draws);
+        let context = input.context();
+        let mut draw = || EXAMPLE_DRAW.to_owned();
+        templates
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let number = index + 1;
+                let given = vetted(&environment, &draws, number, source).and_then(|template| {
+                    let text = rendered(&template, number, &context, &draws, &mut draw)?;
+                    under(number, text, &input.domain)
+                });
+                let hostname = match given {
+                    Ok(hostname) => Ok(hostname),
+                    Err(Error::Invalid(sentence)) => Err(sentence),
+                    Err(failure) => return Err(failure),
+                };
+                Ok(HostnamePreview {
+                    template: source.clone(),
+                    hostname,
+                })
+            })
+            .collect()
+    }
 }
 
 impl Default for HostnameTemplates {
@@ -181,6 +189,13 @@ impl From<HostnameTemplates> for Vec<String> {
     fn from(templates: HostnameTemplates) -> Self {
         templates.0
     }
+}
+
+/// What one template gives on its own, or the sentence that refuses it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostnamePreview {
+    pub template: String,
+    pub hostname: Result<Hostname, String>,
 }
 
 /// The draws one render hands `random`, in the order it calls it, and how many it asked for.
@@ -235,6 +250,45 @@ fn hash(length: usize, values: &[Value]) -> Result<String, minijinja::Error> {
     let mut digest = hex(&Sha256::digest(joined.join("\0").as_bytes()));
     digest.truncate(length);
     Ok(digest)
+}
+
+fn counted(templates: &[String]) -> Result<()> {
+    if templates.is_empty() {
+        return Err(Error::Invalid(
+            "a hostname template list needs at least one template".to_owned(),
+        ));
+    }
+    if templates.len() > MAX_TEMPLATES {
+        return Err(Error::Invalid(format!(
+            "a hostname template list holds at most {MAX_TEMPLATES} templates"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a template that names anything else or fails to render.
+fn vetted<'env, 'source>(
+    environment: &'env Environment<'source>,
+    draws: &Mutex<Draws>,
+    number: usize,
+    source: &'source str,
+) -> Result<Template<'env, 'source>> {
+    let template = compiled(environment, number, source)?;
+    let mut unknown: Vec<String> = template
+        .undeclared_variables(false)
+        .into_iter()
+        .filter(|name| !NAMES.contains(&name.as_str()))
+        .collect();
+    unknown.sort();
+    if let Some(name) = unknown.first() {
+        return Err(Error::Invalid(format!(
+            "template {number}: unknown name {name:?}"
+        )));
+    }
+    let sample = context("user", "sandbox", 8080, "example.com");
+    let mut sample_draw = || "a".repeat(*RANDOM_LENGTHS.end());
+    rendered(&template, number, &sample, draws, &mut sample_draw)?;
+    Ok(template)
 }
 
 fn compiled<'env, 'source>(
@@ -349,7 +403,7 @@ mod tests {
     use std::cell::Cell;
     use std::fmt::Debug;
 
-    use super::{Hostname, HostnameTemplates, TemplateInput, random_draw};
+    use super::{Hostname, HostnamePreview, HostnameTemplates, TemplateInput, random_draw};
     use crate::domain::{Handle, SandboxName};
     use crate::{Error, Result};
 
@@ -360,8 +414,37 @@ mod tests {
         }
     }
 
+    fn owned(list: &[&str]) -> Vec<String> {
+        list.iter().map(|text| (*text).to_owned()).collect()
+    }
+
     fn templates(list: &[&str]) -> Result<HostnameTemplates> {
-        HostnameTemplates::new(list.iter().map(|text| (*text).to_owned()).collect())
+        HostnameTemplates::new(owned(list))
+    }
+
+    fn bob() -> TemplateInput {
+        TemplateInput {
+            user: Handle::parse("bob").unwrap(),
+            ..input()
+        }
+    }
+
+    fn previewed(list: &[&str]) -> Vec<HostnamePreview> {
+        HostnameTemplates::preview(&owned(list), &bob()).unwrap()
+    }
+
+    fn gives(template: &str, hostname: &str) -> HostnamePreview {
+        HostnamePreview {
+            template: template.to_owned(),
+            hostname: Ok(name(hostname)),
+        }
+    }
+
+    fn refused(template: &str, sentence: &str) -> HostnamePreview {
+        HostnamePreview {
+            template: template.to_owned(),
+            hostname: Err(sentence.to_owned()),
+        }
     }
 
     fn input() -> TemplateInput {
@@ -700,6 +783,90 @@ mod tests {
             })
             .unwrap();
         assert!(named.as_str().ends_with("-adam.corral.example"), "{named}");
+    }
+
+    #[test]
+    fn a_preview_gives_each_template_alone_with_an_example_draw_and_nothing_taken() {
+        let defaults = HostnameTemplates::default();
+        assert_eq!(
+            HostnameTemplates::preview(defaults.as_slice(), &bob()).unwrap(),
+            [
+                gives("{{ user }}.{{ domain }}", "bob.corral.example"),
+                gives(
+                    "{{ random(16) }}-{{ user }}.{{ domain }}",
+                    "q4m8x2k7w9t3r6z1-bob.corral.example"
+                ),
+            ]
+        );
+        let same = "{{ sandbox }}-{{ port }}.{{ domain }}";
+        assert_eq!(
+            previewed(&[same, same]),
+            [
+                gives(same, "main-8080.corral.example"),
+                gives(same, "main-8080.corral.example")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preview_hashes_for_real() {
+        let template = "{{ hash(8, user, sandbox) }}.{{ domain }}";
+        assert_eq!(
+            previewed(&[template]),
+            [gives(template, "012d8ca4.corral.example")]
+        );
+    }
+
+    #[test]
+    fn a_preview_gives_a_refused_template_its_sentence_and_still_renders_the_others() {
+        let list = [
+            "{{ user }}.{{ domain }}",
+            "{{ prot }}.{{ domain }}",
+            "{{ random(3) }}.{{ domain }}",
+            "{{ sandbox }}.other.example",
+            "{{ user",
+            "{{ sandbox }}.{{ domain }}",
+        ];
+        assert_eq!(
+            previewed(&list),
+            [
+                gives(list[0], "bob.corral.example"),
+                refused(list[1], "template 2: unknown name \"prot\""),
+                refused(
+                    list[2],
+                    "template 3: invalid operation: random(n) takes n from 4 to 32"
+                ),
+                refused(
+                    list[3],
+                    "template 4 gives main.other.example, which is not under corral.example"
+                ),
+                refused(
+                    list[4],
+                    "template 5: syntax error: unexpected end of input, expected end of variable \
+                     block"
+                ),
+                gives(list[5], "main.corral.example"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preview_refuses_a_list_no_list_holds() {
+        let nine = vec!["{{ user }}.{{ domain }}".to_owned(); 9];
+        assert_eq!(
+            invalid(HostnameTemplates::preview(&nine, &bob())),
+            "a hostname template list holds at most 8 templates"
+        );
+        assert_eq!(
+            invalid(HostnameTemplates::preview(&[], &bob())),
+            "a hostname template list needs at least one template"
+        );
+        assert_eq!(
+            HostnameTemplates::preview(&nine[..8], &bob())
+                .unwrap()
+                .len(),
+            8
+        );
     }
 
     #[test]

@@ -7,8 +7,9 @@ use tracing::{info, warn};
 use super::sandboxes::refused;
 use super::{SandboxView, Sandboxes};
 use crate::domain::{
-    Audience, Exposure, Exposures, Hostname, HostnameTemplates, Origin, Port, Sandbox, SandboxId,
-    SandboxName, TemplateInput, Tunnel, TunnelPhase, TunnelRef, User, random_draw,
+    Admin, Audience, Exposure, Exposures, Handle, Hostname, HostnamePreview, HostnameTemplates,
+    Origin, Port, Sandbox, SandboxId, SandboxName, TemplateInput, Tunnel, TunnelPhase, TunnelRef,
+    User, random_draw,
 };
 use crate::ports::{Ingress, Tunnels};
 use crate::{Error, Result};
@@ -166,6 +167,27 @@ impl Sandboxes {
         let owner = self.owner_of(sandbox).await?;
         self.keep_exposures(sandbox, exposures).await?;
         self.settle(sandbox, &owner).await
+    }
+
+    /// What each template would give `user` on its own for port 8080 of a sandbox named `main`
+    /// under the tunnel's domain.
+    pub fn preview_hostnames(
+        &self,
+        _: &Admin,
+        user: Handle,
+        templates: &[String],
+    ) -> Result<Vec<HostnamePreview>> {
+        let tunnels = self
+            .tunnels
+            .as_deref()
+            .ok_or_else(|| Error::Conflict("this Corral has no tunnel".to_owned()))?;
+        let input = TemplateInput {
+            user,
+            sandbox: SandboxName::parse("main")?,
+            port: 8080,
+            domain: tunnels.domain().to_owned(),
+        };
+        HostnameTemplates::preview(templates, &input)
     }
 
     /// Settles every sandbox with an exposure or an ingress still pending, an exposure still being

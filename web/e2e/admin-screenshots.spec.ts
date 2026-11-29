@@ -416,7 +416,9 @@ inEveryView((look) => {
 		await page.getByRole('dialog').waitFor({ state: 'hidden' });
 		await actions.click();
 		await page.getByRole('menuitem', { name: 'Hostname templates…' }).click();
-		await page.getByRole('dialog', { name: 'Hostname templates for bob' }).waitFor();
+		await expect(
+			page.getByRole('dialog', { name: 'Hostname templates for bob' }).getByRole('listitem')
+		).toHaveText(['→ main-bob.corral.example', '→ fc23d6a68b60.corral.example']);
 		await look(page, 'people-templates');
 
 		await page.keyboard.press('Escape');
@@ -502,6 +504,13 @@ inEveryView((look) => {
 		await expect(page.getByLabel('Template 3', { exact: true })).toHaveValue(
 			'{{ hash(16, user, sandbox) }}.{{ domain }}'
 		);
+		await expect(
+			page.getByRole('group', { name: 'Hostname templates' }).getByRole('listitem')
+		).toHaveText([
+			'→ ada.corral.example',
+			'→ q4m8x2k7w9t3r6z1-ada.corral.example',
+			'→ fc5b54f97546de67.corral.example'
+		]);
 		await look(page, 'settings-reach-public');
 	});
 

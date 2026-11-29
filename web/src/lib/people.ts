@@ -17,6 +17,8 @@ export type Directory = {
 	limit: number;
 	/** The hostname templates of someone without their own. */
 	templates: string[];
+	/** The config sets a tunnel, whose domain the templates' hostnames are under. */
+	tunnelAvailable: boolean;
 };
 
 type Shown = {

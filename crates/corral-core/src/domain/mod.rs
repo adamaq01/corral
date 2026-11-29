@@ -83,7 +83,7 @@ pub use entry::{Attachment, Entry, EntryId, Owner, Shared, Target};
 pub use exposure::{Audience, Exposure, Exposures, Origin, Tunnel, TunnelPhase, TunnelRef};
 pub use handle::Handle;
 pub use home_file::{FileMode, HomeFile, HomeFiles, HomePath};
-pub use hostname::{Hostname, HostnameTemplates, TemplateInput, random_draw};
+pub use hostname::{Hostname, HostnamePreview, HostnameTemplates, TemplateInput, random_draw};
 pub use image_reference::ImageReference;
 pub use picture_url::PictureUrl;
 pub use quantity::{bytes, cpu_millis, format_bytes, format_cpu};

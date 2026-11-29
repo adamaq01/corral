@@ -1,5 +1,10 @@
 import { join } from 'node:path';
 import { expect, test as base, type Page } from '@playwright/test';
+import type {
+	HostnamePreview,
+	HostnamePreviewRequest,
+	HostnamePreviews
+} from '../src/lib/api/generated/index.js';
 
 export type Role = 'admin' | 'member';
 
@@ -21,6 +26,29 @@ export async function signIn(page: Page, { username, password }: Account) {
 	await page.getByLabel('Username').fill(username);
 	await page.getByLabel('Password').fill(password);
 	await page.getByRole('button', { name: 'Sign in' }).click();
+}
+
+/**
+ * Answers each template preview from `answers`, a hostname or a refusal per template, and keeps
+ * each request in the list it returns.
+ */
+export async function previewing(
+	page: Page,
+	answers: Record<string, string | { refusal: string }>
+): Promise<HostnamePreviewRequest[]> {
+	const asked: HostnamePreviewRequest[] = [];
+	await page.route('**/api/admin/public/preview', async (route) => {
+		const request: HostnamePreviewRequest = route.request().postDataJSON();
+		asked.push(request);
+		const previews = request.templates.map((template): HostnamePreview => {
+			const answer = answers[template];
+			return typeof answer === 'string'
+				? { template, hostname: answer, refusal: null }
+				: { template, hostname: null, refusal: answer.refusal };
+		});
+		await route.fulfill({ json: { previews } satisfies HostnamePreviews });
+	});
+	return asked;
 }
 
 /**

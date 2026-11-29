@@ -22,6 +22,9 @@
 		type PublicView,
 		type ReachView
 	} from '#lib/settings.js';
+	import type { PageProps } from './$types';
+
+	let { data }: PageProps = $props();
 
 	type View = { reach: ReachView; public: PublicView };
 
@@ -242,6 +245,7 @@
 				<HostnameTemplates
 					id="public-templates"
 					locked={exposing.templates.locked}
+					user={exposing.tunnelAvailable ? data.user.handle : undefined}
 					bind:templates={exposing.templates.value}
 				/>
 			</Card.Content>

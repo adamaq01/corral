@@ -6,9 +6,9 @@ use corral_core::app::{
     SandboxDetails, SandboxReach, SandboxView, SizePreset, Source, UserDefaults,
 };
 use corral_core::domain::{
-    Allocation, Audience, Exposure, Exposures, Handle, HostnameTemplates, ImageKey, Origin,
-    PictureUrl, Port, Repository, Resources, Role, SandboxName, SandboxStatus, SizeKey, SshKey,
-    SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes, format_cpu,
+    Allocation, Audience, Exposure, Exposures, Handle, HostnamePreview, HostnameTemplates,
+    ImageKey, Origin, PictureUrl, Port, Repository, Resources, Role, SandboxName, SandboxStatus,
+    SizeKey, SshKey, SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes, format_cpu,
 };
 use corral_core::ports::{EngineEvent, EventKind, Fact};
 use corral_core::{Error, Result};
@@ -675,6 +675,50 @@ impl TryFrom<HostnameTemplatesChange> for Option<HostnameTemplates> {
 
     fn try_from(change: HostnameTemplatesChange) -> Result<Self> {
         change.templates.map(HostnameTemplates::new).transpose()
+    }
+}
+
+/// Hostname templates to preview for a member, or with `null` for the admin asking.
+#[derive(Deserialize, TS)]
+pub(crate) struct HostnamePreviewRequest {
+    pub(crate) templates: Vec<String>,
+    pub(crate) user: Option<Handle>,
+}
+
+/// What each template gives on its own, in the order asked.
+#[derive(Serialize, TS)]
+#[ts(rename = "HostnamePreviews")]
+pub(crate) struct HostnamePreviewsDto {
+    previews: Vec<HostnamePreviewDto>,
+}
+
+/// The hostname a template gives, or the sentence that refuses it.
+#[derive(Serialize, TS)]
+#[ts(rename = "HostnamePreview")]
+pub(crate) struct HostnamePreviewDto {
+    template: String,
+    hostname: Option<String>,
+    refusal: Option<String>,
+}
+
+impl From<Vec<HostnamePreview>> for HostnamePreviewsDto {
+    fn from(previews: Vec<HostnamePreview>) -> Self {
+        Self {
+            previews: previews
+                .into_iter()
+                .map(|preview| {
+                    let (hostname, refusal) = match preview.hostname {
+                        Ok(hostname) => (Some(hostname.to_string()), None),
+                        Err(refusal) => (None, Some(refusal)),
+                    };
+                    HostnamePreviewDto {
+                        template: preview.template,
+                        hostname,
+                        refusal,
+                    }
+                })
+                .collect(),
+        }
     }
 }
 

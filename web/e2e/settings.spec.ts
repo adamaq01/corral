@@ -18,7 +18,7 @@ import type {
 	SharedEntry,
 	SizeSetting
 } from '../src/lib/api/generated/index.js';
-import { expect, session, test } from './fixtures';
+import { account, expect, previewing, session, test } from './fixtures';
 import { sshOutput } from './ssh';
 
 type Size = Omit<SizeSetting, 'source' | 'enabled'>;
@@ -502,6 +502,65 @@ test.describe('an admin', () => {
 		for (const action of ['Add template', 'Move template 1 up', 'Remove template 1']) {
 			await expect(templates.getByRole('button', { name: action })).toBeDisabled();
 		}
+	});
+
+	test('shows under each template the hostname it gives the admin, or the sentence refusing it', async ({
+		page
+	}) => {
+		const { username } = account('admin');
+		const refusal = 'template 2: unknown name "prot"';
+		await page.route('**/api/admin/settings/public', (route) =>
+			route.fulfill({ json: configuredPublic })
+		);
+		const asked = await previewing(page, {
+			[defaultTemplates[0]]: `${username}.corral.example`,
+			[defaultTemplates[1]]: `q4m8x2k7w9t3r6z1-${username}.corral.example`,
+			'{{ prot }}.{{ domain }}': { refusal }
+		});
+		await page.goto('/admin/settings/reach');
+		const templates = settingsCard(page, 'Public').getByRole('group', {
+			name: 'Hostname templates'
+		});
+		const second = templates.getByLabel('Template 2', { exact: true });
+
+		await expect(templates.getByRole('listitem')).toHaveText([
+			`→ ${username}.corral.example`,
+			`→ q4m8x2k7w9t3r6z1-${username}.corral.example`
+		]);
+		await expect(second).toHaveAccessibleDescription(`q4m8x2k7w9t3r6z1-${username}.corral.example`);
+		await second.fill('{{ prot }}');
+		await second.fill('{{ prot }}.{{ domain }}');
+		await expect(templates.getByRole('listitem')).toHaveText([
+			`→ ${username}.corral.example`,
+			refusal
+		]);
+		await expect(second).toHaveAccessibleDescription(refusal);
+		expect(asked).toEqual([
+			{ templates: defaultTemplates, user: username },
+			{ templates: [defaultTemplates[0], '{{ prot }}.{{ domain }}'], user: username }
+		]);
+	});
+
+	test('previews the templates through Corral, under its tunnel domain', async ({ page }) => {
+		const { username } = account('admin');
+		await page.goto('/admin/settings/reach');
+		const templates = settingsCard(page, 'Public').getByRole('group', {
+			name: 'Hostname templates'
+		});
+
+		await expect(templates.getByRole('listitem')).toHaveText([
+			`→ ${username}.corral.example`,
+			`→ q4m8x2k7w9t3r6z1-${username}.corral.example`
+		]);
+		await templates.getByRole('button', { name: 'Add template' }).click();
+		await page.keyboard.type('{{ hash(8, user, sandbox) }}.{{ domain }}');
+		await templates.getByLabel('Template 1', { exact: true }).fill('{{ prot }}.{{ domain }}');
+		await expect(templates.getByRole('listitem')).toHaveText([
+			'template 1: unknown name "prot"',
+			`→ q4m8x2k7w9t3r6z1-${username}.corral.example`,
+			'→ fc5b54f9.corral.example'
+		]);
+		await page.getByRole('button', { name: 'Reset' }).click();
 	});
 
 	test('refuses templates naming something unknown, with the sentence Corral answers', async ({

@@ -352,6 +352,65 @@ async fn the_admin_sets_public_settings_with_config_fields_locked() {
 }
 
 #[tokio::test]
+async fn the_admin_previews_the_hostname_each_template_gives_a_member_or_themselves() {
+    let corral = Corral::over(World::tunnelled());
+    let mut root = corral.signed_in("root", Role::Admin).await;
+    let mut adam = corral.member("adam").await;
+    let preview = "/api/admin/public/preview";
+    let templates = [
+        "{{ user }}.{{ domain }}",
+        "{{ random(16) }}-{{ user }}.{{ domain }}",
+        "{{ prot }}.{{ domain }}",
+    ];
+
+    let adams = ok(&root
+        .post(preview, json!({ "templates": templates, "user": "adam" }))
+        .await);
+    assert_eq!(
+        adams,
+        json!({ "previews": [
+            {
+                "template": templates[0],
+                "hostname": "adam.corral.example",
+                "refusal": null,
+            },
+            {
+                "template": templates[1],
+                "hostname": "q4m8x2k7w9t3r6z1-adam.corral.example",
+                "refusal": null,
+            },
+            {
+                "template": templates[2],
+                "hostname": null,
+                "refusal": "template 3: unknown name \"prot\"",
+            },
+        ] })
+    );
+    let own =
+        json!({ "templates": ["{{ sandbox }}-{{ port }}-{{ user }}.{{ domain }}"], "user": null });
+    assert_eq!(
+        ok(&root.post(preview, own.clone()).await)["previews"][0]["hostname"],
+        "main-8080-root.corral.example"
+    );
+    let nine = json!({ "templates": vec![templates[0]; 9], "user": null });
+    answered(
+        &root.post(preview, nine).await,
+        StatusCode::BAD_REQUEST,
+        "invalid: a hostname template list holds at most 8 templates",
+    );
+    let refused = adam.post(preview, own.clone()).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+
+    let untunnelled = Corral::over(World::new());
+    let mut root = untunnelled.signed_in("root", Role::Admin).await;
+    answered(
+        &root.post(preview, own).await,
+        StatusCode::CONFLICT,
+        "conflict: this Corral has no tunnel",
+    );
+}
+
+#[tokio::test]
 async fn the_admin_gives_a_member_their_own_hostname_templates() {
     let (corral, mut root) = Corral::exposing().await;
     let mut adam = corral.member("adam").await;

@@ -12,12 +12,15 @@
 		open = $bindable(),
 		user,
 		defaults,
+		previewed,
 		onsaved
 	}: {
 		open: boolean;
 		user: User;
 		/** The templates of the settings, which name the hostnames of everyone without their own. */
 		defaults: string[];
+		/** Each template shows the hostname it gives them, which a tunnel's domain needs. */
+		previewed: boolean;
 		onsaved: (user: User) => void;
 	} = $props();
 
@@ -80,5 +83,10 @@
 			</Field.Field>
 		</RadioGroup.Root>
 	</Field.Set>
-	<HostnameTemplates id="member-templates" bind:templates onedit={() => (choice = 'own')} />
+	<HostnameTemplates
+		id="member-templates"
+		user={previewed ? user.handle : undefined}
+		bind:templates
+		onedit={() => (choice = 'own')}
+	/>
 </FormDialog>

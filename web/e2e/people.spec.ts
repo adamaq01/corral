@@ -4,7 +4,7 @@ import type {
 	PublicSettings,
 	User
 } from '../src/lib/api/generated/index.js';
-import { expect, test } from './fixtures';
+import { expect, previewing, test } from './fixtures';
 
 test.describe('an admin', () => {
 	test.use({ role: 'admin' });
@@ -46,27 +46,8 @@ test.describe('an admin', () => {
 	});
 
 	test('gives a member their own hostname templates, then the defaults again', async ({ page }) => {
-		const defaults = ['{{ user }}.{{ domain }}', '{{ random(16) }}-{{ user }}.{{ domain }}'];
 		const own = '{{ sandbox }}-{{ user }}.{{ domain }}';
-		let kim: User = {
-			id: '5d1e2c3b-4a59-4f6e-8d7c-9b0a1f2e3d4c',
-			handle: 'kim',
-			email: 'kim@example.com',
-			picture: null,
-			role: 'member',
-			status: 'active',
-			createdAt: '2026-11-02T09:30:00Z',
-			provider: 'local',
-			subject: 'kim',
-			allowance: null,
-			hostnameTemplates: null
-		};
-		const settings: PublicSettings = {
-			tunnelAvailable: true,
-			enabled: { value: true, source: 'database' },
-			maxPerMember: { value: 4, source: 'database' },
-			templates: { value: defaults, source: 'database' }
-		};
+		let kim = member;
 		const sent: HostnameTemplatesChange[] = [];
 		await page.route('**/api/admin/users', (route) => route.fulfill({ json: [kim] }));
 		await page.route('**/auth/local/accounts', (route) => route.fulfill({ json: [] }));
@@ -114,4 +95,68 @@ test.describe('an admin', () => {
 
 		expect(sent).toEqual([{ templates: [own] }, { templates: null }]);
 	});
+
+	test('shows under each template the hostname it gives the member, or the sentence refusing it', async ({
+		page
+	}) => {
+		const refusal = 'template 1: unknown name "prot"';
+		await page.route('**/api/admin/users', (route) => route.fulfill({ json: [member] }));
+		await page.route('**/auth/local/accounts', (route) => route.fulfill({ json: [] }));
+		await page.route('**/api/admin/settings/public', (route) => route.fulfill({ json: settings }));
+		const asked = await previewing(page, {
+			[defaults[0]]: 'kim.corral.example',
+			[defaults[1]]: 'q4m8x2k7w9t3r6z1-kim.corral.example',
+			'{{ prot }}.{{ domain }}': { refusal }
+		});
+		await page.goto('/admin/people');
+		await page
+			.getByRole('table', { name: 'People' })
+			.getByRole('button', { name: 'Actions for kim' })
+			.click();
+		await page.getByRole('menuitem', { name: 'Hostname templates…' }).click();
+		const templates = page
+			.getByRole('dialog', { name: 'Hostname templates for kim' })
+			.getByRole('group', { name: 'Hostname templates' });
+		const first = templates.getByLabel('Template 1', { exact: true });
+
+		await expect(templates.getByRole('listitem')).toHaveText([
+			'→ kim.corral.example',
+			'→ q4m8x2k7w9t3r6z1-kim.corral.example'
+		]);
+		await expect(first).toHaveAccessibleDescription('kim.corral.example');
+		await first.fill('{{ prot }}');
+		await first.fill('{{ prot }}.{{ domain }}');
+		await expect(templates.getByRole('listitem')).toHaveText([
+			refusal,
+			'→ q4m8x2k7w9t3r6z1-kim.corral.example'
+		]);
+		await expect(first).toHaveAccessibleDescription(refusal);
+		expect(asked).toEqual([
+			{ templates: defaults, user: 'kim' },
+			{ templates: ['{{ prot }}.{{ domain }}', defaults[1]], user: 'kim' }
+		]);
+	});
 });
+
+const defaults = ['{{ user }}.{{ domain }}', '{{ random(16) }}-{{ user }}.{{ domain }}'];
+
+const member: User = {
+	id: '5d1e2c3b-4a59-4f6e-8d7c-9b0a1f2e3d4c',
+	handle: 'kim',
+	email: 'kim@example.com',
+	picture: null,
+	role: 'member',
+	status: 'active',
+	createdAt: '2026-11-02T09:30:00Z',
+	provider: 'local',
+	subject: 'kim',
+	allowance: null,
+	hostnameTemplates: null
+};
+
+const settings: PublicSettings = {
+	tunnelAvailable: true,
+	enabled: { value: true, source: 'database' },
+	maxPerMember: { value: 4, source: 'database' },
+	templates: { value: defaults, source: 'database' }
+};

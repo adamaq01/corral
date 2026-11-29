@@ -187,6 +187,21 @@ value: string | null, };
 export type Handle = string;
 
 /**
+ * The hostname a template gives, or the sentence that refuses it.
+ */
+export type HostnamePreview = { template: string, hostname: string | null, refusal: string | null, };
+
+/**
+ * Hostname templates to preview for a member, or with `null` for the admin asking.
+ */
+export type HostnamePreviewRequest = { templates: Array<string>, user: Handle | null, };
+
+/**
+ * What each template gives on its own, in the order asked.
+ */
+export type HostnamePreviews = { previews: Array<HostnamePreview>, };
+
+/**
  * A member's own hostname templates, or `null` for the settings'.
  */
 export type HostnameTemplatesChange = { templates: Array<string> | null, };
