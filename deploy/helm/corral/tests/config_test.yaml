@@ -246,6 +246,38 @@ tests:
           path: data["config.toml"]
           pattern: 'cf-api-token'
 
+  - it: leaves public reach to Settings when the values set none of it
+    asserts:
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: '\[public\]'
+
+  - it: locks the public settings the values set, off included, with the templates as written
+    set:
+      public:
+        enabled: false
+        maxPerMember: 2
+        templates: ["{{ sandbox }}-{{ user }}.{{ domain }}", "{{ hash(8, user, sandbox, port) }}.{{ domain }}"]
+        privatePool: 100.64.0.0/16
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[public\]\s+enabled = false\s+max_per_member = 2\s+private_pool = "100\.64\.0\.0/16"\s+templates = \["\{\{ sandbox \}\}-\{\{ user \}\}\.\{\{ domain \}\}", "\{\{ hash\(8, user, sandbox, port\) \}\}\.\{\{ domain \}\}"\]\n'
+
+  - it: gives the connector beside each sandbox requests of 50m and 64Mi and a 256Mi limit
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[engine\.connector_resources\.limits\]\s+memory = "256Mi"\s+\[engine\.connector_resources\.requests\]\s+cpu = "50m"\s+memory = "64Mi"\n'
+
+  - it: keeps the connector's other requests and limits when the values change one
+    set:
+      sandboxes.connectorResources.limits.memory: 512Mi
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[engine\.connector_resources\.limits\]\s+memory = "512Mi"\s+\[engine\.connector_resources\.requests\]\s+cpu = "50m"\s+memory = "64Mi"\n'
+
   - it: runs the gate on its port with the host key it mounts, asking Corral at the internal Service
     asserts:
       - matchRegex:

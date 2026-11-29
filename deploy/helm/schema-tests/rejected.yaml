@@ -269,3 +269,21 @@ tunnel:
 tunnel:
   ngrok:
     enabled: true
+---
+# expect: at '/tunnel/cloudflare/enabled': value must be true
+public:
+  enabled: true
+---
+# expect: at '/public/privatePool': '100.64.0.0' does not match pattern
+public:
+  privatePool: 100.64.0.0
+---
+# expect: at '/public/templates': minItems: got 0, want 1
+public:
+  templates: []
+---
+# expect: at '/sandboxes/connectorResources/limits/memory': '256MB' does not match pattern
+sandboxes:
+  connectorResources:
+    limits:
+      memory: 256MB

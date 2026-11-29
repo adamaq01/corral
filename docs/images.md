@@ -190,7 +190,9 @@ that started before public reach was turned on says **Restart to apply** until i
 connector is a container of its own from the overlay image, in the sandbox's network namespace.
 It runs `/bin/tini -- /bin/corral connector` as root with `NET_ADMIN` as its one capability, and
 has the sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-only at
-`/etc/corral/sandbox.json`. Nothing of it runs in the sandbox.
+`/etc/corral/sandbox.json`. Nothing of it runs in the sandbox. The **Public reach** sections of
+[the chart's README](../deploy/helm/corral/README.md#public-reach) and
+[the Compose README](../deploy/compose/README.md#public-reach) say how to turn public reach on.
 
 - Docker: the container `corral-<id>-connector`, which gets the file before each start. It starts
   after the sandbox's container, sleeps with it and is removed with it. Its resources are
@@ -199,7 +201,8 @@ has the sandbox's own token file of that start, `~/.config/corral/sandbox.json`,
 - Kubernetes: the container `connector` in the sandbox's pod, which reads the file from the
   sandbox's home files Secret, `<id>-home`. Its resources are `connector_resources` under
   `[engine]`, by default `requests = { cpu = "50m", memory = "64Mi" }` and
-  `limits = { memory = "256Mi" }`. Inspection shows its state as **Connector**.
+  `limits = { memory = "256Mi" }`, which the chart sets from `sandboxes.connectorResources`.
+  Inspection shows its state as **Connector**.
 
 `corral connector` asks Corral for the sandbox's tunnel with that token, every 15 seconds while
 there is none and every 60 seconds while there is one. While there is one, it runs

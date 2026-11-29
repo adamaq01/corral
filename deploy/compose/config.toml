@@ -18,6 +18,21 @@ public_host = "corral.example.lan"
 # kind = "docker"
 # host_address = "192.168.1.10"
 
+# What the connector beside each sandbox requests and may use once public reach is on, outside
+# the sandbox's size. It needs the [engine] section above, with its kind.
+# [engine.connector]
+# cpu_request = "50m"
+# memory_request = "64Mi"
+# memory_limit = "256Mi"
+
+# Public reach exposes sandboxes' ports outside the home network. Each field set here is locked
+# in the web UI's Settings; one left out is set there. enabled = true needs [tunnel].
+# [public]
+# enabled = true
+# max_per_member = 4
+# templates = ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"]
+# private_pool = "100.64.0.0/16"
+
 # Public reach goes through one Cloudflare Tunnel per sandbox that exposes a port, with its
 # public hostnames under domain, the zone's domain. Set the API token in .env as the variable
 # api_token_env names.

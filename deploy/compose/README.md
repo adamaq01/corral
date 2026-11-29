@@ -193,9 +193,15 @@ it. [docs/images.md](../../docs/images.md) has what each start does.
 
 The `corral` command acts on the sandbox it runs in:
 
-- `corral status` shows the sandbox, its state and its reach.
-- `corral reach` shows the sandbox's address on the home network and its ports, or `No reach`.
-  An interactive login prints the same line when the sandbox has reach.
+- `corral status` shows the sandbox, its state, its reach and the ports it exposes.
+- `corral reach` shows the sandbox's address on the home network and its ports, then each port it
+  exposes, or `No reach` when it has neither. An interactive login prints the same lines when
+  there are any.
+- `corral expose <port>` exposes a port at a public hostname that only you may open, and prints
+  the hostname. `--anyone` lets anyone open it, `--https` says the port serves HTTPS, with
+  `--insecure` when its certificate is self-signed, and `--private` exposes the port at the
+  sandbox's private address instead. A port is TCP unless it says `/udp`, such as `53/udp`.
+  `corral unexpose <port>` unexposes it. [Public reach](#public-reach) has what each needs.
 - `corral restart` restarts it, and `corral sleep` puts it to sleep. Corral accepts the request
   and does it next, so the session that asked ends as the sandbox restarts or goes to sleep.
 - `corral delete --confirm <sandbox>` puts the sandbox to sleep at once and deletes it, with its
@@ -234,6 +240,78 @@ The `[identity.oidc.opkssh]` section lets people who signed in that way reach SS
 `opkssh login` instead of a registered key; [docs/opkssh.md](../../docs/opkssh.md) has what the
 issuer's `opkssh` client needs and what users install. For an issuer behind a private CA, mount
 the CA into the `corral` container and point `SSL_CERT_FILE` at it.
+
+## Public reach
+
+Public reach exposes a sandbox's ports outside the home network through a Cloudflare Tunnel of
+the sandbox's own. The sandbox's member exposes each port from its **Reach** card or with
+`corral expose` inside it. An HTTP or HTTPS port goes at a public hostname, such as
+`https://bob.example.com`, which Cloudflare Access lets only the member open unless the member
+chooses **Anyone**. Any TCP or UDP port goes at the sandbox's private address, such as
+`100.64.0.1:5432`, which devices enrolled in your Zero Trust organization reach through WARP,
+the Cloudflare One client.
+
+Once public reach is on, a container `corral-<sandbox id>-connector` runs beside each sandbox,
+in its network, and runs `cloudflared` for the sandbox's tunnel. A sandbox started before public
+reach was turned on gets it at its next start. Its requests and limits are outside the
+sandbox's size. `[engine.connector]` sets them, and needs `kind` in `[engine]`, as here with the
+defaults:
+
+```toml
+[engine]
+kind = "docker"
+
+[engine.connector]
+cpu_request = "50m"
+memory_request = "64Mi"
+memory_limit = "256Mi"
+```
+
+Corral needs a custom Cloudflare API token with **Account** > **Cloudflare Tunnel** > **Edit**,
+**Account** > **Access: Apps and Policies** > **Edit** and **Zone** > **DNS** > **Edit**, limited
+to your account and the zone that the public hostnames are under. Put the token in `.env` as
+`CORRAL_CLOUDFLARE_API_TOKEN`. Put the account ID and the zone ID, both on the zone's
+**Overview** page, and the zone's domain in `config.toml`:
+
+```toml
+[tunnel]
+kind = "cloudflare"
+api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
+account_id = "0123456789abcdef0123456789abcdef"
+zone_id = "fedcba9876543210fedcba9876543210"
+domain = "example.com"
+
+[public]
+enabled = true
+private_pool = "100.64.0.0/16"
+```
+
+`[public]` also takes `max_per_member` (4 by default) and `templates`. Each field it sets is
+locked in Settings, and one it leaves out is set there, under **Reach** > **Public**. Corral
+refuses `[public]` with `enabled = true` when there is no `[tunnel]`.
+
+For each sandbox that exposes a port, Corral makes a tunnel named `corral-<sandbox id>`. Each
+public hostname gets a proxied DNS record to it, and an **Only me** hostname also gets an Access
+application that allows the email address on the member's account. A sandbox with a private
+port gets a route of its private address to its tunnel. Unexposing a port deletes what Corral
+made for it, unexposing the last one deletes the tunnel too, and deleting the sandbox deletes
+all of it. Sleep and wake make no call to Cloudflare.
+
+Public hostnames come from Jinja templates that use `user`, `sandbox`, `port`, `domain`,
+`random(n)` and `hash(n, ...)`, tried first to last. The defaults are
+`{{ user }}.{{ domain }}`, then `{{ random(16) }}-{{ user }}.{{ domain }}`. The admin gives a
+member a list of their own in **People**, such as `{{ sandbox }}-{{ user }}.{{ domain }}`, then
+`{{ port }}-{{ sandbox }}-{{ user }}.{{ domain }}`. A hostname deeper than one level under the
+zone needs Cloudflare's Advanced Certificate Manager.
+
+A private address answers on every port its sandbox listens on, and every enrolled device
+reaches it until Gateway policies say otherwise. The private network needs a one-time Zero Trust
+setup: VoidAuth or another identity provider for Access and WARP, Gateway's proxy for TCP and
+UDP, the pool sent through WARP in split tunnels, device enrollment for the members, and a
+Gateway policy that blocks the pool, with an allow for each member. Each member then installs
+WARP, logs in with your team name, and connects to `<address>:<port>`. The chart's
+[Public reach](../helm/corral/README.md#public-reach) has each step, what Corral makes at
+Cloudflare in full, and what each template function gives.
 
 ## Security
 
@@ -345,7 +423,4 @@ configuration; `crates/corral-server/config.example.toml` shows a Kubernetes ins
   `<path_prefix>/<user id>/<value id>`. The token needs `create`, `read`, `update`, `delete` and
   `list` on the prefix's data and metadata paths. The adapter speaks the Vault KV v2 API, which
   HashiCorp Vault and OpenBao both serve.
-- Cloudflare Tunnel: add a `[tunnel]` section with `kind = "cloudflare"`, `account_id`, `zone_id`,
-  the zone's `domain` and `api_token_env`, and set that variable in `.env` to a Cloudflare API
-  token, as the commented block in `config.toml` shows. Public reach goes through it, and
-  `[public]` with `enabled = true` is refused without it.
+- Cloudflare Tunnel: public reach goes through it, as [Public reach](#public-reach) sets up.
