@@ -60,8 +60,8 @@ ARG CLOUDFLARED_VERSION=2026.11.2
 ARG CLOUDFLARED_SHA256_AMD64=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
 ARG CLOUDFLARED_SHA256_ARM64=04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281
 ARG P=/opt/corral
-RUN apk add --no-cache bash build-base linux-headers curl perl busybox-static tini-static \
-      openssl-dev openssl-libs-static ncurses-dev ncurses-static
+RUN apk add --no-cache bash build-base linux-headers ca-certificates curl perl busybox-static \
+      tini-static openssl-dev openssl-libs-static ncurses-dev ncurses-static
 # sudo's libtool needs a POSIX shell with `+=`, which busybox's lacks.
 ENV CONFIG_SHELL=/bin/bash
 WORKDIR /src
@@ -154,5 +154,7 @@ COPY images/overlay/skel/ /out/opt/corral/etc/skel/
 
 FROM scratch
 COPY --from=build /out/opt/corral/ /
+# cloudflared verifies an HTTPS origin against the system pool, which Go reads from this file.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # Only the connector runs this image as a container; sandboxes mount it and never see this.
-ENV PATH=/bin:/libexec
+ENV PATH=/bin:/libexec SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt

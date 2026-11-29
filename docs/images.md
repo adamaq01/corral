@@ -207,8 +207,10 @@ sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-on
 `corral connector` asks Corral for the sandbox's tunnel with that token, every 15 seconds while
 there is none and every 60 seconds while there is one. While there is one, it runs
 `cloudflared tunnel --no-autoupdate run` with the tunnel's token in its `TUNNEL_TOKEN` variable,
-never on its command line, its output on the connector's standard error. `cloudflared` serves its
-metrics on `localhost:20241`, in the network the connector shares with the sandbox. When
+never on its command line, its output on the connector's standard error. `cloudflared` verifies
+an HTTPS origin's certificate with the overlay's CA bundle, `/etc/ssl/certs/ca-certificates.crt`,
+which the connector names in `SSL_CERT_FILE`. Its metrics are on `localhost:20241`, in the network
+the connector shares with the sandbox. When
 `cloudflared` ends, the connector runs it again 5 seconds later, and at once when the token or
 the tunnel's ingress changes. `cloudflared` reaches a private port at the sandbox's private
 address, which the engine gives: the sandbox container's own address on Docker, and the cluster

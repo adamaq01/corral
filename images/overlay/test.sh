@@ -514,6 +514,10 @@ check_connector() {
   base=connector
   check "the overlay's cloudflared is the pinned release" "cloudflared version 2026.11.2" \
     "$(docker run --rm --entrypoint /libexec/cloudflared "$overlay" --version | cut -d' ' -f1-3)"
+  check "the connector reads the CA bundle cloudflared verifies an HTTPS origin with" \
+    "/etc/ssl/certs/ca-certificates.crt -----BEGIN CERTIFICATE-----" \
+    "$(docker run --rm --cap-drop ALL --entrypoint /bin/busybox "$overlay" sh -c \
+      'test -s "$SSL_CERT_FILE" && echo "$SSL_CERT_FILE $(/bin/busybox head -c 27 "$SSL_CERT_FILE")"')"
 
   local dir=$work/connector
   mkdir -p "$dir/sandbox" "$dir/connector/etc/corral" "$dir/connector/libexec"
