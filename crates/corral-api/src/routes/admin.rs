@@ -30,7 +30,8 @@ pub(crate) fn routes() -> Router<AppState> {
             get(sandbox).delete(delete_sandbox),
         )
         .route("/api/admin/sandboxes/{handle}/{name}/wake", post(wake))
-        .route("/api/admin/sandboxes/{handle}/{name}/stop", post(stop))
+        .route("/api/admin/sandboxes/{handle}/{name}/sleep", post(sleep))
+        .route("/api/admin/sandboxes/{handle}/{name}/stop", post(sleep))
         .route(
             "/api/admin/sandboxes/{handle}/{name}/restart",
             post(restart),
@@ -154,7 +155,7 @@ async fn wake(
     Ok(Json(OwnedSandbox::new(view, &state.ssh)))
 }
 
-async fn stop(
+async fn sleep(
     CurrentAdmin(admin): CurrentAdmin,
     State(state): State<AppState>,
     PathParam((handle, name)): PathParam<(Handle, SandboxName)>,

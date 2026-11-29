@@ -8,7 +8,7 @@ export const sandboxes = {
 	get: (name: string) => api.get<Sandbox>(path(name)),
 	create: (request: CreateSandbox) => api.post<Sandbox>('/api/sandboxes', request),
 	wake: (name: string) => api.post<Wake>(`${path(name)}/wake`),
-	stop: (name: string) => api.post(`${path(name)}/stop`),
+	sleep: (name: string) => api.post(`${path(name)}/sleep`),
 	restart: (name: string) => api.post(`${path(name)}/restart`),
 	makeDefault: (name: string) => api.post(`${path(name)}/default`),
 	/** Cancels a deletion `corral delete` scheduled; the sandbox stays asleep. */

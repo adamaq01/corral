@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Docker Compose install end to end: tests/e2e/compose.sh [smoke|all], or CORRAL_E2E_PART.
-# smoke, the default, checks the stack comes up, sign-in, SSH, refusals, the setup,
+# smoke, the default, checks the stack comes up, sign-in, SSH, refusals, reach, the setup,
 # corral-new, persistence across restarts and deletion. all adds, in the same stack, Herdr, the
 # installer on a terminal, the corral command inside a sandbox, a gate restart that leaves every
 # sandbox as it was, and a slow wake.
@@ -88,6 +88,7 @@ http_port=$(corral_port 0)
 ssh_port=$(corral_port 1)
 forward_port=$(corral_port 2)
 sandbox_api_port=$(corral_port 3)
+reach_port=$(corral_port 4)
 base=http://127.0.0.1:$http_port
 work=$(mktemp -d "${TMPDIR:-/tmp}/corral-e2e.XXXXXX")
 log=$work/run.log
@@ -117,6 +118,7 @@ public_port = $ssh_port
 kind = "docker"
 network = "$sandbox_network"
 overlay_image = "$overlay_image"
+host_address = "127.0.0.1"
 
 [limits]
 max_sandboxes_per_member = 2
@@ -341,6 +343,25 @@ wait "$forward" 2>/dev/null || true
 expect "ssh -L" forwarded "$body"
 ok "ssh -L $forward_port:127.0.0.1:8000 reaches a server inside the sandbox"
 
+api adam PUT api/admin/settings/reach '{"enabled":true}' >/dev/null
+asked=$(jq -cn --argjson n "$reach_port" '{ports: [{number: $n, protocol: "tcp"}]}')
+expect "main's reach once asked for" "true true" \
+  "$(api adam PUT api/sandboxes/main/reach "$asked" | jq -r '.reach | "\(.stale) \(.pending)"')"
+api adam POST api/sandboxes/main/restart >/dev/null
+expect "main's reach after a restart" "127.0.0.1 $reach_port/tcp false" \
+  "$(api adam GET api/sandboxes/main \
+    | jq -r '.reach | "\(.address) \(.ports | map("\(.number)/\(.protocol)") | join(" ")) \(.stale)"')"
+as adam main.adam "nohup node -e 'require(\"http\").createServer((q, r) => r.end(\"reached\")).listen($reach_port, \"0.0.0.0\")' </dev/null >/dev/null 2>&1 &"
+body=
+for _ in $(seq 50); do
+  body=$(curl -s -m 5 "http://127.0.0.1:$reach_port/") && break
+  sleep 0.2
+done
+expect "curl on main's address" reached "$body"
+# Offered, reach is a step of the installer, which the installer check below does not take.
+api adam PUT api/admin/settings/reach '{}' >/dev/null
+ok "main asked for $reach_port/tcp through the API, and after a restart the host reaches a server in it at 127.0.0.1:$reach_port, the address Corral gives"
+
 corral_ip=$(docker inspect --format \
   "{{(index .NetworkSettings.Networks \"${project}_corral\").IPAddress}}" "$project-corral-1")
 codes=
@@ -351,9 +372,9 @@ for url in http://corral:8081/healthz "http://$corral_ip:8081/healthz" "http://$
 done
 ok "from the sandbox, Corral is unreachable by name and at $corral_ip (curl exits:$codes)"
 
-api adam POST api/sandboxes/main/stop >/dev/null
-expect "container after stop" exited "$(docker inspect --format '{{.State.Status}}' "$adam_container")"
-expect "state after stop" sleeping "$(api adam GET api/sandboxes/main | jq -r .state)"
+api adam POST api/sandboxes/main/sleep >/dev/null
+expect "container after sleep" exited "$(docker inspect --format '{{.State.Status}}' "$adam_container")"
+expect "state after sleep" sleeping "$(api adam GET api/sandboxes/main | jq -r .state)"
 token="e2e-$(head -c 12 /dev/urandom | base64 | tr -d '/+=')"
 entry() {
   jq -cn --arg kind "$1" --arg target "$2" --argjson secret "$3" --argjson template "$4" \
@@ -543,7 +564,7 @@ if [[ "$part" == all ]]; then
   login adam "$admin_password"
   # Starved of CPU, main cannot wake within the deadline; the gate waits on, counting the seconds on
   # a terminal.
-  api adam POST api/sandboxes/main/stop >/dev/null
+  api adam POST api/sandboxes/main/sleep >/dev/null
   cpus=$(docker inspect --format '{{.HostConfig.NanoCpus}}' "$adam_container")
   # Throttled while stopped: the sandbox is ready within milliseconds of starting, before a limit set
   # once it runs would bite.
@@ -586,7 +607,7 @@ if [[ "$part" == all ]]; then
   connects "once added"
   ok "created sandbox herdr, and Herdr holds a line to it"
 
-  api adam POST api/sandboxes/herdr/stop >/dev/null
+  api adam POST api/sandboxes/herdr/sleep >/dev/null
   expect "herdr once put to sleep under a Herdr line" exited "$(state)"
   sleep 20
   expect "herdr 20 s after it went to sleep under a Herdr line" exited "$(state)"
@@ -603,7 +624,7 @@ if [[ "$part" == all ]]; then
   ok "hc run --on herdr woke herdr through the same line and runs there"
 
   hc_local kill herdr/woke >>"$log" 2>&1 || true
-  api adam POST api/sandboxes/herdr/stop >/dev/null
+  api adam POST api/sandboxes/herdr/sleep >/dev/null
   docker compose restart gate >>"$log" 2>&1
   docker compose up -d --wait >>"$log" 2>&1
   connects "after the gate restarted"

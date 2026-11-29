@@ -17,7 +17,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/sandboxes", get(list).post(create))
         .route("/api/sandboxes/{name}", get(show).delete(remove))
         .route("/api/sandboxes/{name}/wake", post(wake))
-        .route("/api/sandboxes/{name}/stop", post(stop))
+        .route("/api/sandboxes/{name}/sleep", post(sleep))
+        .route("/api/sandboxes/{name}/stop", post(sleep))
         .route("/api/sandboxes/{name}/restart", post(restart))
         .route("/api/sandboxes/{name}/default", post(make_default))
         .route("/api/sandboxes/{name}/deletion", delete(cancel_deletion))
@@ -78,7 +79,7 @@ async fn wake(
     }))
 }
 
-async fn stop(
+async fn sleep(
     CurrentUser(user): CurrentUser,
     State(state): State<AppState>,
     PathParam(name): PathParam<SandboxName>,

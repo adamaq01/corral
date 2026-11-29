@@ -404,7 +404,7 @@ async fn an_admin_wakes_a_sleeping_sandbox() {
     let mut root = corral.signed_in("root", Role::Admin).await;
     let mut eve = corral.signed_in("eve", Role::Member).await;
     eve.post("/api/sandboxes", json!({ "name": "main" })).await;
-    eve.post("/api/sandboxes/main/stop", json!({})).await;
+    eve.post("/api/sandboxes/main/sleep", json!({})).await;
     assert_eq!(
         eve.get("/api/sandboxes/main").await.json()["state"],
         "sleeping"
@@ -447,7 +447,7 @@ async fn admins_act_on_anyones_sandbox_and_members_cannot() {
     };
 
     let stopped = root
-        .post("/api/admin/sandboxes/eve/main/stop", json!({}))
+        .post("/api/admin/sandboxes/eve/main/sleep", json!({}))
         .await;
     assert_eq!(stopped.status, StatusCode::NO_CONTENT, "{}", stopped.text());
     assert!(
@@ -473,14 +473,14 @@ async fn admins_act_on_anyones_sandbox_and_members_cannot() {
     );
 
     for missing in [
-        "/api/admin/sandboxes/nobody/main/stop",
-        "/api/admin/sandboxes/eve/spare/stop",
+        "/api/admin/sandboxes/nobody/main/sleep",
+        "/api/admin/sandboxes/eve/spare/sleep",
     ] {
         let reply = root.post(missing, json!({})).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{missing}");
     }
     let member = eve
-        .post("/api/admin/sandboxes/ada/main/stop", json!({}))
+        .post("/api/admin/sandboxes/ada/main/sleep", json!({}))
         .await;
     assert_eq!(member.status, StatusCode::FORBIDDEN);
     let member = eve

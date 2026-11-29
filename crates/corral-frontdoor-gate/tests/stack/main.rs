@@ -82,7 +82,7 @@ async fn a_gate_restart_leaves_every_sandbox_in_the_state_it_was() {
         .await;
     let asleep = json!({ "name": "asleep" });
     api.call(Method::POST, "/api/sandboxes", Some(asleep)).await;
-    api.call(Method::POST, "/api/sandboxes/asleep/stop", None)
+    api.call(Method::POST, "/api/sandboxes/asleep/sleep", None)
         .await;
     let before = api.states().await;
     assert_eq!(before, ["running", "sleeping"]);

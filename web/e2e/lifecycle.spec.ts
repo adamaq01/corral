@@ -54,7 +54,7 @@ test('the sandbox page and the list keep up with a power action while it runs an
 				'A sandbox runs until you put it to sleep or delete it; connecting wakes a sleeping one.'
 			)
 		).toBeVisible();
-		const release = await holdAnswers(page, '/api/sandboxes/main/stop');
+		const release = await holdAnswers(page, '/api/sandboxes/main/sleep');
 		await page.getByRole('button', { name: 'Sleep' }).click();
 		await expect(page.getByRole('button', { name: 'Going to sleep…' })).toBeVisible();
 		await expect(page.getByRole('button', { name: 'Delete sandbox' })).toBeDisabled();

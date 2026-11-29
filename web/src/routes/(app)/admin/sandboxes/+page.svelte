@@ -77,10 +77,10 @@
 			run: admin.wakeSandbox,
 			done: (fullName) => `Woke ${fullName}`
 		},
-		stop: {
+		sleep: {
 			label: 'Sleep',
 			pending: 'Going to sleep…',
-			run: admin.stopSandbox,
+			run: admin.sleepSandbox,
 			done: (fullName) => `Put ${fullName} to sleep`
 		},
 		restart: {

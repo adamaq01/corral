@@ -210,7 +210,7 @@ address.
 
 The web UI runs on a JSON API at the same address (`/api` and `/auth`), which scripts can call
 too. Every `POST` and `PUT` there needs `Content-Type: application/json`, including the ones
-without a body, such as `POST /api/sandboxes/main/stop`.
+without a body, such as `POST /api/sandboxes/main/sleep`.
 
 ## Single sign-on and opkssh
 

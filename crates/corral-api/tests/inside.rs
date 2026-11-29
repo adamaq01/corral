@@ -184,7 +184,7 @@ async fn only_a_running_sandboxs_current_token_gets_in() {
         "a token is not a session"
     );
 
-    adam.call("POST", "/api/sandboxes/main/stop", None).await;
+    adam.call("POST", "/api/sandboxes/main/sleep", None).await;
     let stopped = corral.inside("GET", "/api/sandbox", Some(&token)).await;
     assert_eq!(stopped.status, StatusCode::UNAUTHORIZED);
     adam.call("POST", "/api/sandboxes/main/wake", None).await;

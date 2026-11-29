@@ -301,7 +301,7 @@ if [[ -z "${CORRAL_E2E_SKIP_NETWORK_POLICY:-}" ]]; then
   ok "the NetworkPolicy keeps the sandbox off Corral's internal port (curl exit $code)"
 fi
 
-api POST api/sandboxes/main/stop >/dev/null
+api POST api/sandboxes/main/sleep >/dev/null
 expect "main's state once put to sleep" sleeping "$(api GET api/sandboxes/main | jq -r .state)"
 kubectl --namespace "$sandboxes" wait --for=delete "pod/$sandbox_id" --timeout=60s >>"$log"
 ok "main, put to sleep through the API, sleeps without its pod"

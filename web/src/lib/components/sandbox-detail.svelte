@@ -55,7 +55,7 @@
 
 	const powers: Record<Power, { label: string; pending: string; icon: typeof PowerIcon }> = {
 		wake: { label: 'Wake', pending: 'Waking…', icon: PowerIcon },
-		stop: { label: 'Sleep', pending: 'Going to sleep…', icon: MoonIcon },
+		sleep: { label: 'Sleep', pending: 'Going to sleep…', icon: MoonIcon },
 		restart: { label: 'Restart', pending: 'Restarting…', icon: RotateCwIcon }
 	};
 
@@ -265,7 +265,7 @@
 		{/if}
 
 		{#if presentation.manageable && !current.deleteAt}
-			{@const available = changed ? (['restart', 'stop'] as const) : presentation.powers}
+			{@const available = changed ? (['restart', 'sleep'] as const) : presentation.powers}
 			<div class="grid gap-3">
 				<div class="flex flex-wrap gap-2">
 					{#each available as action, index (action)}

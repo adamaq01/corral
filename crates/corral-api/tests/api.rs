@@ -507,6 +507,7 @@ const API_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/sandboxes/main"),
     ("DELETE", "/api/sandboxes/main"),
     ("POST", "/api/sandboxes/main/wake"),
+    ("POST", "/api/sandboxes/main/sleep"),
     ("POST", "/api/sandboxes/main/stop"),
     ("POST", "/api/sandboxes/main/restart"),
     ("POST", "/api/sandboxes/main/default"),
@@ -569,6 +570,7 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
     ("GET", "/api/admin/sandboxes", None),
     ("GET", "/api/admin/sandboxes/adam/main", None),
     ("DELETE", "/api/admin/sandboxes/adam/main", None),
+    ("POST", "/api/admin/sandboxes/adam/main/sleep", None),
     ("POST", "/api/admin/sandboxes/adam/main/stop", None),
     ("POST", "/api/admin/sandboxes/adam/main/restart", None),
     ("POST", "/api/admin/sandboxes/adam/main/wake", None),
@@ -923,12 +925,16 @@ async fn sandbox_actions_reach_the_engine() {
     for name in ["main", "spare"] {
         adam.post("/api/sandboxes", json!({ "name": name })).await;
     }
-    let stop = adam.call("POST", "/api/sandboxes/main/stop", None).await;
-    assert_eq!(stop.status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        adam.get("/api/sandboxes/main").await.json()["state"],
-        "sleeping"
-    );
+    for (name, action) in [("main", "sleep"), ("spare", "stop")] {
+        let path = format!("/api/sandboxes/{name}/{action}");
+        let sleep = adam.call("POST", &path, None).await;
+        assert_eq!(sleep.status, StatusCode::NO_CONTENT, "{path}");
+        assert_eq!(
+            adam.get(&format!("/api/sandboxes/{name}")).await.json()["state"],
+            "sleeping",
+            "{path}"
+        );
+    }
 
     corral.world.engine.set_waking(true);
     let waking = adam.call("POST", "/api/sandboxes/main/wake", None).await;
@@ -1586,7 +1592,7 @@ async fn admins_see_what_runs_any_sandbox() {
     let at = events[0]["at"].as_str().unwrap();
     assert!(DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
 
-    adam.post("/api/sandboxes/main/stop", json!({})).await;
+    adam.post("/api/sandboxes/main/sleep", json!({})).await;
     let asleep = root.get("/api/admin/sandboxes/adam/main").await.json();
     assert_eq!(asleep["sandbox"]["state"], "sleeping");
     assert_eq!(asleep["facts"][1], json!({ "label": "Pod", "value": null }));
@@ -1888,8 +1894,8 @@ async fn post_and_put_accept_only_json() {
     adam.post("/api/sandboxes", json!({ "name": "main" })).await;
 
     for (method, uri, content_type) in [
-        ("POST", "/api/sandboxes/main/stop", None),
-        ("POST", "/api/sandboxes/main/stop", Some("text/plain")),
+        ("POST", "/api/sandboxes/main/sleep", None),
+        ("POST", "/api/sandboxes/main/sleep", Some("text/plain")),
         (
             "POST",
             "/auth/logout",
@@ -1917,7 +1923,7 @@ async fn post_and_put_accept_only_json() {
     assert_eq!(adam.get("/api/me").await.status, StatusCode::OK);
     let charset = adam
         .send(
-            Request::post("/api/sandboxes/main/stop")
+            Request::post("/api/sandboxes/main/sleep")
                 .header(header::CONTENT_TYPE, "Application/JSON; charset=utf-8")
                 .body(Body::empty())
                 .unwrap(),

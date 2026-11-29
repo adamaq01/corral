@@ -6,11 +6,11 @@ corral acts on the Corral sandbox it runs in.
 Usage:
   corral status                   Show this sandbox and its state
   corral reach                    Show this sandbox's address on the home network and its ports
-  corral restart                 Restart this sandbox, which ends this session
+  corral restart                  Restart this sandbox, which ends this session
   corral sleep                    Put this sandbox to sleep, which ends this session; connecting
                                   again wakes it
   corral delete --confirm <name>  Put this sandbox to sleep now and delete it with its home
-                                  after a grace period, if your profile allows it
+                                  after a grace period, once you turn it on in your Account
   corral help                     Show this help";
 
 #[derive(Debug, PartialEq, Eq)]
