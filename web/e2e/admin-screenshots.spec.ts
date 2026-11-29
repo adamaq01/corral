@@ -7,6 +7,7 @@ import type {
 	LocalAccount,
 	OwnedSandbox,
 	Provider,
+	PublicSettings,
 	ReachSettings,
 	RegistriesSettings,
 	SandboxDetails,
@@ -23,7 +24,11 @@ const users: User[] = [
 	user('ada', 'admin', 'active', 'ada@example.com', 40, 'local'),
 	{
 		...user('bob', 'member', 'active', 'bob.the.builder@example.com', 31, 'local'),
-		allowance: { maxSandboxes: 8 }
+		allowance: { maxSandboxes: 8 },
+		hostnameTemplates: [
+			'{{ sandbox }}-{{ user }}.{{ domain }}',
+			'{{ hash(12, user, sandbox, port) }}.{{ domain }}'
+		]
 	},
 	user('grace-hopper', 'member', 'disabled', null, 12, 'sso'),
 	user('linus', 'member', 'deleting', 'linus@example.com', 3, 'sso')
@@ -53,6 +58,21 @@ const providers: Provider[] = [
 		opkssh: null
 	}
 ];
+
+const publicSettings: PublicSettings = {
+	tunnelAvailable: true,
+	enabled: { value: true, source: 'config' },
+	maxPerMember: { value: 4, source: 'database' },
+	templates: {
+		value: [
+			'{{ user }}.{{ domain }}',
+			'{{ random(16) }}-{{ user }}.{{ domain }}',
+			'{{ hash(16, user, sandbox) }}.{{ domain }}'
+		],
+		source: 'database'
+	},
+	privatePool: { value: '100.64.0.0/16', source: 'config' }
+};
 
 const limits: LimitsSettings = {
 	maxSandboxesPerMember: { value: 5, source: 'database' },
@@ -367,6 +387,7 @@ inEveryView((look) => {
 		await answer(page, '/api/admin/users', users);
 		await answer(page, '/auth/local/accounts', accounts);
 		await answer(page, '/api/admin/settings/limits', limits);
+		await answer(page, '/api/admin/settings/public', publicSettings);
 		await page.goto('/admin/people');
 		const people = page.getByRole('table', { name: 'People' });
 		await expect(people.getByRole('row', { name: /carol/ })).toContainText('Not signed in yet');
@@ -394,6 +415,13 @@ inEveryView((look) => {
 
 		await page.keyboard.press('Escape');
 		await page.getByRole('dialog').waitFor({ state: 'hidden' });
+		await actions.click();
+		await page.getByRole('menuitem', { name: 'Hostname templates…' }).click();
+		await page.getByRole('dialog', { name: 'Hostname templates for bob' }).waitFor();
+		await look(page, 'people-templates');
+
+		await page.keyboard.press('Escape');
+		await page.getByRole('dialog').waitFor({ state: 'hidden' });
 		await page.getByRole('button', { name: 'New local account' }).click();
 		await page.getByRole('dialog').waitFor();
 		await look(page, 'people-new-account');
@@ -403,6 +431,7 @@ inEveryView((look) => {
 		await answer(page, '/api/admin/users', []);
 		await answer(page, '/auth/local/accounts', []);
 		await answer(page, '/api/admin/settings/limits', limits);
+		await answer(page, '/api/admin/settings/public', publicSettings);
 		await page.goto('/admin/people');
 		await page.getByText('No one yet').waitFor();
 		await look(page, 'people-empty');
@@ -451,10 +480,32 @@ inEveryView((look) => {
 			maxPerMember: { value: 2, source: 'config' },
 			ports: { value: ['8080/tcp', '53/udp'], source: 'database' }
 		} satisfies ReachSettings);
+		await answer(page, '/api/admin/settings/public', {
+			...publicSettings,
+			tunnelAvailable: false,
+			enabled: { value: false, source: 'database' },
+			privatePool: { value: null, source: 'database' }
+		} satisfies PublicSettings);
 		await page.goto('/admin/settings/reach');
 		await expect(page.getByLabel('Sandboxes with reach per member')).toBeDisabled();
 		await expect(page.getByLabel('Allowed ports')).toHaveValue('8080/tcp 53/udp');
+		await expect(page.getByRole('switch', { name: 'Members may expose ports' })).toBeDisabled();
 		await look(page, 'settings-reach');
+	});
+
+	test('settings, reach, public', async ({ page }) => {
+		await answer(page, '/api/admin/settings/reach', {
+			enabled: { value: false, source: 'database' },
+			maxPerMember: { value: 1, source: 'database' },
+			ports: { value: 'any', source: 'database' }
+		} satisfies ReachSettings);
+		await answer(page, '/api/admin/settings/public', publicSettings);
+		await page.goto('/admin/settings/reach');
+		await expect(page.getByLabel('Private address pool')).toHaveValue('100.64.0.0/16');
+		await expect(page.getByLabel('Template 3', { exact: true })).toHaveValue(
+			'{{ hash(16, user, sandbox) }}.{{ domain }}'
+		);
+		await look(page, 'settings-reach-public');
 	});
 
 	test('settings, registries', async ({ page }) => {

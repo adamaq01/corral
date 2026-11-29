@@ -3,7 +3,7 @@
 
 	/** A dialog a row's menu opens. */
 	export type RowDialog =
-		| { dialog: 'disable' | 'allowance' | 'delete-user'; user: User }
+		| { dialog: 'disable' | 'allowance' | 'hostname-templates' | 'delete-user'; user: User }
 		| { dialog: 'reset-password' | 'delete-account'; account: LocalAccount };
 </script>
 
@@ -136,7 +136,7 @@
 												<a href="/account" {...props}>Account</a>
 											{/snippet}
 										</DropdownMenu.Item>
-										{@render allowance(person.user)}
+										{@render ownSettings(person.user)}
 									{:else}
 										{@render menu(person)}
 									{/if}
@@ -176,7 +176,7 @@
 	{/if}
 	{#if person.user}
 		{@const user = person.user}
-		{@render allowance(user)}
+		{@render ownSettings(user)}
 		<DropdownMenu.Item
 			variant="destructive"
 			onSelect={() => onopen({ dialog: 'delete-user', user })}
@@ -194,8 +194,11 @@
 	{/if}
 {/snippet}
 
-{#snippet allowance(user: User)}
+{#snippet ownSettings(user: User)}
 	<DropdownMenu.Item onSelect={() => onopen({ dialog: 'allowance', user })}>
 		Sandbox allowance…
+	</DropdownMenu.Item>
+	<DropdownMenu.Item onSelect={() => onopen({ dialog: 'hostname-templates', user })}>
+		Hostname templates…
 	</DropdownMenu.Item>
 {/snippet}

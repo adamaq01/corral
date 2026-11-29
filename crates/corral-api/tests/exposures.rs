@@ -321,6 +321,7 @@ async fn the_admin_sets_public_settings_with_config_fields_locked() {
     assert_eq!(
         root.get(settings).await.json(),
         json!({
+            "tunnelAvailable": false,
             "enabled": { "value": false, "source": "database" },
             "maxPerMember": { "value": 2, "source": "config" },
             "templates": { "value": defaults, "source": "database" },

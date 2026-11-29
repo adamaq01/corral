@@ -1093,6 +1093,8 @@ impl TryFrom<ReachSettingsChangeDto> for ReachChange {
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "PublicSettings")]
 pub(crate) struct PublicSettingsDto {
+    /// The config sets a tunnel, which turning exposing on needs.
+    tunnel_available: bool,
     enabled: LockedBool,
     max_per_member: LockedNumber,
     templates: LockedTemplates,
@@ -1102,6 +1104,7 @@ pub(crate) struct PublicSettingsDto {
 impl From<PublicView> for PublicSettingsDto {
     fn from(view: PublicView) -> Self {
         Self {
+            tunnel_available: view.tunnel_available,
             enabled: LockedBool {
                 value: view.enabled.value,
                 source: view.enabled.source,

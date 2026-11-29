@@ -15,6 +15,8 @@ export type Directory = {
 	accounts: LocalAccount[];
 	/** How many sandboxes someone without an allowance may have. */
 	limit: number;
+	/** The hostname templates of someone without their own. */
+	templates: string[];
 };
 
 type Shown = {

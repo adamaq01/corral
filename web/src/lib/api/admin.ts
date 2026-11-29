@@ -1,5 +1,11 @@
 import { api } from './client.js';
-import type { AllowanceChange, OwnedSandbox, SandboxDetails, User } from './generated/index.js';
+import type {
+	AllowanceChange,
+	HostnameTemplatesChange,
+	OwnedSandbox,
+	SandboxDetails,
+	User
+} from './generated/index.js';
 
 export function users(): Promise<User[]> {
 	return api.get<User[]>('/api/admin/users');
@@ -14,6 +20,13 @@ export function setAllowance(user: User, maxSandboxes: number | null): Promise<U
 	return api.put<User>(`/api/admin/users/${user.id}/allowance`, {
 		maxSandboxes
 	} satisfies AllowanceChange);
+}
+
+/** What names the user's next public hostnames, or with `null` the settings' templates again. */
+export function setHostnameTemplates(user: User, templates: string[] | null): Promise<User> {
+	return api.put<User>(`/api/admin/users/${user.id}/hostname-templates`, {
+		templates
+	} satisfies HostnameTemplatesChange);
 }
 
 /** Deletes the user with their sandboxes, keys and setup, or finishes a failed deletion. */

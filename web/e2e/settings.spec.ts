@@ -7,7 +7,10 @@ import type {
 	Catalog,
 	CatalogChange,
 	CatalogSettings,
+	ExposeChange,
 	OwnedSandbox,
+	PublicSettings,
+	PublicSettingsChange,
 	ReachSettings,
 	ReachSettingsChange,
 	Sandbox,
@@ -288,7 +291,7 @@ test.describe('an admin', () => {
 				await expect(perMember).toHaveValue('1');
 				await expect(ports.getByRole('radio', { name: 'Any port' })).toBeChecked();
 				await expect(allowed).toHaveCount(0);
-				await expect(page.getByText('Set in config')).toHaveCount(0);
+				await expect(settingsCard(page, 'Reach').getByText('Set in config')).toHaveCount(0);
 				await enabled.click();
 				await save(page);
 				await expect(page.getByText('Saved the reach settings')).toBeVisible();
@@ -404,7 +407,7 @@ test.describe('an admin', () => {
 		await expect(allowed).toBeDisabled();
 		await expect(enabled).toBeEnabled();
 		await expect(enabled).not.toHaveAccessibleDescription(/Set in config/);
-		await expect(page.getByText('Set in config')).toHaveCount(2);
+		await expect(settingsCard(page, 'Reach').getByText('Set in config')).toHaveCount(2);
 
 		await enabled.click();
 		await save(page);
@@ -413,6 +416,199 @@ test.describe('an admin', () => {
 		await page.getByRole('button', { name: 'Reset' }).click();
 		await expect(enabled).not.toBeChecked();
 		await expect(page.getByRole('alert')).toHaveCount(0);
+	});
+
+	test('shows each public setting the config sets locked, and saves the templates in order', async ({
+		page
+	}) => {
+		const sent: { url: string; body: PublicSettingsChange }[] = [];
+		await page.route('**/api/admin/settings/public', async (route) => {
+			if (route.request().method() === 'GET') {
+				await route.fulfill({ json: configuredPublic });
+			} else {
+				await route.fulfill({ status: 204 });
+			}
+		});
+		page.on('request', (sending) => {
+			if (sending.method() === 'PUT') {
+				sent.push({ url: new URL(sending.url()).pathname, body: sending.postDataJSON() });
+			}
+		});
+		await page.goto('/admin/settings/reach');
+		const card = settingsCard(page, 'Public');
+		const enabled = card.getByRole('switch', { name: 'Members may expose ports' });
+		const perMember = card.getByLabel('Exposed ports per member');
+		const pool = card.getByLabel('Private address pool');
+		const templates = card.getByRole('group', { name: 'Hostname templates' });
+
+		await expect(enabled).toBeChecked();
+		await expect(enabled).toBeDisabled();
+		await expect(enabled).toHaveAccessibleDescription(/^Set in config/);
+		await expect(perMember).toHaveValue('4');
+		await expect(perMember).toBeEditable();
+		await expect(perMember).not.toHaveAccessibleDescription(/Set in config/);
+		await expect(pool).toHaveValue('10.99.0.0/24');
+		await expect(pool).toBeDisabled();
+		await expect(pool).toHaveAccessibleDescription(
+			/^Set in config A range members reach through WARP, such as 100\.64\.0\.0\/16/
+		);
+		await expect(templates).toHaveAccessibleDescription(templatesHelp);
+		expect(await templateValues(templates)).toEqual(defaultTemplates);
+		await expect(card.getByText('Set in config')).toHaveCount(2);
+
+		await templates.getByRole('button', { name: 'Add template' }).click();
+		await expect(templates.getByLabel('Template 3', { exact: true })).toBeFocused();
+		await page.keyboard.type('{{ sandbox }}-{{ user }}.{{ domain }}');
+		await templates.getByRole('button', { name: 'Move template 3 up' }).click();
+		await templates.getByRole('button', { name: 'Move template 2 up' }).click();
+		await expect(templates.getByRole('button', { name: 'Move template 1 up' })).toBeDisabled();
+		await expect(templates.getByRole('button', { name: 'Move template 3 down' })).toBeDisabled();
+		await templates.getByRole('button', { name: 'Remove template 3' }).click();
+		expect(await templateValues(templates)).toEqual([
+			'{{ sandbox }}-{{ user }}.{{ domain }}',
+			'{{ user }}.{{ domain }}'
+		]);
+		await perMember.fill('2');
+		await save(page);
+		await expect(page.getByText('Saved the reach settings')).toBeVisible();
+
+		expect(sent).toEqual([
+			{
+				url: '/api/admin/settings/public',
+				body: {
+					enabled: null,
+					maxPerMember: 2,
+					templates: ['{{ sandbox }}-{{ user }}.{{ domain }}', '{{ user }}.{{ domain }}'],
+					privatePool: null
+				}
+			}
+		]);
+	});
+
+	test('keeps exposing off in a Corral without a tunnel, saying why', async ({ page }) => {
+		await page.route('**/api/admin/settings/public', (route) =>
+			route.fulfill({
+				json: {
+					tunnelAvailable: false,
+					enabled: { value: false, source: 'database' },
+					maxPerMember: { value: 4, source: 'database' },
+					templates: { value: ['{{ sandbox }}-{{ user }}.{{ domain }}'], source: 'config' },
+					privatePool: { value: null, source: 'database' }
+				} satisfies PublicSettings
+			})
+		);
+		await page.goto('/admin/settings/reach');
+		const card = settingsCard(page, 'Public');
+		const enabled = card.getByRole('switch', { name: 'Members may expose ports' });
+		const templates = card.getByRole('group', { name: 'Hostname templates' });
+
+		await expect(enabled).not.toBeChecked();
+		await expect(enabled).toBeDisabled();
+		await expect(enabled).toHaveAccessibleDescription('Set a tunnel in the config file first.');
+		await expect(templates).toHaveAccessibleDescription(`Set in config ${templatesHelp}`);
+		await expect(templates.getByLabel('Template 1', { exact: true })).toBeDisabled();
+		for (const action of ['Add template', 'Move template 1 up', 'Remove template 1']) {
+			await expect(templates.getByRole('button', { name: action })).toBeDisabled();
+		}
+		await expect(card.getByLabel('Private address pool')).toHaveValue('');
+	});
+
+	test('refuses templates naming something unknown, with the sentence Corral answers', async ({
+		page,
+		baseURL
+	}) => {
+		const member = await newMember(page, baseURL!, 'iris');
+		const refusal = 'invalid: template 1: unknown name "prot"';
+		try {
+			await page.goto('/admin/settings/reach');
+			const templates = settingsCard(page, 'Public').getByRole('group', {
+				name: 'Hostname templates'
+			});
+			await templates.getByLabel('Template 1', { exact: true }).fill('{{ prot }}.{{ domain }}');
+			await save(page);
+			await expect(page.getByRole('alert')).toHaveText(refusal);
+			await page.getByRole('button', { name: 'Reset' }).click();
+
+			await page.goto('/admin/people');
+			await page
+				.getByRole('table', { name: 'People' })
+				.getByRole('button', { name: 'Actions for iris' })
+				.click();
+			await page.getByRole('menuitem', { name: 'Hostname templates…' }).click();
+			const dialog = page.getByRole('dialog', { name: 'Hostname templates for iris' });
+			await dialog.getByLabel('Template 1', { exact: true }).fill('{{ prot }}');
+			await dialog.getByRole('button', { name: 'Save templates' }).click();
+			await expect(dialog.getByRole('alert')).toHaveText(refusal);
+			await expect(dialog.getByRole('radio', { name: 'Use their own' })).toBeChecked();
+		} finally {
+			await member.delete('/api/me');
+			await member.dispose();
+		}
+	});
+
+	test('lowers the ports each member may expose, and a member past it is refused the next', async ({
+		page,
+		baseURL
+	}) => {
+		test.setTimeout(240_000);
+		const member = await newMember(page, baseURL!, 'nell');
+		const sent: PublicSettingsChange[] = [];
+		page.on('request', (sending) => {
+			if (sending.method() === 'PUT' && sending.url().endsWith('/api/admin/settings/public')) {
+				sent.push(sending.postDataJSON());
+			}
+		});
+		const exposures = '/api/sandboxes/main/exposures';
+		const anyone = (port: number): ExposeChange => ({
+			port: { number: port, protocol: 'tcp' },
+			kind: 'hostname',
+			audience: 'anyone'
+		});
+		const card = settingsCard(page, 'Public');
+		const perMember = card.getByLabel('Exposed ports per member');
+
+		try {
+			const created = await member.post('/api/sandboxes', { data: { name: 'main' } });
+			expect(created.status(), await created.text()).toBe(201);
+			await expect
+				.poll(async () => (await (await member.get('/api/sandboxes/main')).json()).state, {
+					timeout: 90_000
+				})
+				.toBe('running');
+			const first = await member.put(exposures, { data: anyone(8080) });
+			expect(first.ok(), await first.text()).toBe(true);
+
+			await page.goto('/admin/settings/reach');
+			await expect(card.getByRole('switch', { name: 'Members may expose ports' })).toBeChecked();
+			await expect(perMember).toHaveValue('4');
+			await perMember.fill('1');
+			await save(page);
+			await expect(page.getByText('Saved the reach settings')).toBeVisible();
+
+			const second = await member.put(exposures, { data: anyone(3000) });
+			expect(second.status()).toBe(422);
+			expect(await second.json()).toEqual({
+				error: 'limit reached: you already expose 1 port, the most this Corral allows'
+			});
+			expect(sent).toEqual([
+				{ enabled: null, maxPerMember: 1, templates: defaultTemplates, privatePool: null }
+			]);
+		} finally {
+			await page.request.put('/api/admin/settings/public', { data: {} });
+			await member.delete('/api/me');
+			await member.dispose();
+			await expect
+				.poll(
+					async () => {
+						const all: OwnedSandbox[] = await (
+							await page.request.get('/api/admin/sandboxes')
+						).json();
+						return all.filter((sandbox) => sandbox.owner.handle === 'nell').length;
+					},
+					{ timeout: 60_000 }
+				)
+				.toBe(0);
+		}
 	});
 
 	test('shares a required and an offered variable, which reach a member and their sandbox', async ({
@@ -712,6 +908,33 @@ const configuredReach: ReachSettings = {
 	maxPerMember: { value: 2, source: 'config' },
 	ports: { value: ['8080/tcp', '53/udp'], source: 'config' }
 };
+
+const defaultTemplates = ['{{ user }}.{{ domain }}', '{{ random(16) }}-{{ user }}.{{ domain }}'];
+
+const templatesHelp =
+	'Jinja templates, tried first to last: {{ user }}, {{ sandbox }}, {{ port }}, {{ domain }}, random(16), hash(16, user, sandbox).';
+
+const configuredPublic: PublicSettings = {
+	tunnelAvailable: true,
+	enabled: { value: true, source: 'config' },
+	maxPerMember: { value: 4, source: 'database' },
+	templates: { value: defaultTemplates, source: 'database' },
+	privatePool: { value: '10.99.0.0/24', source: 'config' }
+};
+
+/** The card of the settings page titled `title`. */
+function settingsCard(page: Page, title: string): Locator {
+	return page.locator('[data-slot="card"]').filter({
+		has: page.locator('[data-slot="card-title"]', { hasText: new RegExp(`^${title}$`) })
+	});
+}
+
+/** The templates `list` holds, in order. */
+function templateValues(list: Locator): Promise<string[]> {
+	return list
+		.getByRole('textbox')
+		.evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).value));
+}
 
 /** The row of `table` whose key, or registry, is exactly `key`. */
 function entry(table: Locator, key: string): Locator {

@@ -224,6 +224,8 @@ pub struct ReachChange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicView {
+    /// The config sets a tunnel, which turning exposing on needs.
+    pub tunnel_available: bool,
     pub enabled: Locked<bool>,
     pub max_per_member: Locked<usize>,
     pub templates: Locked<HostnameTemplates>,
@@ -434,6 +436,7 @@ impl Settings {
         let builtin = PublicSettings::default();
         let configured = &self.configured;
         Ok(PublicView {
+            tunnel_available: self.tunnel_available,
             enabled: locked(configured.public_enabled, stored.enabled, builtin.enabled),
             max_per_member: locked(
                 configured.public_max_per_member,
@@ -1715,6 +1718,7 @@ mod tests {
             "this Corral has no tunnel; set [tunnel] in the config file first"
         );
         assert!(!w.settings.public().await.unwrap().enabled);
+        assert!(!w.settings.public_view().await.unwrap().tunnel_available);
         let logs = Logs::capture();
         let disabling = PublicChange {
             enabled: Some(false),
@@ -1723,10 +1727,9 @@ mod tests {
         };
         w.settings.set_public(&root, disabling).await.unwrap();
         assert_eq!(w.settings.public().await.unwrap().max_per_member, 6);
-        tunnelled(&w, Configured::default())
-            .set_public(&root, enabling)
-            .await
-            .unwrap();
+        let with_tunnel = tunnelled(&w, Configured::default());
+        assert!(with_tunnel.public_view().await.unwrap().tunnel_available);
+        with_tunnel.set_public(&root, enabling).await.unwrap();
         assert!(w.settings.public().await.unwrap().enabled);
         let changed: Vec<String> = logs
             .of("changed the settings")

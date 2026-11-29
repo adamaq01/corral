@@ -380,7 +380,11 @@ export type PublicOffer = { offered: boolean,
  */
 privateNetwork: boolean, };
 
-export type PublicSettings = { enabled: LockedBool, maxPerMember: LockedNumber, templates: LockedTemplates, privatePool: LockedPool, };
+export type PublicSettings = {
+/**
+ * The config sets a tunnel, which turning exposing on needs.
+ */
+tunnelAvailable: boolean, enabled: LockedBool, maxPerMember: LockedNumber, templates: LockedTemplates, privatePool: LockedPool, };
 
 /**
  * The database part of the public settings; `null` leaves the built-in default.

@@ -4,6 +4,8 @@ import type {
 	LimitsChange,
 	LimitsSettings,
 	Port,
+	PublicSettings,
+	PublicSettingsChange,
 	ReachSettings,
 	ReachSettingsChange,
 	RegistriesSettings,
@@ -66,6 +68,17 @@ export type ReachView = {
 	ports: Locked<AllowedPortsForm>;
 };
 
+export type PublicView = {
+	/** The config sets a tunnel, which turning exposing on needs. */
+	tunnelAvailable: boolean;
+	enabled: Locked<boolean>;
+	maxPerMember: Locked<number | null>;
+	/** Tried first to last. */
+	templates: Locked<string[]>;
+	/** Empty for none. */
+	privatePool: Locked<string>;
+};
+
 export type RegistriesView = { registries: Row<RegistryEntry>[] };
 
 /** Catalog keys, as an input's `pattern`. */
@@ -77,6 +90,13 @@ export const CPU_PATTERN = `${NUMBER}m?`;
 export const BYTES_PATTERN = `${NUMBER}(?:[KMGTPE]i|[kMGTPE])?`;
 
 export const ALLOWED_PORTS_RULE = 'At least one port, each as number/tcp or number/udp, not 22.';
+
+export const MAX_TEMPLATES = 8;
+export const TEMPLATES_HELP =
+	'Jinja templates, tried first to last: {{ user }}, {{ sandbox }}, {{ port }}, {{ domain }}, random(16), hash(16, user, sandbox).';
+export const POOL_HELP = 'A range members reach through WARP, such as 100.64.0.0/16.';
+/** An IPv4 range such as `100.64.0.0/16`, as an input's `pattern`. */
+export const POOL_PATTERN = '(?:[0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}';
 
 /** The ports `text` lists for members to choose from; null when it lists none or breaks the rule. */
 export function allowedPorts(text: string): Port[] | null {
@@ -162,6 +182,32 @@ export function reachChange(view: ReachView): ReachSettingsChange {
 		ports:
 			ports && (ports.allow === 'any' ? 'any' : (allowedPorts(ports.text) ?? []).map(portLabel))
 	};
+}
+
+export function publicView(settings: PublicSettings): PublicView {
+	const { value: pool, source } = settings.privatePool;
+	return {
+		tunnelAvailable: settings.tunnelAvailable,
+		enabled: locked(settings.enabled),
+		maxPerMember: locked(settings.maxPerMember),
+		templates: locked(settings.templates),
+		privatePool: locked({ value: pool ?? '', source })
+	};
+}
+
+export function publicChange(view: PublicView): PublicSettingsChange {
+	const templates = unlocked(view.templates);
+	return {
+		enabled: unlocked(view.enabled),
+		maxPerMember: unlocked(view.maxPerMember),
+		templates: templates && templatesChange(templates),
+		privatePool: unlocked(view.privatePool)?.trim() || null
+	};
+}
+
+/** Hostname templates as a save sends them, each without the spaces around it. */
+export function templatesChange(templates: string[]): string[] {
+	return templates.map((template) => template.trim());
 }
 
 export function registriesView(settings: RegistriesSettings): RegistriesView {
