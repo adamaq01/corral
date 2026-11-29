@@ -229,14 +229,14 @@ async fn create_finds_the_tunnel_by_name_and_makes_no_second_one() {
 }
 
 #[tokio::test]
-async fn set_ingress_puts_each_rule_then_the_404_catch_all() {
+async fn set_ingress_puts_each_rule_with_its_certificate_check_then_the_404_catch_all() {
     let (server, tunnels) = cloudflare().await;
     let configurations = format!("/accounts/acc-1/cfd_tunnel/{TUNNEL}/configurations");
     api("PUT", &configurations)
         .and(body_json(json!({"config": {"ingress": [
             {"hostname": "adam.corral.example", "service": "http://localhost:8080", "originRequest": {}},
             {"hostname": "vault-adam.corral.example", "service": "https://localhost:8443", "originRequest": {"noTLSVerify": true}},
-            {"hostname": "docs-adam.corral.example", "service": "https://localhost:9443", "originRequest": {}},
+            {"hostname": "docs-adam.corral.example", "service": "https://localhost:9443", "originRequest": {"originServerName": "docs-adam.corral.example"}},
             {"service": "http_status:404"},
         ]}})))
         .respond_with(answer(json!({"version": 3})))

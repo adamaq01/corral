@@ -168,8 +168,12 @@ impl Tunnels for CloudflareTunnels {
         let mut ingress: Vec<Value> = rules
             .iter()
             .map(|rule| {
+                // cloudflared checks an HTTPS origin's certificate against the service URL's
+                // host, localhost here, unless originServerName names the one it is for.
                 let origin = if rule.insecure {
                     json!({"noTLSVerify": true})
+                } else if rule.service.starts_with("https://") {
+                    json!({"originServerName": rule.hostname.as_str()})
                 } else {
                     json!({})
                 };

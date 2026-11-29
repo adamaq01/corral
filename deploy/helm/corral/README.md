@@ -423,8 +423,9 @@ set is locked in Settings, and one left empty is set there, under **Reach** > **
 
 - For each sandbox that exposes a port, a remotely managed tunnel named `corral-<sandbox id>`.
   Its configuration sends each public hostname to `http://localhost:<port>` in the sandbox, or
-  to `https://localhost:<port>` for an HTTPS port, without checking the certificate when the
-  member marked it self-signed. Any other hostname gets a 404.
+  to `https://localhost:<port>` for an HTTPS port, whose certificate must be valid for the public
+  hostname unless the member marked it self-signed, when it goes unchecked. Any other hostname
+  gets a 404.
 - For each public hostname, a proxied CNAME record to `<tunnel id>.cfargotunnel.com`. An
   **Only me** hostname also gets a self-hosted Access application named after it, with 24-hour
   sessions and one policy, **Only me**, that allows the email address on the member's account.
