@@ -132,7 +132,7 @@ test('a sandbox made with reach waits on its address, and reach past the allowan
 	expect(created.ok(), await created.text()).toBe(true);
 	const offered = await admin.put('/api/admin/settings/reach', { data: { enabled: true } });
 	expect(offered.ok(), await offered.text()).toBe(true);
-	const port = 40_000 + (randomBytes(2).readUInt16BE() % 20_000);
+	const port = 20_000 + (randomBytes(2).readUInt16BE() % 10_000);
 
 	try {
 		await page.goto('/sign-in');
@@ -190,7 +190,7 @@ test('reach asked for on the sandbox page waits for a restart, sleeps with it, a
 	expect(created.ok(), await created.text()).toBe(true);
 	const offered = await admin.put('/api/admin/settings/reach', { data: { enabled: true } });
 	expect(offered.ok(), await offered.text()).toBe(true);
-	const port = `${40_000 + (randomBytes(2).readUInt16BE() % 20_000)}/tcp`;
+	const port = `${20_000 + (randomBytes(2).readUInt16BE() % 10_000)}/tcp`;
 
 	try {
 		await page.goto('/sign-in');
