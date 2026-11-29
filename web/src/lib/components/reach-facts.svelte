@@ -2,12 +2,12 @@
 	import type { Reach, SandboxStatus } from '#lib/api/generated/index.js';
 	import CopySnippet from '#lib/components/copy-snippet.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { portLabel } from '#lib/sandbox.js';
+	import { portLabel, shownPorts } from '#lib/sandbox.js';
 
 	let { reach, state }: { reach: Reach; state: SandboxStatus['state'] } = $props();
 
 	const inForce = $derived(reach.ports.length > 0);
-	const ports = $derived(inForce ? reach.ports : (reach.requested ?? []));
+	const ports = $derived(shownPorts(reach));
 </script>
 
 {#if reach.address}

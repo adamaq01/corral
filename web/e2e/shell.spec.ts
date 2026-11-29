@@ -20,6 +20,7 @@ test.describe('an admin', () => {
 			'Catalog',
 			'Limits',
 			'Shared setup',
+			'Reach',
 			'Registries'
 		]);
 		await expect(tabs.getByRole('link', { name: 'Catalog' })).toHaveAttribute(

@@ -263,13 +263,33 @@ inEveryView((look) => {
 	test.use({ role: 'member' });
 
 	test('sandboxes', async ({ page }) => {
+		const asked: Reach = {
+			requested: [{ number: 8080, protocol: 'tcp' }],
+			ports: [],
+			address: null,
+			pending: true,
+			stale: true
+		};
 		await serve(page, {
-			'/api/sandboxes': sandboxes,
+			'/api/sandboxes': sandboxes
+				.with(0, { ...sandboxes[0], reach: reached })
+				.with(3, { ...sandboxes[3], reach: asked }),
 			'/api/catalog': catalog,
 			'/api/setup': entries
 		});
 		await page.goto('/sandboxes');
 		await page.getByText('the container exited with code 137').waitFor();
+		const rows = page.getByRole('list', { name: 'Sandboxes' }).getByRole('listitem');
+		await expect(rows.nth(0).getByTitle('8080/tcp, 9000/udp')).toHaveText('192.168.2.241');
+		await expect(rows.nth(3).getByTitle('8080/tcp')).toHaveText('Address pending');
+		await expect(rows.getByTitle(/\/(tcp|udp)/)).toHaveCount(2);
+		for (const [index, name] of [
+			[1, 'agents'],
+			[3, 'docs']
+		] as const) {
+			await expect(rows.nth(index)).toContainText('Restart to apply your changes.');
+			await expect(rows.nth(index).getByRole('button', { name: `Restart ${name}` })).toBeVisible();
+		}
 		await look(page, 'sandboxes');
 
 		await page.getByRole('button', { name: 'New sandbox' }).click();

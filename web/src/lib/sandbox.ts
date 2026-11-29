@@ -1,4 +1,4 @@
-import type { OfferedPorts, Port, Protocol } from '#lib/api/generated/index.js';
+import type { OfferedPorts, Port, Protocol, Reach } from '#lib/api/generated/index.js';
 
 /** The repository URLs the server takes: no login in an https:// one, no password in any. */
 export const REPOSITORY_PATTERN =
@@ -37,8 +37,11 @@ export function portLabel(port: Port): string {
 	return `${port.number}/${port.protocol}`;
 }
 
-/** The ports `text` lists between spaces or commas, each once; null when one breaks the rule. */
-export function parsePorts(text: string): Port[] | null {
+/**
+ * The ports `text` lists between spaces or commas, each once; null when one breaks the rule or
+ * there are more than `max`.
+ */
+export function parsePorts(text: string, max = MAX_PORTS): Port[] | null {
 	const ports: Port[] = [];
 	for (const written of text.split(/[\s,]+/).filter(Boolean)) {
 		const match = PORT_PATTERN.exec(written);
@@ -51,7 +54,11 @@ export function parsePorts(text: string): Port[] | null {
 			ports.push({ number, protocol });
 		}
 	}
-	return ports.length > MAX_PORTS ? null : ports;
+	return ports.length > max ? null : ports;
+}
+
+export function shownPorts(reach: Reach): Port[] {
+	return reach.ports.length > 0 ? reach.ports : (reach.requested ?? []);
 }
 
 /**

@@ -107,7 +107,7 @@ test('the sandbox page and the list keep up with a power action while it runs an
 			.getByRole('link', { name: 'Sandboxes' })
 			.click();
 		const row = page.getByRole('list', { name: 'Sandboxes' }).getByRole('listitem');
-		await expect(row).toContainText('Restart to apply your setup changes.');
+		await expect(row).toContainText('Restart to apply your changes.');
 		await row.getByRole('button', { name: 'Restart main' }).click();
 		await expect(row).not.toContainText('Restart to apply', { timeout: 90_000 });
 		await expect(badge(row, 'Running')).toBeVisible({ timeout: 90_000 });
