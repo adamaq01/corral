@@ -7,6 +7,6 @@ mod manifest;
 mod status;
 mod streams;
 
-pub use config::AgentSandboxConfig;
+pub use config::{AgentSandboxConfig, ReachConfig};
 pub use engine::AgentSandboxEngine;
 pub use streams::PodStreams;

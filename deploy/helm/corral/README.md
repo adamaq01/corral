@@ -48,12 +48,13 @@ In the release namespace:
 In the sandbox namespace (`<release>-sandboxes` by default, created by the chart unless
 `sandboxes.namespace.create` is false):
 
-- A Role for Corral: Sandboxes, Secrets and PersistentVolumeClaims, reading Pods and Events. A
-  Role for the gate: exec into Pods, nothing more.
+- A Role for Corral: Sandboxes, Secrets, PersistentVolumeClaims and Services, reading Pods and
+  Events. A Role for the gate: exec into Pods, nothing more.
 - The ServiceAccount sandboxes run as, with no token mounted.
 
 Corral then makes, for each sandbox, a `Sandbox`, its home claim `home-<id>` and the Secrets
-`<id>-env` and `<id>-home`. The id is `<handle>-<sandbox>-<6 hex>` (`sbx-<12 hex>` for an older
+`<id>-env` and `<id>-home`, and for a sandbox with reach a Service `<id>-reach` (see
+[Reach](#reach)). The id is `<handle>-<sandbox>-<6 hex>` (`sbx-<12 hex>` for an older
 sandbox), and each of these objects and the pod carry the labels and annotations
 `corral.adamaq01.fr/owner` (the handle), `corral.adamaq01.fr/user-id` and
 `corral.adamaq01.fr/sandbox` (the name), so a released volume tells whose it was. The pod runs
@@ -81,6 +82,8 @@ cluster access. The chart does not install agent-sandbox or the CloudNativePG op
   `networkPolicy.enabled: false` only where something else keeps them apart.
 - For `database.kind: cnpg`, the [CloudNativePG](https://cloudnative-pg.io) operator, 1.23 or
   later for `database.cnpg.enablePDB: false`.
+- For reach, a load balancer that gives LoadBalancer Services addresses on the home network, such
+  as MetalLB.
 
 ## Install
 
@@ -328,6 +331,33 @@ string, request body, or anything an SSH session carries.
 - The gate faces the internet. A connection has a minute to authenticate and 6 attempts, at most
   64 connections wait to authenticate at once per gate pod, and each connection holds at most 64
   channels and 16 remote forwards. Public keys and opkssh certificates are the only logins.
+
+## Reach
+
+A sandbox with reach answers at an address of its own on the home network, on the ports its
+member asked for, each TCP or UDP. Corral gives it a Service of type LoadBalancer, `<id>-reach` in
+the sandbox namespace, with those ports and a selector on its pod, and reads the address back
+from the Service once the load balancer assigns one; until then Corral reports the address as
+pending. The Service is owned by the sandbox's `Sandbox`, so it goes with it, and Corral makes
+and removes it with the Services rule of its Role in the sandbox namespace.
+
+With MetalLB, `reach.addressPool` names the address pool the Services take their address from,
+as their `metallb.io/address-pool` annotation:
+
+```yaml
+reach:
+  addressPool: default
+```
+
+`reach.loadBalancerClass` and `reach.annotations` go on each Service too, for another load
+balancer or more of its annotations. `reach.enabled`, `reach.maxPerMember` and `reach.ports`
+decide whether members may ask for reach, for how many sandboxes each, and on which ports, and
+lock those settings in Settings.
+
+A change to a sandbox's ports takes effect at its next start from sleep, which applies its
+Service, and a removed reach removes the Service at that start. The address stays as long as the
+Service does, through sleep and wake. Asleep, the sandbox does not answer on it. The Services use
+`externalTrafficPolicy: Local`, so a sandbox sees each client's own address.
 
 ## Lockout behind a tunnel
 

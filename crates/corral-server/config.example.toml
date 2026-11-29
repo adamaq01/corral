@@ -40,6 +40,11 @@ storage_class = "tns-csi-nvmeof"
 # The Corral overlay every sandbox mounts at /opt/corral, whatever its image.
 overlay_image = "ghcr.io/adamaq01/corral-overlay:latest"
 
+# A sandbox with reach gets a LoadBalancer Service of its own, <id>-reach, whose address MetalLB
+# assigns from this pool. Also load_balancer_class, and annotations for each Service.
+[engine.reach]
+address_pool = "default"
+
 # The SSH front door, `corral-server gate`, which reads this same file.
 [frontdoor]
 kind = "gate"

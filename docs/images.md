@@ -167,11 +167,14 @@ container runs `corral-init prepare`, which writes the account files into an emp
 the home as the sandbox user. The sandbox container runs as uid 1000 under tini, with those files
 mounted over the image's `/etc/passwd`, `/etc/group`, `/etc/shadow`,
 `/etc/sudoers.d/corral-sandbox` and `/etc/profile.d/corral.sh`. Each SSH connection is a pod exec
-of `corral-sshd`.
+of `corral-sshd`. A sandbox with reach has a Service of type LoadBalancer, `<id>-reach`, with each
+of its ports and a selector on its pod. The load balancer assigns its address, from the MetalLB
+pool that `address_pool` under `[engine.reach]` names when it is set.
 
 A new overlay reaches a sandbox at its next start from sleep: Docker remakes the container, its
 home kept, and Kubernetes starts the pod from a new template. On Docker a changed reach does the
-same.
+same; on Kubernetes that start applies the reach Service, or removes it once the reach is
+removed.
 
 ## Baking the overlay in
 

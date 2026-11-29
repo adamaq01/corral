@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use corral_core::domain::{Reached, SandboxId, SandboxStatus};
+use corral_core::domain::{ReachRequest, Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec, Started,
 };
 use corral_core::{Error, Result};
-use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, Secret};
+use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, Secret, Service};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
 use serde_json::json;
@@ -31,6 +31,7 @@ pub struct AgentSandboxEngine {
     secrets: Api<Secret>,
     claims: Api<PersistentVolumeClaim>,
     pods: Api<Pod>,
+    services: Api<Service>,
     events: Api<Event>,
     config: AgentSandboxConfig,
     running: Arc<dyn RunningLimit>,
@@ -48,6 +49,7 @@ impl AgentSandboxEngine {
             secrets: Api::namespaced(client.clone(), namespace),
             claims: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
+            services: Api::namespaced(client.clone(), namespace),
             events: Api::namespaced(client, namespace),
             config,
             running,
@@ -89,6 +91,39 @@ impl AgentSandboxEngine {
         Ok(())
     }
 
+    async fn converge_reach(
+        &self,
+        id: &SandboxId,
+        reach: Option<&ReachRequest>,
+        workload: &Workload,
+        sandbox: &Sandbox,
+    ) -> Result<()> {
+        let name = manifest::reach_service_name(id);
+        if let Some(service) =
+            manifest::reach_service(id, reach, &self.config.reach, workload, sandbox)
+        {
+            self.services
+                .patch(
+                    &name,
+                    &PatchParams::apply(MANAGER).force(),
+                    &Patch::Apply(&service),
+                )
+                .await
+                .map_err(kube_error)?;
+            debug!(sandbox = %id.0, kind = %"Service", %name, "applied a resource");
+        } else {
+            let deleted = self
+                .services
+                .delete_opt(&name, &DeleteParams::default())
+                .await
+                .map_err(kube_error)?;
+            if deleted.is_some() {
+                debug!(sandbox = %id.0, kind = %"Service", %name, "deleted a resource");
+            }
+        }
+        Ok(())
+    }
+
     async fn running_count(&self) -> Result<usize> {
         let managed = ListParams::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
         let sandboxes = self.sandboxes.list(&managed).await.map_err(kube_error)?;
@@ -126,6 +161,10 @@ impl AgentSandboxEngine {
             None => Workload::recorded(&sandbox)?,
         };
         self.write_boot(id, boot, &workload).await?;
+        if let Some(spec) = spec {
+            self.converge_reach(id, spec.reach.as_ref(), &workload, &sandbox)
+                .await?;
+        }
         let template = manifest::pod_template(id, &workload, &self.config);
         // A replace drops what the template no longer has, which a merge patch would keep; one
         // patch for both means a resume never starts a pod from the old template.
@@ -256,6 +295,10 @@ impl SandboxEngine for AgentSandboxEngine {
                     .await
                     .map_err(kube_error)?;
             }
+            self.services
+                .delete_opt(&manifest::reach_service_name(id), &params)
+                .await
+                .map_err(kube_error)?;
             let claims = ListParams::default().labels(&format!("{SANDBOX_ID}={}", id.0));
             self.claims
                 .delete_collection(&params, &claims)
@@ -291,8 +334,10 @@ impl SandboxEngine for AgentSandboxEngine {
         }))
     }
 
-    async fn reach(&self, _: &SandboxId) -> Result<Option<Reached>> {
-        Ok(None)
+    async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>> {
+        let name = manifest::reach_service_name(id);
+        let service = self.services.get_opt(&name).await.map_err(kube_error)?;
+        Ok(service.as_ref().map(manifest::reached))
     }
 }
 

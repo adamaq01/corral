@@ -305,8 +305,11 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use corral_core::app::{AllowedPorts, Registry, Source};
     use corral_core::domain::Port;
+    use corral_engine_agent_sandbox::ReachConfig;
     use corral_identity_oidc::ExpiryPolicy;
     use corral_secrets_vault::VaultAuth;
 
@@ -384,6 +387,7 @@ mod tests {
         };
         assert_eq!(agent.namespace, "corral-sandboxes");
         assert_eq!(agent.storage_class.as_deref(), Some("tns-csi-nvmeof"));
+        assert_eq!(agent.reach.address_pool.as_deref(), Some("default"));
         assert!(matches!(config.secrets, Secrets::Database {}));
         let sizes: Vec<_> = configured
             .sizes
@@ -437,6 +441,38 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(config.engine, Engine::Docker(docker) if docker.network == "lan"));
+    }
+
+    #[test]
+    fn agent_sandbox_reach_names_its_pool_and_otherwise_leaves_it_to_the_load_balancer() {
+        let agent = |reach: &str| {
+            let text = format!(
+                "{MINIMAL}\n[engine]\nkind = \"agent-sandbox\"\nnamespace = \"n\"\n\
+                 service_account = \"s\"\n{reach}"
+            );
+            match Config::parse(&text).unwrap().engine {
+                Engine::AgentSandbox(agent) => agent.reach,
+                Engine::Docker(_) => panic!("{text}"),
+            }
+        };
+        assert_eq!(agent(""), ReachConfig::default());
+        assert_eq!(
+            agent(
+                "[engine.reach]\naddress_pool = \"default\"\n\
+                 load_balancer_class = \"metallb.io/metallb\"\n\
+                 annotations = { \"lan.example/team\" = \"home\" }"
+            ),
+            ReachConfig {
+                address_pool: Some("default".to_owned()),
+                load_balancer_class: Some("metallb.io/metallb".to_owned()),
+                annotations: BTreeMap::from([("lan.example/team".to_owned(), "home".to_owned())]),
+            }
+        );
+        let message = rejection(&format!(
+            "{MINIMAL}\n[engine]\nkind = \"agent-sandbox\"\nnamespace = \"n\"\n\
+             service_account = \"s\"\n[engine.reach]\npool = \"default\""
+        ));
+        assert!(message.contains("unknown field `pool`"), "{message}");
     }
 
     #[test]

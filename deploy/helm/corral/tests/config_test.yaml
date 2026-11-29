@@ -185,6 +185,45 @@ tests:
           path: data["config.toml"]
           pattern: '\[limits\]\s+max_running = 4\s+max_sandboxes_per_member = 2\n'
 
+  - it: leaves reach to Settings, and its addresses to the load balancer, when the values set none of it
+    asserts:
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'reach'
+
+  - it: gives each reach Service the pool, class and annotations the values name
+    set:
+      reach:
+        addressPool: default
+        loadBalancerClass: metallb.io/metallb
+        annotations: { lan.example/team: home }
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[engine\.reach\]\s+address_pool = "default"\s+load_balancer_class = "metallb\.io/metallb"\s+\[engine\.reach\.annotations\]\s+"lan\.example/team" = "home"\n'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: '\[reach\]'
+
+  - it: locks the reach settings the values set, off included
+    set:
+      reach: { enabled: false, maxPerMember: 2, ports: [8080/tcp, 25565/udp] }
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[reach\]\s+enabled = false\s+max_per_member = 2\s+ports = \["8080/tcp", "25565/udp"\]\n'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: '\[engine\.reach\]'
+
+  - it: offers any port when the values say so
+    set:
+      reach: { enabled: true, ports: any }
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[reach\]\s+enabled = true\s+ports = "any"\n'
+
   - it: runs the gate on its port with the host key it mounts, asking Corral at the internal Service
     asserts:
       - matchRegex:

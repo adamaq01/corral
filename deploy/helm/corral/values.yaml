@@ -170,6 +170,25 @@ limits:
   # limits.maxRunning is how many sandboxes may be awake at once, across all members.
   maxRunning: null
 
+# reach gives a sandbox an address on the home network and the ports it listens on, through a
+# LoadBalancer Service of its own, <id>-reach in the sandbox namespace, whose address the load
+# balancer assigns. Each of enabled, maxPerMember and ports set here is shown locked in the web
+# UI's Settings; one left empty is set there. Reach is off until enabled.
+reach:
+  # reach.enabled lets members ask for reach.
+  enabled: null
+  # reach.maxPerMember is how many sandboxes with reach each member may have at once.
+  maxPerMember: null
+  # reach.ports are the ports members may ask for: any, or a list such as [8080/tcp, 53/udp].
+  ports: null
+  # reach.addressPool is the MetalLB address pool the Services take their address from, set as
+  # their metallb.io/address-pool annotation. Empty: any pool MetalLB assigns from on its own.
+  addressPool: ""
+  # reach.loadBalancerClass selects a load balancer implementation for the Services.
+  loadBalancerClass: ""
+  # reach.annotations are added to each Service.
+  annotations: {}
+
 # The images and sizes set here are shown locked in the web UI's Settings, where the admin adds
 # more.
 catalog:

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use corral_core::domain::{
-    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Resources, SandboxId, SandboxName,
-    SandboxStatus, UserId, VariableName,
+    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Port, ReachRequest, Reached,
+    Resources, SandboxId, SandboxName, SandboxStatus, UserId, VariableName,
 };
 use corral_core::ports::labels::SANDBOX_ID;
 use corral_core::ports::{
@@ -14,8 +14,11 @@ use corral_core::ports::{
     SandboxStreams, VariableMap,
 };
 use corral_core::{Error, Result};
-use corral_engine_agent_sandbox::{AgentSandboxConfig, AgentSandboxEngine, PodStreams};
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret};
+use corral_engine_agent_sandbox::{
+    AgentSandboxConfig, AgentSandboxEngine, PodStreams, ReachConfig,
+};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::{
     ApiResource, AttachParams, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch,
     PatchParams,
@@ -53,6 +56,8 @@ struct Cluster {
     pods: Api<Pod>,
     secrets: Api<Secret>,
     claims: Api<PersistentVolumeClaim>,
+    services: Api<Service>,
+    endpoints: Api<EndpointSlice>,
 }
 
 impl Cluster {
@@ -75,6 +80,7 @@ impl Cluster {
             storage_class: None,
             overlay_image: checkout_image("CORRAL_OVERLAY_IMAGE"),
             image_pull_secrets: Vec::new(),
+            reach: ReachConfig::default(),
         };
         let sandbox = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("agents.x-k8s.io", "v1beta1", "Sandbox"),
@@ -90,7 +96,9 @@ impl Cluster {
             sandboxes: Api::namespaced_with(client.clone(), &namespace, &sandbox),
             pods: Api::namespaced(client.clone(), &namespace),
             secrets: Api::namespaced(client.clone(), &namespace),
-            claims: Api::namespaced(client, &namespace),
+            claims: Api::namespaced(client.clone(), &namespace),
+            services: Api::namespaced(client.clone(), &namespace),
+            endpoints: Api::namespaced(client, &namespace),
             namespace,
         })
     }
@@ -618,6 +626,106 @@ async fn outdated(cluster: Arc<Cluster>, id: SandboxId) {
         "a start from stopped takes the spec it is given"
     );
     assert_eq!(cluster.home_marker(&id).await, "kept\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reach_makes_a_service_whose_address_is_pending_without_a_pool() {
+    let _namespace = NAMESPACE.lock().await;
+    let Some(cluster) = Cluster::connect(1).await else {
+        return;
+    };
+    let cluster = Arc::new(cluster);
+    let id = cluster.create("reached").await;
+    let scenario = tokio::spawn(reach(cluster.clone(), id.clone())).await;
+    cluster.engine.delete(&id).await.unwrap();
+    if let Err(failure) = scenario {
+        std::panic::resume_unwind(failure.into_panic());
+    }
+    let service = format!("{}-reach", id.0);
+    wait_until(
+        "the reached sandbox and its Service removed",
+        GONE_WITHIN,
+        || async {
+            cluster.sandboxes.get_opt(&id.0).await.unwrap().is_none()
+                && cluster.services.get_opt(&service).await.unwrap().is_none()
+        },
+    )
+    .await;
+}
+
+// The kind harness has no load balancer, so the address stays pending.
+async fn reach(cluster: Arc<Cluster>, id: SandboxId) {
+    let service = format!("{}-reach", id.0);
+    let ports = vec![
+        Port::parse("8080/tcp").unwrap(),
+        Port::parse("8080/udp").unwrap(),
+    ];
+    let reaching = SandboxSpec {
+        reach: Some(ReachRequest::new(ports.clone()).unwrap()),
+        ..spec("reached")
+    };
+    let pending = Some(Reached {
+        address: None,
+        ports,
+    });
+    assert_eq!(cluster.engine.reach(&id).await.unwrap(), None);
+
+    let started = cluster
+        .engine
+        .start(&id, Some(&reaching), boot(&[]), READY_WITHIN)
+        .await
+        .unwrap();
+    assert_eq!(started.readiness, Readiness::Ready);
+    assert_eq!(cluster.engine.reach(&id).await.unwrap(), pending);
+    let made = cluster.services.get(&service).await.unwrap();
+    assert_eq!(
+        made.spec.and_then(|spec| spec.type_).as_deref(),
+        Some("LoadBalancer")
+    );
+    let sandbox = cluster.sandboxes.get(&id.0).await.unwrap();
+    let owner = made.metadata.owner_references.unwrap_or_default();
+    assert_eq!(
+        owner
+            .iter()
+            .map(|owner| (owner.kind.as_str(), owner.uid.as_str()))
+            .collect::<Vec<_>>(),
+        [("Sandbox", sandbox.metadata.uid.as_deref().unwrap())],
+        "the Service goes with its Sandbox"
+    );
+    let selected = ListParams::default().labels(&format!("kubernetes.io/service-name={service}"));
+    wait_until(
+        "the Service to select the sandbox's pod",
+        READY_WITHIN,
+        || async {
+            let slices = cluster.endpoints.list(&selected).await.unwrap();
+            slices
+                .items
+                .iter()
+                .flat_map(|slice| slice.endpoints.iter().flatten())
+                .filter_map(|endpoint| endpoint.target_ref.as_ref()?.name.as_deref())
+                .any(|pod| pod == id.0)
+        },
+    )
+    .await;
+
+    cluster.engine.stop(&id).await.unwrap();
+    assert_eq!(
+        cluster.engine.reach(&id).await.unwrap(),
+        pending,
+        "asleep, a sandbox keeps its Service"
+    );
+
+    let started = cluster
+        .engine
+        .start(&id, Some(&spec("reached")), boot(&[]), READY_WITHIN)
+        .await
+        .unwrap();
+    assert_eq!(started.readiness, Readiness::Ready);
+    assert_eq!(cluster.engine.reach(&id).await.unwrap(), None);
+    assert!(
+        cluster.services.get_opt(&service).await.unwrap().is_none(),
+        "a start without reach removes the Service"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -527,6 +527,53 @@
         }
       }
     },
+    "reach": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "maxPerMember": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "ports": {
+          "description": "any, or a list of ports such as 8080/tcp.",
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "const": "any"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{0,4}/(tcp|udp)$"
+              }
+            }
+          ]
+        },
+        "addressPool": {
+          "type": "string"
+        },
+        "loadBalancerClass": {
+          "type": "string"
+        },
+        "annotations": {
+          "$ref": "#/$defs/stringMap"
+        }
+      }
+    },
     "catalog": {
       "type": "object",
       "additionalProperties": false,

@@ -3,6 +3,7 @@
 # from the pod network for the internet. The keys and host key come from existing Secrets, as
 # under Argo CD, which renders with helm template. The running limit and the catalog are locked
 # in Settings, and a registry the admin adds there reads its password from CORRAL_GHCR_TOKEN.
+# A sandbox with reach takes its address from the MetalLB pool named default.
 baseUrl: https://corral.example.com
 trustForwardedFor: true
 ssh:
@@ -41,6 +42,8 @@ sandboxes:
 keepOnUninstall: true
 limits:
   maxRunning: 10
+reach:
+  addressPool: default
 catalog:
   images:
     - key: ubuntu
