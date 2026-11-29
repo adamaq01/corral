@@ -125,6 +125,20 @@ impl CloudflareTunnels {
         }))
     }
 
+    /// What `called` answered, or success when the tunnel is no longer among those not deleted,
+    /// since Cloudflare refuses calls made to a tunnel it has deleted.
+    async fn unless_gone(&self, tunnel: &TunnelRef, called: Result<()>) -> Result<()> {
+        let Err(error) = called else {
+            return Ok(());
+        };
+        let tunnels = format!("{}/cfd_tunnel", self.account);
+        let query = [("uuid", tunnel.id.as_str()), ("is_deleted", "false")];
+        match self.find(&tunnels, &query, "id", &tunnel.id).await {
+            Ok(None) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
     async fn make(&self, path: &str, body: &Value) -> Result<String> {
         let created: Created = self.api.send(Method::POST, path, body).await?;
         Ok(created.id)
@@ -169,10 +183,8 @@ impl Tunnels for CloudflareTunnels {
         ingress.push(json!({"service": "http_status:404"}));
         let configurations = format!("{}/cfd_tunnel/{}/configurations", self.account, tunnel.id);
         let body = json!({"config": {"ingress": ingress}});
-        self.api
-            .send::<Value>(Method::PUT, &configurations, &body)
-            .await
-            .map(drop)
+        let put = self.api.put_unless_missing(&configurations, &body).await;
+        self.unless_gone(tunnel, put).await
     }
 
     async fn publish(
@@ -278,7 +290,11 @@ impl Tunnels for CloudflareTunnels {
 
     async fn delete(&self, tunnel: &TunnelRef) -> Result<()> {
         let path = format!("{}/cfd_tunnel/{}", self.account, tunnel.id);
-        self.api.delete(&format!("{path}/connections")).await?;
-        self.api.delete(&path).await
+        let deleted = async {
+            self.api.delete(&format!("{path}/connections")).await?;
+            self.api.delete(&path).await
+        };
+        let deleted = deleted.await;
+        self.unless_gone(tunnel, deleted).await
     }
 }

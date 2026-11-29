@@ -138,6 +138,16 @@ async fn route_through(server: &MockServer, tunnel_id: &str) {
         .await;
 }
 
+/// The lookup of the tunnel by its id among the tunnels not deleted, answering `listed`.
+async fn tunnel_listed(server: &MockServer, listed: Value) {
+    api("GET", "/accounts/acc-1/cfd_tunnel")
+        .and(query_param("uuid", TUNNEL))
+        .and(query_param("is_deleted", "false"))
+        .respond_with(answer(listed))
+        .mount(server)
+        .await;
+}
+
 async fn existing_application(server: &MockServer) {
     api("GET", "/accounts/acc-1/access/apps")
         .and(query_param("domain", HOSTNAME))
@@ -624,6 +634,109 @@ async fn delete_of_a_tunnel_already_gone_succeeds() {
         .await;
 
     tunnels.delete(&tunnel()).await.unwrap();
+}
+
+#[tokio::test]
+async fn set_ingress_of_a_tunnel_that_is_gone_succeeds() {
+    let configurations = format!("/accounts/acc-1/cfd_tunnel/{TUNNEL}/configurations");
+    let (server, tunnels) = cloudflare().await;
+    api("PUT", &configurations)
+        .respond_with(failure(404, 1003, "Tunnel not found"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    tunnels.set_ingress(&tunnel(), &[]).await.unwrap();
+
+    let (server, tunnels) = cloudflare().await;
+    api("PUT", &configurations)
+        .respond_with(failure(400, 1055, "Tunnel is deleted"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    tunnel_listed(&server, json!([])).await;
+    tunnels.set_ingress(&tunnel(), &[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_of_a_tunnel_its_lookup_says_is_deleted_succeeds() {
+    let (server, tunnels) = cloudflare().await;
+    api(
+        "DELETE",
+        &format!("/accounts/acc-1/cfd_tunnel/{TUNNEL}/connections"),
+    )
+    .respond_with(failure(400, 1055, "Tunnel is deleted"))
+    .mount(&server)
+    .await;
+    tunnel_listed(&server, json!([])).await;
+
+    tunnels.delete(&tunnel()).await.unwrap();
+}
+
+#[tokio::test]
+async fn unpublish_after_the_tunnel_is_gone_succeeds() {
+    let (server, tunnels) = cloudflare().await;
+    existing_record(&server).await;
+    existing_application(&server).await;
+    tunnel_listed(&server, json!([])).await;
+    for gone in [
+        "/accounts/acc-1/access/apps/app-1",
+        "/zones/zone-1/dns_records/record-1",
+    ] {
+        api("DELETE", gone)
+            .respond_with(failure(404, 1032, "Not found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    tunnels
+        .unpublish(&tunnel(), &hostname(HOSTNAME))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unroute_after_the_tunnel_is_gone_succeeds() {
+    let (server, tunnels) = cloudflare().await;
+    route_through(&server, TUNNEL).await;
+    tunnel_listed(&server, json!([])).await;
+    api("DELETE", "/accounts/acc-1/teamnet/routes/route-1")
+        .respond_with(failure(404, 1003, "Route not found"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    tunnels.unroute(&tunnel(), ADDRESS).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_call_on_a_tunnel_that_still_exists_fails() {
+    let (server, tunnels) = cloudflare().await;
+    api(
+        "PUT",
+        &format!("/accounts/acc-1/cfd_tunnel/{TUNNEL}/configurations"),
+    )
+    .respond_with(failure(500, 10000, "Internal server error"))
+    .mount(&server)
+    .await;
+    api(
+        "DELETE",
+        &format!("/accounts/acc-1/cfd_tunnel/{TUNNEL}/connections"),
+    )
+    .respond_with(failure(500, 10000, "Internal server error"))
+    .mount(&server)
+    .await;
+    tunnel_listed(&server, json!([{"id": TUNNEL, "name": NAME}])).await;
+
+    for failed in [
+        tunnels.set_ingress(&tunnel(), &[]).await,
+        tunnels.delete(&tunnel()).await,
+    ] {
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            "cloudflare: 500 10000 Internal server error"
+        );
+    }
 }
 
 #[tokio::test]

@@ -68,7 +68,16 @@ impl Api {
 
     /// Deletes what is at `path`, and succeeds when nothing is.
     pub(crate) async fn delete(&self, path: &str) -> Result<()> {
-        let (status, envelope) = self.exchange(Method::DELETE, path, &[], None).await?;
+        self.unless_missing(Method::DELETE, path, None).await
+    }
+
+    /// Puts `body` at `path`, and succeeds when nothing is there.
+    pub(crate) async fn put_unless_missing(&self, path: &str, body: &Value) -> Result<()> {
+        self.unless_missing(Method::PUT, path, Some(body)).await
+    }
+
+    async fn unless_missing(&self, method: Method, path: &str, body: Option<&Value>) -> Result<()> {
+        let (status, envelope) = self.exchange(method, path, &[], body).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(());
         }

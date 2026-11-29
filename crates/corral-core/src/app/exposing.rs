@@ -408,8 +408,9 @@ impl Sandboxes {
     }
 
     /// Empties the ingress, so no public hostname is served while its Access application goes,
-    /// then removes, in order, the public hostnames, the route and the tunnel, then its token,
-    /// and leaves the sandbox exposing nothing.
+    /// then removes, in order, the public hostnames, the route and the tunnel, and leaves the
+    /// sandbox exposing nothing before its token goes, so a failure after the delete leaves no
+    /// tunnel to delete again.
     async fn tear_down(
         &self,
         tunnels: &dyn Tunnels,
@@ -428,14 +429,13 @@ impl Sandboxes {
             tunnels.unroute(&tunnel.r#ref, address).await?;
         }
         tunnels.delete(&tunnel.r#ref).await?;
-        self.setup.forget_secret(owner.id, tunnel.token).await?;
         let cleared = Exposures {
             ingress_version: exposures.ingress_version,
             ..Exposures::default()
         };
         self.keep_exposures(sandbox, cleared).await?;
         info!(sandbox = %sandbox.id.0, "deleted a sandbox's tunnel");
-        Ok(())
+        self.setup.forget_secret(owner.id, tunnel.token).await
     }
 
     async fn draw_hostname(
@@ -553,7 +553,7 @@ mod tests {
     use crate::fakes::{
         EngineCall, Logs, PROVIDER, TunnelCall, World, admin_proof, identity, sandbox_name,
     };
-    use crate::ports::{Ingress, Readiness, SANDBOX_FILE, SandboxRepo, SecretStore};
+    use crate::ports::{Ingress, Readiness, SANDBOX_FILE, SandboxRepo, SecretStore, Tunnels};
     use crate::{Error, Result};
 
     const ONLY_ME: ExposeHow = ExposeHow::Hostname {
@@ -1092,6 +1092,81 @@ mod tests {
         let calls = w.tunnels.calls().len();
         w.sandboxes.settle_all().await;
         assert_eq!(calls_since(&w, calls), [], "nothing is left to settle");
+    }
+
+    #[tokio::test]
+    async fn a_teardown_interrupted_after_the_tunnel_is_gone_finishes_on_the_next_settle() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap();
+        let mut stuck = exposures(&w, &adam, &main).await;
+        let token = stuck.tunnel.as_ref().unwrap().token;
+        w.tunnels.delete(&tunnel_of(&stuck)).await.unwrap();
+        stuck.tunnel.as_mut().unwrap().phase = TunnelPhase::Deleting;
+        w.sandbox_repo
+            .set_exposures(&main.id, &stuck, None)
+            .await
+            .unwrap();
+
+        let logs = Logs::capture();
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        assert_eq!(
+            exposures(&w, &adam, &main).await,
+            Exposures {
+                ingress_version: stuck.ingress_version,
+                ..Exposures::default()
+            }
+        );
+        let lines = logs.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("settled a sandbox's exposures"))
+                && !lines.iter().any(|line| line.contains(" WARN ")),
+            "{lines:?}"
+        );
+        assert!(
+            !calls_since(&w, calls)
+                .iter()
+                .any(|call| matches!(call, TunnelCall::Create(_))),
+            "no tunnel is made again"
+        );
+        assert!(w.secrets.get(adam.id, &[token]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_teardown_that_fails_after_the_delete_leaves_no_tunnel_to_delete() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        w.sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap();
+        let before = exposures(&w, &adam, &main).await;
+
+        w.secrets.fail_next_remove();
+        let failed = w
+            .sandboxes
+            .unexpose(&adam, &main.name, port("8080/tcp"))
+            .await;
+        assert!(matches!(failed, Err(Error::Internal { .. })), "{failed:?}");
+        assert_eq!(
+            exposures(&w, &adam, &main).await,
+            Exposures {
+                ingress_version: before.ingress_version,
+                ..Exposures::default()
+            },
+            "the store forgets the tunnel once it is deleted"
+        );
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        assert_eq!(calls_since(&w, calls), [], "nothing is left to delete");
     }
 
     #[tokio::test]

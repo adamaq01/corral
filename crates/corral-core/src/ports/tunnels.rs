@@ -33,14 +33,16 @@ pub struct Ingress {
 }
 
 /// A tunnelling service that carries sandboxes' ports out of the home network. Every call is
-/// idempotent, so making the calls of a failed exposure again finishes it.
+/// idempotent, so making the calls of a failed exposure again finishes it, and the calls that
+/// take something off a tunnel succeed once the tunnel itself is gone.
 #[async_trait]
 pub trait Tunnels: Send + Sync {
     /// The domain every public hostname is under, such as `corral.example`.
     fn domain(&self) -> &str;
     /// Creates the tunnel `name`, or returns the one that already has that name, with its token.
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)>;
-    /// Sets the tunnel's ingress to `rules`, in place of the rules it had.
+    /// Sets the tunnel's ingress to `rules`, in place of the rules it had, and succeeds when the
+    /// tunnel is gone.
     async fn set_ingress(&self, tunnel: &TunnelRef, rules: &[Ingress]) -> Result<()>;
     /// Points `hostname` at the tunnel for `audience`, `email` being who "Only me" lets in. It
     /// reuses what the tunnel already has for the hostname, and refuses with `Conflict` a

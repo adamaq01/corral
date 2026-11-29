@@ -262,4 +262,22 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn the_fake_counts_a_tunnel_it_deleted_as_cleared() {
+        let tunnels = MemoryTunnels::new("corral.example");
+        let (main, _) = tunnels.create("corral-main").await.unwrap();
+        tunnels.delete(&main).await.unwrap();
+        let hostname = Hostname::parse("adam.corral.example").unwrap();
+        let address = Ipv4Addr::new(100, 64, 0, 1);
+        tunnels.set_ingress(&main, &[]).await.unwrap();
+        tunnels.unpublish(&main, &hostname).await.unwrap();
+        tunnels.unroute(&main, address).await.unwrap();
+        tunnels.delete(&main).await.unwrap();
+        let (again, _) = tunnels.create("corral-main").await.unwrap();
+        assert_ne!(
+            again, main,
+            "a deleted tunnel is not made again by its name"
+        );
+    }
 }
