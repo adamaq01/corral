@@ -70,7 +70,8 @@ test.describe('an admin', () => {
 			createdAt: '2026-11-02T09:30:00Z',
 			provider: 'oidc',
 			subject: 'bob',
-			allowance: null
+			allowance: null,
+			hostnameTemplates: null
 		};
 		await page.route('**/api/admin/users', (route) => route.fulfill({ json: [bob] }));
 		await page.route('**/auth/local/accounts', (route) => route.fulfill({ json: [] }));

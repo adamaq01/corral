@@ -22,6 +22,7 @@ const sandbox: Sandbox = {
 	deleteAt: null,
 	repository: null,
 	reach: null,
+	exposures: { ports: [], privateAddress: null, needsRestart: false },
 	state: 'running'
 };
 
@@ -33,7 +34,8 @@ const catalog: Catalog = {
 	defaultsWithdrawn: false,
 	maxSandboxes: 8,
 	ssh: { host: lan, port: 2222 },
-	reach: { offered: false, ports: 'any' }
+	reach: { offered: false, ports: 'any' },
+	public: { offered: false }
 };
 
 test('copy buttons work on a plain HTTP origin', async ({ page, context, baseURL }) => {

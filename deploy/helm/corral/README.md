@@ -54,7 +54,8 @@ In the sandbox namespace (`<release>-sandboxes` by default, created by the chart
 
 Corral then makes, for each sandbox, a `Sandbox`, its home claim `home-<id>` and the Secrets
 `<id>-env` and `<id>-home`, and for a sandbox with reach a Service `<id>-reach` (see
-[Reach](#reach)). The id is `<handle>-<sandbox>-<6 hex>` (`sbx-<12 hex>` for an older
+[Reach](#reach)). Once public reach is on, each sandbox's pod also runs a `connector` container
+(see [Public reach](#public-reach)). The id is `<handle>-<sandbox>-<6 hex>` (`sbx-<12 hex>` for an older
 sandbox), and each of these objects and the pod carry the labels and annotations
 `corral.adamaq01.fr/owner` (the handle), `corral.adamaq01.fr/user-id` and
 `corral.adamaq01.fr/sandbox` (the name), so a released volume tells whose it was. The pod runs
@@ -102,8 +103,8 @@ plain `helm install` without `--version`.
    ```
 
    `../examples/` holds complete values files: `minimal.yaml`, `homelab.yaml` (OIDC,
-   CloudNativePG, OpenBao, Gateway API, MetalLB) and `postgres-ingress.yaml` (an existing
-   Postgres, a Vault token, an Ingress, a NodePort).
+   CloudNativePG, OpenBao, Gateway API, MetalLB, Cloudflare Tunnel) and `postgres-ingress.yaml`
+   (an existing Postgres, a Vault token, an Ingress, a NodePort).
 
 2. Install:
 
@@ -146,13 +147,18 @@ with the path of the offending value. The required combinations:
   `read`, `update`, `delete` and `list` on `<mount>/data/<pathPrefix>/*` and
   `<mount>/metadata/<pathPrefix>/*`.
 - With `database.kind: postgres`: `database.postgres.url`.
+- With `tunnel.cloudflare.enabled`: `accountId`, `zoneId`, the zone's `domain` and `apiToken`.
+  The config names the variable `CORRAL_CLOUDFLARE_API_TOKEN`, which the chart sets from
+  `apiToken`, so the token never sits in the ConfigMap.
+- With `public.enabled: true`: `tunnel.cloudflare.enabled`.
 - With `catalog.defaults`: both `image` and `size`.
 - Either `ingress` or `httpRoute`, not both.
 
 A secret value (`identity.oidc.clientSecret`, `secretStore.vault.auth.token`,
-`database.postgres.url`, a registry's `password`) is either `existingSecret` and `key`, naming a
-Secret in the release namespace, or `value`, which the chart stores in a Secret of its own.
-`value` puts the secret in your values file and in the release history; prefer `existingSecret`.
+`database.postgres.url`, a registry's `password`, `tunnel.cloudflare.apiToken`) is either
+`existingSecret` and `key`, naming a Secret in the release namespace, or `value`, which the chart
+stores in a Secret of its own. `value` puts the secret in your values file and in the release
+history; prefer `existingSecret`.
 
 `keys.existingSecret` names a Secret with `CORRAL_SESSION_KEY`, `CORRAL_SECRETS_KEY` and
 `CORRAL_GATE_SECRET`, such as one made from `corral-server keys generate`.
@@ -308,8 +314,8 @@ string, request body, or anything an SSH session carries.
 - A sandbox pod's init container runs as root, only the overlay's static `corral-init`, which
   writes the sandbox user's account files; the sandbox container runs as uid 1000. The sandbox
   namespace enforces the `baseline` Pod Security level, which allows both.
-- The `corral` command in a sandbox (`corral status`, `restart`, `sleep`, `delete --confirm`)
-  reaches Corral's API at its Service, `http://<release>.<namespace>.svc`, which the
+- The `corral` command in a sandbox (`corral status`, `reach`, `expose`, `unexpose`, `restart`,
+  `sleep`, `delete --confirm`) reaches Corral's API at its Service, `http://<release>.<namespace>.svc`, which the
   NetworkPolicy leaves open on the HTTP port.
 - Users can also name an image of their own once the admin allows it in Settings or
   `catalog.namedImages.enabled` does, from the registries it lists and up to the download size it
@@ -358,6 +364,187 @@ A change to a sandbox's ports takes effect at its next start from sleep, which a
 Service, and a removed reach removes the Service at that start. The address stays as long as the
 Service does, through sleep and wake. Asleep, the sandbox does not answer on it. The Services use
 `externalTrafficPolicy: Local`, so a sandbox sees each client's own address.
+
+## Public reach
+
+Public reach exposes a sandbox's ports outside the home network through a Cloudflare Tunnel of
+the sandbox's own. The sandbox's member exposes each port from its **Reach** card or with
+`corral expose` inside it, in one of two ways:
+
+- An HTTP or HTTPS port at a public hostname, such as `https://bob.example.com`. Cloudflare
+  Access lets only the member open it, unless the member chooses **Anyone**.
+- Any TCP or UDP port at the sandbox's private address on the tunnel's private network, such as
+  `10.96.140.17:5432`. Devices enrolled in your Cloudflare Zero Trust organization reach it
+  through WARP, the Cloudflare One client.
+
+Once public reach is on, each sandbox's pod runs a second container, `connector`, beside the
+sandbox's own. It runs `cloudflared` for the sandbox's tunnel, and idles while the sandbox
+exposes nothing, so a first exposure needs no restart. A sandbox started before public reach was
+turned on gets the connector at its next start, and says **Restart to apply** until then. The
+connector's requests and limits, outside the sandbox's size, are `sandboxes.connectorResources`.
+By default it requests `50m` of CPU and `64Mi` of memory, and its memory limit is `256Mi`.
+[docs/images.md](../../../docs/images.md#the-connector-beside-a-sandbox) has what it does.
+
+### The Cloudflare API token
+
+Corral calls the Cloudflare API with a custom API token that has these permissions, as the
+Cloudflare dashboard names them:
+
+- **Account** > **Cloudflare Tunnel** > **Edit**, for the tunnels, their configuration and their
+  private network routes.
+- **Account** > **Access: Apps and Policies** > **Edit**, for the Access applications and their
+  policies.
+- **Zone** > **DNS** > **Edit**, for the public hostnames' DNS records.
+
+Limit the token to your account and to the zone that the public hostnames are under. The zone's
+**Overview** page shows the account ID and the zone ID. The token goes in
+`tunnel.cloudflare.apiToken`, a secret value, and the rest beside it:
+
+```yaml
+tunnel:
+  cloudflare:
+    enabled: true
+    accountId: 0123456789abcdef0123456789abcdef
+    zoneId: fedcba9876543210fedcba9876543210
+    domain: example.com
+    apiToken:
+      existingSecret: corral-cloudflare
+      key: api-token
+public:
+  enabled: true
+```
+
+`domain` is the zone's domain, and every public hostname is under it. `public.enabled`,
+`public.maxPerMember` and `public.templates` decide whether members may expose ports, how many
+each may expose at once (4 by default), and how public hostnames are named. Each one the values
+set is locked in Settings, and one left empty is set there, under **Reach** > **Public**.
+
+### What Corral makes and deletes at Cloudflare
+
+- For each sandbox that exposes a port, a remotely managed tunnel named `corral-<sandbox id>`.
+  Its configuration sends each public hostname to `http://localhost:<port>` in the sandbox, or
+  to `https://localhost:<port>` for an HTTPS port, whose certificate must be valid for the public
+  hostname unless the member marked it self-signed, when it goes unchecked. Any other hostname
+  gets a 404.
+- For each public hostname, a proxied CNAME record to `<tunnel id>.cfargotunnel.com`. An
+  **Only me** hostname also gets a self-hosted Access application named after it, with 24-hour
+  sessions and one policy, **Only me**, that allows the email address on the member's account.
+  An **Anyone** hostname has no Access application, so anyone on the internet can open it.
+- For a sandbox with a private port, a route of its private address, as a `/32`, to its tunnel,
+  with the comment `corral`.
+
+Unexposing a public hostname deletes its Access application, then its DNS record. Unexposing a
+sandbox's last private port deletes its route. Unexposing a sandbox's last port, or deleting the
+sandbox, deletes its Access applications, its DNS records, its route and its tunnel, in that
+order. Sleep and wake make no call to Cloudflare. A sleeping sandbox keeps its hostnames and its
+private address, and does not answer at them.
+
+Before Corral makes an object, it looks one up by that exact name or address, so a step that
+runs again reuses what an earlier run made. Corral never changes what it did not make. It
+refuses a hostname whose DNS record points elsewhere, and an address routed to another tunnel.
+When a call to Cloudflare fails, the port stays **being set up**, and the next change to the
+sandbox's exposed ports, or Corral's next start, finishes it.
+
+### Public hostnames
+
+Corral names a public hostname when its port is exposed, and the port keeps that name until it
+is unexposed. The name comes from an ordered list of [Jinja](https://jinja.palletsprojects.com)
+templates. Each template gives a whole hostname under `domain`, in lowercase labels of at most
+63 characters. Corral tries the templates first to last. A template that calls `random` gets
+three draws and any other template one, and Corral takes the first name that no other port
+holds. When every name is taken, Corral refuses the exposure and names the hostnames it tried.
+A template can use:
+
+- `user`, the member's handle.
+- `sandbox`, the sandbox's name.
+- `port`, the port's number.
+- `domain`, which is `tunnel.cloudflare.domain`.
+- `random(n)`, `n` random lowercase letters and digits, the first a letter, for `n` from 4 to
+  32.
+- `hash(n, ...)`, the first `n` hexadecimal characters of the SHA-256 of its other arguments,
+  for `n` from 4 to 64, so the same arguments always give the same name.
+
+Jinja's standard filters work too, and a list holds at most 8 templates. The default list gives
+a member's first port `bob.example.com`, and each of their other ports a name such as
+`k3x9q2m7a8c1d0ef-bob.example.com`:
+
+```yaml
+public:
+  templates:
+    - "{{ user }}.{{ domain }}"
+    - "{{ random(16) }}-{{ user }}.{{ domain }}"
+```
+
+A member's own list replaces the default list for that member alone. The admin sets it in
+**People**, with **Hostname templates…** in the member's menu, and **Use the defaults** removes
+it. Hostnames already exposed keep their names. For example, this list names a port after its
+sandbox, then after its sandbox and its number, and then after a hash of the three:
+
+```
+{{ sandbox }}-{{ user }}.{{ domain }}
+{{ port }}-{{ sandbox }}-{{ user }}.{{ domain }}
+{{ hash(8, user, sandbox, port) }}.{{ domain }}
+```
+
+Cloudflare's Universal SSL certificate covers the zone's domain and one level under it, such as
+`bob.example.com`. A hostname deeper than one level under the zone, such as
+`main.bob.example.com`, needs Cloudflare's Advanced Certificate Manager, a paid add-on. Without
+it, HTTPS to that hostname fails.
+
+### The Zero Trust setup
+
+A sandbox's private address is the cluster address of a Service, `<sandbox id>-private` in the
+sandbox namespace, which Corral makes with the sandbox's first private port. The Service goes
+with the sandbox, so its address is the same for the sandbox's whole life, asleep or awake. It
+declares each private port the sandbox exposes, since a Service forwards only the ports it
+declares, so the address answers on those ports alone. On the Docker engine, which Compose uses,
+the private address is the sandbox container's own and answers on every port the sandbox listens
+on. By default every device enrolled in your organization reaches every private address.
+
+Your Zero Trust organization needs a one-time setup, which Corral does not do. Step 1 serves
+public hostnames and the private network, and steps 2 to 5 serve the private network alone.
+Without them, a private port is exposed on Corral's side and no device reaches it. In the Zero
+Trust dashboard:
+
+1. Add VoidAuth, or another identity provider, as a login method, with
+   `https://<team name>.cloudflareaccess.com/cdn-cgi/access/callback` as its redirect URI.
+   Access signs members in with it, and WARP enrolls devices with it. The email address it
+   gives must be the one on the member's Corral account, since an **Only me** policy allows
+   that address alone.
+2. In Gateway's traffic settings, turn on **Allow Secure Web Gateway to proxy traffic** for
+   **TCP** and **UDP**.
+3. In each device profile's **Split Tunnels**, send the cluster's Service range through WARP:
+   the range Kubernetes gives Services their cluster addresses from, which
+   `kubectl cluster-info dump | grep service-cluster-ip-range` shows, such as `10.96.0.0/12`. In
+   **Include** mode, add the range. In **Exclude** mode, the default list holds `10.0.0.0/8`,
+   which contains a range such as `10.96.0.0/12`. Replace that entry with the parts of it outside
+   the range, for `10.96.0.0/12` these: `10.0.0.0/10`, `10.64.0.0/11`, `10.112.0.0/12` and
+   `10.128.0.0/9`.
+4. In **Device enrollment permissions**, add a rule that lets your members enroll, such as one
+   that includes their email addresses.
+5. Add Gateway network policies that keep each member to their own sandboxes: a **Block** policy
+   whose **Destination IP** is in the Service range, and above it, for each private address, an
+   **Allow** policy whose **Destination IP** is that address and whose **User Email** is its
+   member's.
+   Gateway applies the first network policy that matches. Each route names its tunnel,
+   `corral-<sandbox id>`, and the sandbox id starts with the member's handle unless it is an
+   older `sbx-` id.
+
+### What a member does
+
+A public hostname needs only a browser. `corral expose 8080` prints `https://bob.example.com`,
+and Access asks the member to sign in before an **Only me** hostname opens. To reach a private
+address, a member takes these steps:
+
+1. Install [WARP](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/)
+   on the device.
+2. In WARP, log in to Cloudflare Zero Trust with the team name the admin gives, and sign in
+   when it asks.
+3. Connect to `<address>:<port>`, as the sandbox's **Reach** card and `corral expose --private`
+   show it, such as `psql -h 10.96.140.17 -p 5432`.
+
+A program answers at the private address when it listens on every address, such as `0.0.0.0`,
+not on `127.0.0.1` alone.
 
 ## Lockout behind a tunnel
 

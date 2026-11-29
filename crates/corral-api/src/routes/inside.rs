@@ -11,9 +11,11 @@ use axum::{Json, Router};
 use chrono::Utc;
 use corral_core::app::CallingSandbox;
 
-use crate::dto::{ConfirmDeletion, SandboxDto, ScheduledDeletion};
+use crate::dto::{
+    ConfirmDeletion, ConnectorDto, ExposeChange, PathPort, SandboxDto, ScheduledDeletion,
+};
 use crate::error::ApiError;
-use crate::extract::JsonBody;
+use crate::extract::{JsonBody, PathParam};
 use crate::state::{AppState, shared};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -23,6 +25,12 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/sandbox/sleep", post(sleep))
         .route("/api/sandbox/stop", post(sleep))
         .route("/api/sandbox/delete", post(delete))
+        .route("/api/sandbox/connector", get(connector))
+        .route("/api/sandbox/expose", post(expose))
+        .route(
+            "/api/sandbox/expose/{port}",
+            axum::routing::delete(unexpose),
+        )
 }
 
 /// The sandbox whose current token the request carries as `Authorization: Bearer <token>`.
@@ -97,6 +105,40 @@ async fn delete(
         state.sandboxes.stop(calling.owner(), calling.name()).await
     });
     Ok((status, Json(ScheduledDeletion { delete_at })))
+}
+
+/// The tunnel the connector beside the sandbox runs, which only the sandbox's own token gets.
+async fn connector(
+    CurrentSandbox(calling): CurrentSandbox,
+    State(state): State<AppState>,
+) -> Result<Json<ConnectorDto>, ApiError> {
+    let connector = state.sandboxes.connector_state(&calling).await?;
+    Ok(Json(ConnectorDto::from(connector)))
+}
+
+async fn expose(
+    CurrentSandbox(calling): CurrentSandbox,
+    State(state): State<AppState>,
+    JsonBody(change): JsonBody<ExposeChange>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let (port, how) = change.parse()?;
+    let view = state
+        .sandboxes
+        .expose(calling.owner(), calling.name(), port, how)
+        .await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
+}
+
+async fn unexpose(
+    CurrentSandbox(calling): CurrentSandbox,
+    State(state): State<AppState>,
+    PathParam(PathPort(port)): PathParam<PathPort>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let view = state
+        .sandboxes
+        .unexpose(calling.owner(), calling.name(), port)
+        .await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
 }
 
 /// Runs `action` on its own: it ends the session that asked for it, whose connection may close

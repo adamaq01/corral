@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use corral_core::domain::{Handle, ImageKey, PictureUrl, SandboxDefaults, SizeKey, User, UserId};
+use corral_core::domain::{
+    Handle, HostnameTemplates, ImageKey, PictureUrl, SandboxDefaults, SizeKey, User, UserId,
+};
 use corral_core::ports::UserRepo;
 use corral_core::{Error, Result};
 use uuid::Uuid;
@@ -18,6 +20,7 @@ struct UserRow {
     role: String,
     status: String,
     created_at: DateTime<Utc>,
+    hostname_templates: Option<String>,
 }
 
 impl TryFrom<UserRow> for User {
@@ -36,8 +39,17 @@ impl TryFrom<UserRow> for User {
             role: variant("role", row.role)?,
             status: variant("status", row.status)?,
             created_at: row.created_at,
+            hostname_templates: row
+                .hostname_templates
+                .map(|text| parsed("hostname_templates", serde_json::from_str(&text)))
+                .transpose()?,
         })
     }
+}
+
+/// The templates as a JSON list of their text.
+fn templates_text(templates: &HostnameTemplates) -> String {
+    serde_json::Value::from(templates.as_slice().to_vec()).to_string()
 }
 
 #[async_trait]
@@ -45,8 +57,8 @@ impl UserRepo for Store {
     async fn by_subject(&self, subject: &str) -> Result<Option<User>> {
         let row: Option<UserRow> = on_pool!(self.pool, |pool| {
             sqlx::query_as(
-                "select id, subject, handle, email, picture, role, status, created_at \
-                 from users where subject = $1",
+                "select id, subject, handle, email, picture, role, status, created_at, \
+                 hostname_templates from users where subject = $1",
             )
             .bind(subject)
             .fetch_optional(pool)
@@ -59,8 +71,8 @@ impl UserRepo for Store {
     async fn by_handle(&self, handle: &Handle) -> Result<Option<User>> {
         let row: Option<UserRow> = on_pool!(self.pool, |pool| {
             sqlx::query_as(
-                "select id, subject, handle, email, picture, role, status, created_at \
-                 from users where handle = $1",
+                "select id, subject, handle, email, picture, role, status, created_at, \
+                 hostname_templates from users where handle = $1",
             )
             .bind(handle.as_str())
             .fetch_optional(pool)
@@ -73,8 +85,8 @@ impl UserRepo for Store {
     async fn get(&self, id: UserId) -> Result<Option<User>> {
         let row: Option<UserRow> = on_pool!(self.pool, |pool| {
             sqlx::query_as(
-                "select id, subject, handle, email, picture, role, status, created_at \
-                 from users where id = $1",
+                "select id, subject, handle, email, picture, role, status, created_at, \
+                 hostname_templates from users where id = $1",
             )
             .bind(id.0)
             .fetch_optional(pool)
@@ -87,9 +99,8 @@ impl UserRepo for Store {
     async fn insert(&self, user: &User) -> Result<()> {
         on_pool!(self.pool, |pool| {
             sqlx::query(
-                "insert into users \
-                 (id, subject, handle, email, picture, role, status, created_at) \
-                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                "insert into users (id, subject, handle, email, picture, role, status, \
+                 created_at, hostname_templates) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
             .bind(user.id.0)
             .bind(&user.subject)
@@ -99,6 +110,7 @@ impl UserRepo for Store {
             .bind(variant_name(&user.role))
             .bind(variant_name(&user.status))
             .bind(user.created_at)
+            .bind(user.hostname_templates.as_ref().map(templates_text))
             .execute(pool)
             .await
             .map(|_| ())
@@ -134,8 +146,8 @@ impl UserRepo for Store {
     async fn list(&self) -> Result<Vec<User>> {
         let rows: Vec<UserRow> = on_pool!(self.pool, |pool| {
             sqlx::query_as(
-                "select id, subject, handle, email, picture, role, status, created_at \
-                 from users order by created_at, id",
+                "select id, subject, handle, email, picture, role, status, created_at, \
+                 hostname_templates from users order by created_at, id",
             )
             .fetch_all(pool)
             .await
@@ -194,6 +206,22 @@ impl UserRepo for Store {
             image: parsed("default_image", ImageKey::parse(&image))?,
             size: parsed("default_size", SizeKey::parse(&size))?,
         }))
+    }
+
+    async fn set_hostname_templates(
+        &self,
+        id: UserId,
+        templates: Option<&HostnameTemplates>,
+    ) -> Result<()> {
+        on_pool!(self.pool, |pool| {
+            sqlx::query("update users set hostname_templates = $2 where id = $1")
+                .bind(id.0)
+                .bind(templates.map(templates_text))
+                .execute(pool)
+                .await
+                .map(drop)
+        })
+        .map_err(db_error)
     }
 
     async fn set_sandbox_defaults(&self, id: UserId, defaults: &SandboxDefaults) -> Result<()> {

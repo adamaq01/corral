@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 
 use super::lock;
-use crate::domain::{HomeFiles, ReachRequest, Reached, SandboxId, SandboxStatus};
+use crate::domain::{HomeFiles, Port, ReachRequest, Reached, SandboxId, SandboxStatus};
 use crate::ports::{
     Boot, EngineEvent, EventKind, Fact, Inspection, Readiness, SandboxEngine, SandboxSpec, Started,
     VariableMap,
@@ -28,6 +28,7 @@ pub enum EngineCall {
     },
     Stop(SandboxId),
     Delete(SandboxId),
+    PrivateAddress(SandboxId, Vec<Port>),
 }
 
 #[derive(Default)]
@@ -54,6 +55,8 @@ struct FakeSandbox {
     boot: Boot,
     /// `10.0.0.<n>` for the sandbox created `n`th.
     address: IpAddr,
+    /// `10.96.0.<n>` for the sandbox created `n`th.
+    private_address: Ipv4Addr,
     reach: Option<ReachRequest>,
 }
 
@@ -140,13 +143,14 @@ impl SandboxEngine for FakeEngine {
         }
         if !state.sandboxes.contains_key(id) {
             state.created += 1;
-            let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, state.created));
+            let n = state.created;
             state.sandboxes.insert(
                 id.clone(),
                 FakeSandbox {
                     status: SandboxStatus::Sleeping,
                     boot: Boot::default(),
-                    address,
+                    address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)),
+                    private_address: Ipv4Addr::new(10, 96, 0, n),
                     reach: None,
                 },
             );
@@ -241,5 +245,13 @@ impl SandboxEngine for FakeEngine {
             address: (!pending).then_some(sandbox.address),
             ports: reach.ports().to_vec(),
         }))
+    }
+
+    async fn private_address(&self, id: &SandboxId, ports: &[Port]) -> Result<Ipv4Addr> {
+        let mut state = lock(&self.state);
+        state
+            .calls
+            .push(EngineCall::PrivateAddress(id.clone(), ports.to_vec()));
+        Ok(state.sandbox(id)?.private_address)
     }
 }

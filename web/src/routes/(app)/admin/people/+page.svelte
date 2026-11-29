@@ -13,6 +13,7 @@
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import PageHeader from '#lib/components/page-header.svelte';
 	import AllowanceDialog from '#lib/components/people/allowance-dialog.svelte';
+	import HostnameTemplatesDialog from '#lib/components/people/hostname-templates-dialog.svelte';
 	import NewAccountDialog from '#lib/components/people/new-account-dialog.svelte';
 	import PeopleTable, { type RowDialog } from '#lib/components/people/people-table.svelte';
 	import ResetPasswordDialog from '#lib/components/people/reset-password-dialog.svelte';
@@ -32,12 +33,18 @@
 	);
 
 	const directory = new Remote(async (): Promise<Directory> => {
-		const [users, listed, limits] = await Promise.all([
+		const [users, listed, limits, exposing] = await Promise.all([
 			admin.users(),
 			accountsUrl === null ? [] : accounts(accountsUrl).list(),
-			settings.limits()
+			settings.limits(),
+			settings.publicSettings()
 		]);
-		return { users, accounts: listed, limit: limits.maxSandboxesPerMember.value };
+		return {
+			users,
+			accounts: listed,
+			limit: limits.maxSandboxesPerMember.value,
+			templates: exposing.templates.value
+		};
 	});
 
 	let refreshing = $state(false);
@@ -97,6 +104,15 @@
 			user.allowance
 				? `${user.handle} may have up to ${user.allowance.maxSandboxes} sandboxes`
 				: `${user.handle} has the usual limit again`
+		);
+	}
+
+	function templated(user: User) {
+		changed(user);
+		toast.success(
+			user.hostnameTemplates
+				? `${user.handle} has their own hostname templates`
+				: `${user.handle} uses the default hostname templates again`
 		);
 	}
 
@@ -202,6 +218,13 @@
 	</ConfirmDialog>
 {:else if shown?.dialog === 'allowance' && directory.value}
 	<AllowanceDialog bind:open user={shown.user} limit={directory.value.limit} onsaved={allowed} />
+{:else if shown?.dialog === 'hostname-templates' && directory.value}
+	<HostnameTemplatesDialog
+		bind:open
+		user={shown.user}
+		defaults={directory.value.templates}
+		onsaved={templated}
+	/>
 {:else if shown?.dialog === 'disable'}
 	{@const user = shown.user}
 	<ConfirmDialog

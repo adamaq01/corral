@@ -4,7 +4,8 @@ use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::dto::{
     AllowanceChange, CatalogChangeDto, CatalogDto, CatalogSettings, ConfirmDeletion,
-    DeleteFromInside, KeyDto, LimitsChangeDto, LimitsSettings, Me, NewKey, OwnedSandbox,
+    DeleteFromInside, ExposeChange, HostnameTemplatesChange, KeyDto, LimitsChangeDto,
+    LimitsSettings, Me, NewKey, OwnedSandbox, PublicSettingsChangeDto, PublicSettingsDto,
     ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
     SandboxDetailsDto, SandboxDto, ScheduledDeletion, UserDto, Wake,
 };
@@ -40,6 +41,7 @@ impl TypeScript {
             .add::<SandboxDto>()
             .add::<SandboxStatus>()
             .add::<ReachRequest>()
+            .add::<ExposeChange>()
             .add::<Wake>()
             .add::<ConfirmDeletion>()
             .add::<ScheduledDeletion>()
@@ -59,12 +61,15 @@ impl TypeScript {
             .add::<SharedEntryChangeDto>()
             .add::<UserDto>()
             .add::<AllowanceChange>()
+            .add::<HostnameTemplatesChange>()
             .add::<CatalogSettings>()
             .add::<CatalogChangeDto>()
             .add::<LimitsSettings>()
             .add::<LimitsChangeDto>()
             .add::<ReachSettingsDto>()
             .add::<ReachSettingsChangeDto>()
+            .add::<PublicSettingsDto>()
+            .add::<PublicSettingsChangeDto>()
             .add::<RegistriesSettings>()
             .add::<RegistryChangeDto>()
             .add::<ProviderListing>()

@@ -262,3 +262,94 @@ test('reach asked for on the sandbox page waits for a restart, sleeps with it, a
 		await page.request.delete('/api/me');
 	}
 });
+
+test('a port exposed from the Reach card shows its public hostname until it is unexposed', async ({
+	page,
+	baseURL
+}) => {
+	test.setTimeout(240_000);
+	const member = { username: 'tess', password: randomBytes(18).toString('base64') };
+	const admin = await request.newContext({ baseURL, storageState: session('admin') });
+	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
+	expect(created.ok(), await created.text()).toBe(true);
+	await admin.dispose();
+
+	try {
+		await page.goto('/sign-in');
+		await signIn(page, member);
+		await expect(page).toHaveURL('/sandboxes');
+		const sandbox = await page.request.post('/api/sandboxes', { data: { name: 'main' } });
+		expect(sandbox.status(), await sandbox.text()).toBe(201);
+		await page.goto('/sandboxes/main');
+		await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
+
+		const part = page
+			.locator('[data-slot="card"]')
+			.filter({ has: page.locator('[data-slot="card-title"]', { hasText: /^Reach$/ }) })
+			.getByRole('group', { name: 'Public', exact: true });
+		const dialog = page.getByRole('dialog', { name: 'Expose a port' });
+		const expose = async () => {
+			await part.getByRole('button', { name: 'Expose a port' }).click();
+			await dialog.getByLabel('Port', { exact: true }).fill('8080/tcp');
+			await dialog.getByRole('radio', { name: 'Anyone' }).click();
+			await dialog.getByRole('button', { name: 'Expose', exact: true }).click();
+		};
+		const exposures = async () =>
+			(await (await page.request.get('/api/sandboxes/main')).json()).exposures;
+
+		await test.step('exposed, the port answers at a public hostname drawn for its owner', async () => {
+			await expect(part).toContainText('Nothing is exposed outside the home network.');
+			await part.getByRole('button', { name: 'Expose a port' }).click();
+			await dialog.getByLabel('Port', { exact: true }).fill('8080/tcp');
+			await expect(dialog.getByRole('radio', { name: 'Only me' })).toHaveAccessibleDescription(
+				'Needs an email address on your account; this one has none.'
+			);
+			await dialog.getByRole('button', { name: 'Cancel' }).click();
+			await expect(dialog).toBeHidden();
+
+			await expose();
+			await expect(dialog).toBeHidden();
+			await expect(page.getByText('Exposed 8080/tcp at https://tess.corral.example')).toBeVisible();
+			const row = part.getByRole('listitem');
+			await expect(row.getByRole('link', { name: 'https://tess.corral.example' })).toBeVisible();
+			await expect(row).toContainText('Anyone');
+			await expect(row).not.toContainText('Being set up');
+			expect(await exposures()).toEqual({
+				ports: [
+					{
+						port: { number: 8080, protocol: 'tcp' },
+						kind: 'hostname',
+						hostname: 'tess.corral.example',
+						origin: 'http',
+						insecure: false,
+						audience: 'anyone',
+						pending: false,
+						removing: false
+					}
+				],
+				privateAddress: null,
+				needsRestart: false
+			});
+		});
+
+		await test.step('exposed twice, the port is refused with the reason', async () => {
+			await expose();
+			await expect(dialog.getByRole('alert')).toHaveText(
+				'invalid: port 8080/tcp is already exposed'
+			);
+			await dialog.getByRole('button', { name: 'Cancel' }).click();
+			await expect(part.getByRole('listitem')).toHaveCount(1);
+		});
+
+		await test.step('unexposed, the hostname goes', async () => {
+			await part.getByRole('button', { name: 'Unexpose 8080/tcp' }).click();
+			await page.getByRole('alertdialog').getByRole('button', { name: 'Unexpose' }).click();
+			await expect(page.getByText('Unexposed 8080/tcp', { exact: true })).toBeVisible();
+			await expect(part.getByRole('listitem')).toHaveCount(0);
+			await expect(part).toContainText('Nothing is exposed outside the home network.');
+			expect(await exposures()).toEqual({ ports: [], privateAddress: null, needsRestart: false });
+		});
+	} finally {
+		await page.request.delete('/api/me');
+	}
+});

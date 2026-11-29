@@ -1,5 +1,6 @@
 <script lang="ts">
 	import * as settings from '#lib/api/settings.js';
+	import HostnameTemplates from '#lib/components/hostname-templates.svelte';
 	import ListSkeleton from '#lib/components/list-skeleton.svelte';
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import ConfigBadge from '#lib/components/settings/config-badge.svelte';
@@ -13,16 +14,36 @@
 	import {
 		ALLOWED_PORTS_RULE,
 		allowedPorts,
+		publicChange,
+		publicView,
 		reachChange,
 		reachView,
-		type AllowedPortsForm
+		type AllowedPortsForm,
+		type PublicView,
+		type ReachView
 	} from '#lib/settings.js';
 
-	const form = new SettingsForm(
-		async () => reachView(await settings.reach()),
-		(view) => settings.setReach(reachChange(view)),
+	type View = { reach: ReachView; public: PublicView };
+
+	const form: SettingsForm<View> = new SettingsForm(
+		async () => {
+			const [reach, exposing] = await Promise.all([settings.reach(), settings.publicSettings()]);
+			return { reach: reachView(reach), public: publicView(exposing) };
+		},
+		async (view) => {
+			const saved = form.loaded.value;
+			if (changed(view.reach, saved?.reach)) {
+				await settings.setReach(reachChange(view.reach));
+			}
+			if (changed(view.public, saved?.public)) {
+				await settings.setPublicSettings(publicChange(view.public));
+			}
+		},
 		'Saved the reach settings'
 	);
+
+	const changed = (edited: unknown, saved: unknown) =>
+		JSON.stringify(edited) !== JSON.stringify(saved);
 
 	const choices: { allow: AllowedPortsForm['allow']; label: string; hint: string }[] = [
 		{ allow: 'any', label: 'Any port', hint: 'Members choose any TCP or UDP port but 22.' },
@@ -39,7 +60,8 @@
 {:else if !form.edited}
 	<ListSkeleton what="the reach settings" />
 {:else}
-	{@const view = form.edited}
+	{@const view = form.edited.reach}
+	{@const exposing = form.edited.public}
 	{@const ports = view.ports}
 	{@const only = ports.value.allow === 'only'}
 	{@const listed = allowedPorts(ports.value.text)}
@@ -153,6 +175,75 @@
 						</Field.Field>
 					{/if}
 				</Field.Set>
+			</Card.Content>
+		</Card.Root>
+
+		<Card.Root>
+			<Card.Header>
+				<Card.Title><h2>Public</h2></Card.Title>
+				<Card.Description>
+					Whether members may expose their sandboxes' ports through the tunnel: at public hostnames,
+					or at private addresses for members running WARP.
+				</Card.Description>
+			</Card.Header>
+			<Card.Content class="grid gap-6">
+				<Field.Field orientation="horizontal">
+					<Switch
+						id="public-enabled"
+						disabled={exposing.enabled.locked || !exposing.tunnelAvailable}
+						aria-describedby={exposing.enabled.locked
+							? 'public-enabled-locked public-enabled-hint'
+							: 'public-enabled-hint'}
+						bind:checked={exposing.enabled.value}
+					/>
+					<Field.Content>
+						<div class="flex flex-wrap items-center gap-2">
+							<Field.Label for="public-enabled">Members may expose ports</Field.Label>
+							{#if exposing.enabled.locked}
+								<ConfigBadge state="locked" id="public-enabled-locked" />
+							{/if}
+						</div>
+						<Field.Description id="public-enabled-hint">
+							{#if exposing.tunnelAvailable}
+								Turning it off refuses new exposures; the ports exposed now stay.
+							{:else}
+								Set a tunnel in the config file first.
+							{/if}
+						</Field.Description>
+					</Field.Content>
+				</Field.Field>
+
+				<Field.Field class="sm:max-w-sm">
+					<div class="flex flex-wrap items-center gap-2">
+						<Field.Label for="public-max-per-member">Exposed ports per member</Field.Label>
+						{#if exposing.maxPerMember.locked}
+							<ConfigBadge state="locked" id="public-max-per-member-locked" />
+						{/if}
+					</div>
+					<Input
+						id="public-max-per-member"
+						type="number"
+						inputmode="numeric"
+						min={1}
+						step={1}
+						required
+						disabled={exposing.maxPerMember.locked}
+						aria-describedby={exposing.maxPerMember.locked
+							? 'public-max-per-member-locked public-max-per-member-hint'
+							: 'public-max-per-member-hint'}
+						bind:value={exposing.maxPerMember.value}
+					/>
+					<Field.Description id="public-max-per-member-hint">
+						How many ports each member may expose at once, across their sandboxes. Lowering it
+						leaves the ports they expose.
+					</Field.Description>
+				</Field.Field>
+
+				<HostnameTemplates
+					id="public-templates"
+					locked={exposing.templates.locked}
+					bind:templates={exposing.templates.value}
+				/>
 			</Card.Content>
 		</Card.Root>
 	</SaveForm>

@@ -1,7 +1,8 @@
 #!/opt/corral/bin/sh
 # The sandbox user's login shell on every engine: the image's bash, or the overlay's, as a login
 # shell, with the overlay's commands at the end of PATH and, before an interactive login, the
-# motd, the notices of the last start and the reach, as Corral says it within 2 seconds.
+# motd, the notices of the last start, and the reach and what the sandbox exposes, as Corral says
+# them within 2 seconds.
 for shell in /bin/bash /usr/bin/bash /opt/corral/bin/bash; do
   [ -x "$shell" ] && break
 done

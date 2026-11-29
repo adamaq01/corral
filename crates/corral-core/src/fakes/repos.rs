@@ -7,10 +7,12 @@ use uuid::Uuid;
 
 use super::lock;
 use crate::domain::{
-    Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
-    TokenHash, User, UserId,
+    Exposure, Exposures, Handle, Hostname, HostnameTemplates, ReachRequest, Sandbox,
+    SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey, TokenHash, User, UserId,
 };
-use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo, past_reach_allowance};
+use crate::ports::{
+    Changed, KeyRepo, SandboxRepo, UserRepo, past_exposure_allowance, past_reach_allowance,
+};
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -31,6 +33,13 @@ pub struct MemorySandboxRepo {
     defaults: Mutex<BTreeMap<UserId, SandboxId>>,
     tokens: Mutex<BTreeMap<SandboxId, TokenHash>>,
     client_states: Mutex<BTreeMap<(SandboxId, String), String>>,
+}
+
+fn hostname_of(exposure: &Exposure) -> Option<&Hostname> {
+    match exposure {
+        Exposure::Hostname { hostname, .. } => Some(hostname),
+        Exposure::Private { .. } => None,
+    }
 }
 
 fn find<T: Clone>(items: &Mutex<Vec<T>>, matches: impl Fn(&T) -> bool) -> Option<T> {
@@ -95,7 +104,10 @@ impl UserRepo for MemoryUserRepo {
             .iter_mut()
             .find(|u| u.id == user.id)
             .ok_or_else(|| Error::NotFound(format!("user {}", user.handle)))?;
-        *stored = user.clone();
+        *stored = User {
+            hostname_templates: stored.hostname_templates.take(),
+            ..user.clone()
+        };
         Ok(())
     }
 
@@ -133,6 +145,17 @@ impl UserRepo for MemoryUserRepo {
     async fn set_sandbox_defaults(&self, id: UserId, defaults: &SandboxDefaults) -> Result<()> {
         if lock(&self.users).iter().any(|u| u.id == id) {
             lock(&self.sandbox_defaults).insert(id, defaults.clone());
+        }
+        Ok(())
+    }
+
+    async fn set_hostname_templates(
+        &self,
+        id: UserId,
+        templates: Option<&HostnameTemplates>,
+    ) -> Result<()> {
+        if let Some(user) = lock(&self.users).iter_mut().find(|u| u.id == id) {
+            user.hostname_templates = templates.cloned();
         }
         Ok(())
     }
@@ -216,7 +239,10 @@ impl SandboxRepo for MemorySandboxRepo {
                 "at most {max_per_owner} sandboxes per user"
             )));
         }
-        sandboxes.push(sandbox.clone());
+        sandboxes.push(Sandbox {
+            exposures: Exposures::default(),
+            ..sandbox.clone()
+        });
         Ok(())
     }
 
@@ -250,10 +276,12 @@ impl SandboxRepo for MemorySandboxRepo {
         at: DateTime<Utc>,
         token: &TokenHash,
         reach: Option<&ReachRequest>,
+        connector: bool,
     ) -> Result<()> {
         if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
             sandbox.started_at = Some(at);
             sandbox.reach_applied = reach.cloned();
+            sandbox.connector_applied = connector;
             lock(&self.tokens).insert(id.clone(), token.clone());
         }
         Ok(())
@@ -328,6 +356,66 @@ impl SandboxRepo for MemorySandboxRepo {
         sandbox.reach = reach.cloned();
         sandbox.reach_changed_at = Some(at);
         Ok(())
+    }
+
+    async fn set_exposures(
+        &self,
+        id: &SandboxId,
+        exposures: &Exposures,
+        max_per_member: Option<usize>,
+    ) -> Result<()> {
+        let mut sandboxes = lock(&self.sandboxes);
+        let Some(index) = sandboxes.iter().position(|s| s.id == *id) else {
+            return Ok(());
+        };
+        let (owner, before) = (
+            sandboxes[index].owner,
+            sandboxes[index].exposures.ports.len(),
+        );
+        let others = || sandboxes.iter().filter(|s| s.id != *id);
+        if let Some(max) = max_per_member {
+            let elsewhere: usize = others()
+                .filter(|s| s.owner == owner)
+                .map(|s| s.exposures.ports.len())
+                .sum();
+            let after = exposures.ports.len();
+            if after > before && elsewhere + after > max {
+                return Err(past_exposure_allowance(max));
+            }
+        }
+        for hostname in exposures.ports.iter().filter_map(hostname_of) {
+            if others().any(|s| {
+                s.exposures
+                    .ports
+                    .iter()
+                    .filter_map(hostname_of)
+                    .any(|h| h == hostname)
+            }) {
+                return Err(Error::Conflict(format!(
+                    "hostname {hostname} is already taken"
+                )));
+            }
+        }
+        if let Some(address) = exposures.private_address
+            && others().any(|s| s.exposures.private_address == Some(address))
+        {
+            return Err(Error::Conflict(format!(
+                "private address {address} is already taken"
+            )));
+        }
+        let mut kept = exposures.clone();
+        kept.ports.sort_by_key(Exposure::port);
+        sandboxes[index].exposures = kept;
+        Ok(())
+    }
+
+    async fn hostnames_taken(&self) -> Result<Vec<Hostname>> {
+        let mut taken: Vec<Hostname> = lock(&self.sandboxes)
+            .iter()
+            .flat_map(|s| s.exposures.ports.iter().filter_map(hostname_of).cloned())
+            .collect();
+        taken.sort();
+        Ok(taken)
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

@@ -45,7 +45,7 @@
 	import { powerInFlight, runPower, unsettled } from '#lib/sandbox-actions.svelte.js';
 	import { states, type Power } from '#lib/sandbox-status.js';
 
-	let { name, handle }: { name: string; handle: string } = $props();
+	let { name, handle, email }: { name: string; handle: string; email: string | null } = $props();
 
 	const sandbox = new Remote(() => sandboxes.get(name));
 	const catalog = new Remote(sandboxes.catalog);
@@ -90,11 +90,18 @@
 	}
 
 	function unapplied(current: Sandbox): string | null {
-		const reach = current.reach?.stale ?? false;
-		if (current.staleSetup) {
-			return reach ? 'Your setup and the reach' : 'Your setup';
+		const changes: [boolean, string][] = [
+			[current.staleSetup, 'your setup'],
+			[current.reach?.stale ?? false, 'the reach'],
+			[current.exposures.needsRestart, 'public reach']
+		];
+		const changed = changes.filter(([stale]) => stale).map(([, what]) => what);
+		const last = changed.pop();
+		if (!last) {
+			return null;
 		}
-		return reach ? 'The reach' : null;
+		const listed = changed.length > 0 ? `${changed.join(', ')} and ${last}` : last;
+		return listed[0].toUpperCase() + listed.slice(1);
 	}
 
 	async function makeDefault() {
@@ -375,6 +382,8 @@
 			<SandboxReach
 				sandbox={current}
 				offer={catalog.value.reach}
+				publicOffer={catalog.value.public}
+				{email}
 				onchanged={() => sandbox.reload()}
 			/>
 		{/if}

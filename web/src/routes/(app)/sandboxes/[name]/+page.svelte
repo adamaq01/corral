@@ -6,5 +6,5 @@
 </script>
 
 {#key data.name}
-	<SandboxDetail name={data.name} handle={data.user.handle} />
+	<SandboxDetail name={data.name} handle={data.user.handle} email={data.user.email} />
 {/key}

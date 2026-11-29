@@ -15,13 +15,14 @@ read -r -a bases <<<"${CORRAL_OVERLAY_TEST_BASES:-ubuntu:24.04 debian:trixie-sli
 prefix=corral-overlay-test-$CORRAL_RUN_ID
 volume=$prefix-home
 server=$prefix-sandbox
+connector=$prefix-connector
 baked=$prefix-baked:test
 groups=$prefix-groups:test
 with_git=$prefix-git:test
 work=$(mktemp -d "${TMPDIR:-/tmp}/corral-overlay-test.XXXXXX")
 
 remove_resources() {
-  docker rm --force "$server" >/dev/null 2>&1 || true
+  docker rm --force "$connector" "$server" >/dev/null 2>&1 || true
   docker volume rm "$volume" >/dev/null 2>&1 || true
   docker rmi "$baked" "$groups" "$with_git" >/dev/null 2>&1 || true
 }
@@ -154,6 +155,8 @@ MANIFEST
   check "no CORRAL_ variable reaches the session" "" "$(ssh_run 'env | grep ^CORRAL_; true')"
   check "corral is on PATH" "corral acts on the Corral sandbox it runs in." \
     "$(ssh_run 'corral help | head -n 1')"
+  check "the connector's cloudflared is no command in a session" "" \
+    "$(ssh_run 'command -v cloudflared; true')"
   [[ "$(ssh_run 'hc --version')" =~ [0-9]+\.[0-9]+\.[0-9]+ ]] || fail "$base: hc --version"
   echo "ok - $base: hc is on PATH"
 
@@ -426,14 +429,17 @@ $1
 EOF
 }
 
-# The sandbox's JSON answer to GET /api/sandbox, with the reach $1.
+# The sandbox's JSON answer to GET /api/sandbox, with the reach $1 and the exposures $2, none by
+# default.
 answer_with_reach() {
+  local none='{"ports": [], "privateAddress": null}'
   local body="{\"ssh\": {\"username\": \"main.adam\"}, \"state\": \"running\", \"image\": \"alpine\",
-    \"size\": \"small\", \"reach\": $1}"
+    \"size\": \"small\", \"reach\": $1, \"exposures\": ${2:-$none}}"
   fake_corral "printf 'HTTP/1.1 200 OK\r\ncontent-length: ${#body}\r\nconnection: close\r\n\r\n%s' '$body'"
 }
 
-# An interactive login says the sandbox's reach when Corral answers within 2 seconds.
+# An interactive login says the sandbox's reach and what it exposes when Corral answers within 2
+# seconds.
 check_reach() {
   base=alpine:3.24
   stage_home_files '{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid",
@@ -443,9 +449,10 @@ check_reach() {
   docker exec -d -u 1000 "$server" /opt/corral/bin/busybox nc -lk -s 127.0.0.1 -p 8080 \
     -e /home/sandbox/fake-corral
 
-  answer_with_reach '{"requested": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
+  local reach='{"requested": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
     "protocol": "udp"}], "ports": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
     "protocol": "udp"}], "address": "192.168.2.241", "pending": false, "stale": false}'
+  answer_with_reach "$reach"
   local login
   login=$(interactive_login)
   check "an interactive login prints the reach after the motd" \
@@ -454,24 +461,122 @@ check_reach() {
 Reach       192.168.2.241, ports 8080/tcp, 9000/udp" \
     "$(grep -A2 '^settings in your home directory.$' <<<"$login")"
 
+  local exposures='{"ports": [{"port": {"number": 8080, "protocol": "tcp"}, "kind": "hostname",
+    "hostname": "adam.corral.example", "origin": "http", "insecure": false,
+    "audience": "only-me", "pending": false}, {"port": {"number": 53, "protocol": "udp"},
+    "kind": "private", "hostname": null, "origin": null, "insecure": false, "audience": null,
+    "pending": true}], "privateAddress": "100.64.0.1"}'
+  local public="Public      https://adam.corral.example, port 8080/tcp, Only me
+            Private: 100.64.0.1:53/udp, through WARP (being set up)"
+  answer_with_reach "$reach" "$exposures"
+  check "an interactive login prints what the sandbox exposes after its reach" \
+    "Reach       192.168.2.241, ports 8080/tcp, 9000/udp
+$public" \
+    "$(interactive_login | grep -A2 '^Reach')"
+
+  answer_with_reach null "$exposures"
+  check "a login of a sandbox without reach prints what it exposes" "$public" \
+    "$(interactive_login | grep -E -A1 '^(Reach|Public)')"
+
   answer_with_reach null
-  check "a login of a sandbox without reach says nothing of it" 0 \
-    "$(interactive_login | grep -c -E '^Reach|No reach' || true)"
+  check "a login of a sandbox without reach or exposures says nothing of either" 0 \
+    "$(interactive_login | grep -c -E '^Reach|^Public|No reach' || true)"
 
   fake_corral 'sleep 30'
   SECONDS=0
   login=$(interactive_login)
   ((SECONDS < 10)) || fail "$base: a login waited ${SECONDS}s for a Corral that does not answer"
   check "a login waits at most 2 seconds for Corral, then says nothing of the reach" 0 \
-    "$(grep -c -E '^Reach|No reach' <<<"$login" || true)"
+    "$(grep -c -E '^Reach|^Public|No reach' <<<"$login" || true)"
   docker rm --force "$server" >/dev/null
   docker volume rm "$volume" >/dev/null
+}
+
+# Prints what the function $2 prints once that is $1, or what it printed last after $3 seconds.
+eventually() {
+  local printed
+  for _ in $(seq "$(($3 * 2))"); do
+    printed=$("$2" 2>/dev/null || true)
+    [[ "$printed" == "$1" ]] && break
+    sleep 0.5
+  done
+  echo "$printed"
+}
+
+cloudflared_runs() { docker exec "$connector" /bin/busybox cat /cloudflared.runs; }
+cloudflared_running() { docker exec "$connector" /bin/busybox ps -o args | grep -c '^/bin/busybox sleep 1000$'; }
+
+# The connector beside a sandbox, as both engines run it: the overlay image's `corral connector`
+# under tini, in the sandbox's network namespace, without any capability and with the sandbox's
+# own token file at /etc/corral/sandbox.json. The sandbox here fakes Corral's API with
+# the answer in its /answer, and a fake cloudflared takes the real one's place.
+check_connector() {
+  base=connector
+  check "the overlay's cloudflared is the pinned release" "cloudflared version 2026.11.2" \
+    "$(docker run --rm --entrypoint /libexec/cloudflared "$overlay" --version | cut -d' ' -f1-3)"
+  check "the connector reads the CA bundle cloudflared verifies an HTTPS origin with" \
+    "/etc/ssl/certs/ca-certificates.crt -----BEGIN CERTIFICATE-----" \
+    "$(docker run --rm --cap-drop ALL --entrypoint /bin/busybox "$overlay" sh -c \
+      'test -s "$SSL_CERT_FILE" && echo "$SSL_CERT_FILE $(/bin/busybox head -c 27 "$SSL_CERT_FILE")"')"
+
+  local dir=$work/connector
+  mkdir -p "$dir/sandbox" "$dir/connector/etc/corral" "$dir/connector/libexec"
+  cat >"$dir/sandbox/fake-corral" <<'EOF2'
+#!/bin/sh
+cr=$(printf '\r')
+while IFS= read -r line && [ "$line" != "$cr" ]; do
+  case "$line" in GET* | [Aa]uthorization:*) printf '%s\n' "${line%"$cr"}" >>/asked ;; esac
+done
+body=$(cat /answer)
+printf 'HTTP/1.1 200 OK\r\ncontent-length: %s\r\nconnection: close\r\n\r\n%s' "${#body}" "$body"
+EOF2
+  echo '{"token": "tunnel-token-test", "privateAddress": "10.96.0.9", "ingressVersion": 1}' \
+    >"$dir/sandbox/answer"
+  chmod 0755 "$dir/sandbox/fake-corral"
+  cat >"$dir/connector/libexec/cloudflared" <<'EOF2'
+#!/bin/sh
+echo "TUNNEL_TOKEN=$TUNNEL_TOKEN $*" >>/cloudflared.runs
+exec /bin/busybox sleep 1000
+EOF2
+  chmod 0755 "$dir/connector/libexec/cloudflared"
+  echo '{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid", "sandbox": "main",
+    "token": "corral_sbx_test", "repository": null}' >"$dir/connector/etc/corral/sandbox.json"
+  chmod 0400 "$dir/connector/etc/corral/sandbox.json"
+
+  docker create --name "$server" --network none \
+    --mount "type=image,source=$overlay,target=/opt/corral" alpine:3.24 \
+    /opt/corral/bin/busybox nc -lk -s 127.0.0.1 -p 8080 -e /fake-corral >/dev/null
+  tar -C "$dir/sandbox" -cf - . | docker cp - "$server:/"
+  docker start "$server" >/dev/null
+  docker create --name "$connector" --network "container:$server" --cap-drop ALL \
+    --entrypoint /bin/tini "$overlay" -- /bin/corral connector >/dev/null
+  tar -C "$dir/connector" --owner=0 --group=0 --numeric-owner -cf - . |
+    docker cp - "$connector:/"
+  docker start "$connector" >/dev/null
+
+  check "a tunnel in Corral's answer runs cloudflared with its token" \
+    "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" \
+    "$(eventually "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" cloudflared_runs 30)"
+  check "the connector asks Corral with the sandbox's own token" \
+    "GET /api/sandbox/connector HTTP/1.1
+authorization: Bearer corral_sbx_test" \
+    "$(docker exec "$server" head -n 2 /asked | sed 's/^Authorization:/authorization:/')"
+
+  docker exec "$server" sh -c \
+    'echo "{\"token\": null, \"privateAddress\": null, \"ingressVersion\": 1}" >/answer'
+  check "an answer without a tunnel ends cloudflared" 0 "$(eventually 0 cloudflared_running 80)"
+  check "and the connector goes on" true \
+    "$(docker inspect --format '{{.State.Running}}' "$connector")"
+  check "the connector never prints the tunnel's token" 0 \
+    "$(docker logs "$connector" 2>&1 | grep -c tunnel-token-test || true)"
+  docker rm --force "$connector" "$server" >/dev/null
 }
 
 for each in "${bases[@]}"; do
   check_base "$each"
 done
 check_reach
+check_connector
 docker build --quiet --tag "$with_git" - >/dev/null <<'EOF2'
 FROM alpine:3.24
 RUN apk add --no-cache git

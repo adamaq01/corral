@@ -1,5 +1,13 @@
 import { api } from './client.js';
-import type { Catalog, CreateSandbox, ReachRequest, Sandbox, Wake } from './generated/index.js';
+import type {
+	Catalog,
+	CreateSandbox,
+	ExposeChange,
+	Port,
+	ReachRequest,
+	Sandbox,
+	Wake
+} from './generated/index.js';
 
 const path = (name: string) => `/api/sandboxes/${encodeURIComponent(name)}`;
 
@@ -18,6 +26,10 @@ export const sandboxes = {
 		api.put<Sandbox>(`${path(name)}/reach`, request),
 	/** The reach goes at the sandbox's next start. */
 	clearReach: (name: string) => api.delete<Sandbox>(`${path(name)}/reach`),
+	expose: (name: string, change: ExposeChange) =>
+		api.put<Sandbox>(`${path(name)}/exposures`, change),
+	unexpose: (name: string, port: Port) =>
+		api.delete<Sandbox>(`${path(name)}/exposures/${port.number}-${port.protocol}`),
 	remove: (name: string) => api.delete(path(name)),
 	catalog: () => api.get<Catalog>('/api/catalog')
 };

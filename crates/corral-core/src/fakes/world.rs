@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use super::{
     FakeEngine, FakeProvider, FakeRegistry, MemoryKeyRepo, MemorySandboxRepo, MemorySecretStore,
-    MemorySettingsRepo, MemorySetupRepo, MemoryUserRepo,
+    MemorySettingsRepo, MemorySetupRepo, MemoryTunnels, MemoryUserRepo,
 };
 use crate::app::{
     Accounts, Catalog, CatalogChange, CatalogDefaults, Configured, CreateSandbox, EntryChange,
@@ -17,10 +17,12 @@ use crate::domain::{
     Admin, Allocation, Entry, HomePath, ImageKey, Resources, Role, Sandbox, SandboxDefaults,
     SandboxName, SizeKey, Target, User, VariableName,
 };
-use crate::ports::{Identity, IdentityProvider, SettingsRepo, VariableMap};
+use crate::ports::{Identity, IdentityProvider, SettingsRepo, Tunnels, VariableMap};
 
 pub const MAX_SANDBOXES: usize = 3;
 pub const PROVIDER: &str = "test";
+/// The domain of the tunnels of a tunnelled world.
+pub const DOMAIN: &str = "corral.example";
 pub const WAKE_DEADLINE: Duration = Duration::from_secs(7);
 const TIMEOUTS: Timeouts = Timeouts {
     wake_deadline: WAKE_DEADLINE,
@@ -225,6 +227,8 @@ pub struct World {
     pub registry: Arc<FakeRegistry>,
     pub settings: Settings,
     pub settings_repo: Arc<MemorySettingsRepo>,
+    /// What exposing goes through in a tunnelled world, and records nothing in another.
+    pub tunnels: Arc<MemoryTunnels>,
     pub sandboxes: Sandboxes,
     pub access: Arc<SshAccess>,
     pub lobby: Arc<Lobby>,
@@ -240,16 +244,26 @@ impl World {
     /// With `provider` and `others`.
     #[must_use]
     pub fn with_providers(others: Vec<Arc<dyn IdentityProvider>>) -> Self {
-        Self::build(others, Configured::default())
+        Self::build(others, Configured::default(), false)
     }
 
     /// With what the config file sets, beside the catalog and limits the database holds.
     #[must_use]
     pub fn with_configured(configured: Configured) -> Self {
-        Self::build(Vec::new(), configured)
+        Self::build(Vec::new(), configured, false)
     }
 
-    fn build(others: Vec<Arc<dyn IdentityProvider>>, configured: Configured) -> Self {
+    /// With `tunnels` under [`DOMAIN`] for exposing.
+    #[must_use]
+    pub fn tunnelled() -> Self {
+        Self::build(Vec::new(), Configured::default(), true)
+    }
+
+    fn build(
+        others: Vec<Arc<dyn IdentityProvider>>,
+        configured: Configured,
+        tunnelled: bool,
+    ) -> Self {
         let provider = Arc::new(FakeProvider::default());
         let mut providers: Vec<Arc<dyn IdentityProvider>> = vec![provider.clone()];
         providers.extend(others);
@@ -269,6 +283,7 @@ impl World {
             sandbox_repo.clone(),
             users.clone(),
             configured,
+            tunnelled,
         );
         let setup = Setup::new(
             setup_repo.clone(),
@@ -279,6 +294,7 @@ impl World {
         );
         let engine = Arc::new(FakeEngine::default());
         let registry = Arc::new(FakeRegistry::default());
+        let tunnels = Arc::new(MemoryTunnels::new(DOMAIN));
         let sandboxes = Sandboxes::new(
             sandbox_repo.clone(),
             users.clone(),
@@ -286,6 +302,7 @@ impl World {
             registry.clone(),
             setup.clone(),
             settings.clone(),
+            tunnelled.then(|| tunnels.clone() as Arc<dyn Tunnels>),
             TIMEOUTS,
         );
         let key_repo = Arc::new(MemoryKeyRepo::default());
@@ -307,6 +324,7 @@ impl World {
             keys: Keys::new(key_repo),
             settings,
             settings_repo,
+            tunnels,
             sandboxes,
             setup,
             setup_repo,

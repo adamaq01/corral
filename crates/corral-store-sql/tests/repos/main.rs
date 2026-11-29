@@ -7,8 +7,8 @@ use corral_core::Error;
 use corral_core::app::Allowance;
 use corral_core::contract::{repos, settings, setup};
 use corral_core::domain::{
-    Handle, ImageKey, Role, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey, User, UserId,
-    UserStatus,
+    Exposures, Handle, ImageKey, Role, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey,
+    User, UserId, UserStatus,
 };
 use corral_core::ports::{SandboxRepo, SettingsRepo, UserRepo};
 use corral_sql::testing::Databases;
@@ -76,6 +76,8 @@ async fn a_scheduled_deletion_outlives_the_store(url: &str) {
         reach: None,
         reach_changed_at: None,
         reach_applied: None,
+        connector_applied: false,
+        exposures: Exposures::default(),
     };
     let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
     {
@@ -162,6 +164,7 @@ fn user() -> User {
         role: Role::Member,
         status: UserStatus::Active,
         created_at: Utc::now(),
+        hostname_templates: None,
     }
 }
 
@@ -195,6 +198,8 @@ async fn sqlite_sub_second_timestamps_round_trip_in_order() {
         reach: None,
         reach_changed_at: None,
         reach_applied: None,
+        connector_applied: false,
+        exposures: Exposures::default(),
     })
     .collect();
 

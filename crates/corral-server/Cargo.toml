@@ -11,7 +11,8 @@ base64.workspace = true
 chrono.workspace = true
 clap = { version = "4.6.9", features = ["derive", "env"] }
 corral-api = { path = "../corral-api" }
-corral-core = { path = "../corral-core" }
+# The fakes give the `memory` tunnel kind.
+corral-core = { path = "../corral-core", features = ["fakes"] }
 corral-engine-agent-sandbox = { path = "../corral-engine-agent-sandbox" }
 corral-engine-docker = { path = "../corral-engine-docker" }
 corral-frontdoor-gate = { path = "../corral-frontdoor-gate" }
@@ -22,6 +23,7 @@ corral-secrets-database = { path = "../corral-secrets-database" }
 corral-secrets-vault = { path = "../corral-secrets-vault" }
 corral-sql = { path = "../corral-sql" }
 corral-store-sql = { path = "../corral-store-sql" }
+corral-tunnel-cloudflare = { path = "../corral-tunnel-cloudflare" }
 kube.workspace = true
 rpassword = "7.5.5"
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
@@ -38,7 +40,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
 corral-api = { path = "../corral-api", features = ["testing"] }
-corral-core = { path = "../corral-core", features = ["fakes"] }
 corral-sql = { path = "../corral-sql", features = ["testing"] }
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["postgres", "sqlite"] }

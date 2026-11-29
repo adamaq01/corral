@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, HostConfig, Mount, MountTypeEnum, PortBinding,
-    RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
+    ContainerCreateBody, ContainerInspectResponse, EndpointIpamConfig, EndpointSettings,
+    HostConfig, Mount, MountTypeEnum, NetworkingConfig, PortBinding, RestartPolicy,
+    RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use corral_core::domain::{Port, ReachRequest, Reached, SandboxId};
 use corral_core::ports::labels::{MANAGED_BY, OWNER, SANDBOX};
@@ -12,8 +13,12 @@ use corral_core::ports::{SandboxSpec, labels};
 use corral_core::{Error, Result};
 use sha2::{Digest, Sha256};
 
+use crate::ConnectorResources;
+
 const LABEL_DOMAIN: &str = "corral.adamaq01.fr/";
 const DEFINITION: &str = "corral.adamaq01.fr/definition";
+/// The address on the engine's network a sandbox's container is pinned to, which a remake keeps.
+const PRIVATE_ADDRESS: &str = "corral.adamaq01.fr/private-address";
 
 const HOME: &str = "/home/sandbox";
 const OVERLAY: &str = "/opt/corral";
@@ -25,6 +30,11 @@ const ENTRYPOINT: [&str; 4] = [
     "docker",
 ];
 const ROOT: &str = "0:0";
+const CONNECTOR_ENTRYPOINT: [&str; 4] = ["/bin/tini", "--", "/bin/corral", "connector"];
+/// Where the connector reads the sandbox's own token file.
+pub(crate) const CONNECTOR_FILE: &str = "/etc/corral/sandbox.json";
+/// The weight Docker gives a container that asks for a whole CPU.
+const SHARES_PER_CPU: u64 = 1024;
 /// A tmpfs, so empty at every start, where `corral-init` marks the sandbox ready for sessions.
 pub(crate) const RUN_DIR: &str = "/run/corral";
 const NANOS_PER_MILLI: u64 = 1_000_000;
@@ -36,6 +46,10 @@ pub(crate) fn name(id: &SandboxId) -> String {
 /// Where a recreate makes the new container before it takes the sandbox's name.
 pub(crate) fn replacement_name(id: &SandboxId) -> String {
     format!("{}-next", name(id))
+}
+
+pub(crate) fn connector_name(id: &SandboxId) -> String {
+    format!("{}-connector", name(id))
 }
 
 pub(crate) fn volume_name(id: &SandboxId) -> String {
@@ -58,10 +72,16 @@ pub(crate) struct Definition {
     nano_cpus: i64,
     memory: i64,
     pub(crate) reach: Option<ReachRequest>,
+    /// None for a container that is not pinned.
+    pub(crate) address: Option<Ipv4Addr>,
 }
 
 impl Definition {
-    pub(crate) fn new(id: &SandboxId, spec: &SandboxSpec) -> Result<Self> {
+    pub(crate) fn new(
+        id: &SandboxId,
+        spec: &SandboxSpec,
+        address: Option<Ipv4Addr>,
+    ) -> Result<Self> {
         let limits = &spec.resources;
         Ok(Self {
             identity: identity_labels(id, spec),
@@ -69,6 +89,7 @@ impl Definition {
             nano_cpus: docker_quantity(limits.cpu_millis.limit().checked_mul(NANOS_PER_MILLI))?,
             memory: docker_quantity(Some(limits.memory_bytes.limit()))?,
             reach: spec.reach.clone(),
+            address,
         })
     }
 
@@ -85,23 +106,13 @@ impl Definition {
             .host_config
             .as_ref()
             .ok_or_else(|| unreadable("host config"))?;
-        // Docker adds the image's labels to the container's.
-        let identity = config
-            .labels
-            .iter()
-            .flatten()
-            .filter(|(key, _)| {
-                (key.as_str() == MANAGED_BY || key.starts_with(LABEL_DOMAIN))
-                    && key.as_str() != DEFINITION
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
         Ok(Self {
-            identity,
+            identity: identity_of(container),
             image: config.image.clone().ok_or_else(|| unreadable("image"))?,
             nano_cpus: host.nano_cpus.ok_or_else(|| unreadable("CPU limit"))?,
             memory: host.memory.ok_or_else(|| unreadable("memory limit"))?,
             reach: ReachRequest::new(published(container)).ok(),
+            address: config.labels.as_ref().and_then(pinned),
         })
     }
 }
@@ -122,7 +133,22 @@ pub(crate) fn body(
     definition: &Definition,
     wiring: &Wiring,
 ) -> ContainerCreateBody {
-    let labels = definition.identity.clone();
+    let mut labels = definition.identity.clone();
+    if let Some(address) = definition.address {
+        labels.insert(PRIVATE_ADDRESS.to_owned(), address.to_string());
+    }
+    let pinned_on = |address: &Ipv4Addr| NetworkingConfig {
+        endpoints_config: Some(HashMap::from([(
+            wiring.network.to_owned(),
+            EndpointSettings {
+                ipam_config: Some(EndpointIpamConfig {
+                    ipv4_address: Some(address.to_string()),
+                    ..EndpointIpamConfig::default()
+                }),
+                ..EndpointSettings::default()
+            },
+        )])),
+    };
     let ports = definition.reach.as_ref().map(ReachRequest::ports);
     let published_on = |port: &Port| PortBinding {
         host_ip: Some(wiring.host_address.to_string()),
@@ -163,15 +189,74 @@ pub(crate) fn body(
         }),
         ..HostConfig::default()
     };
-    let mut body = ContainerCreateBody {
+    digested(ContainerCreateBody {
         image: Some(definition.image.clone()),
         user: Some(ROOT.to_owned()),
         entrypoint: Some(ENTRYPOINT.map(ToOwned::to_owned).to_vec()),
         exposed_ports: ports.map(|ports| ports.iter().map(ToString::to_string).collect()),
         labels: Some(labels),
         host_config: Some(host_config),
+        networking_config: definition.address.as_ref().map(pinned_on),
         ..ContainerCreateBody::default()
+    })
+}
+
+/// The address the labels pin a sandbox's container to.
+pub(crate) fn pinned(labels: &HashMap<String, String>) -> Option<Ipv4Addr> {
+    labels.get(PRIVATE_ADDRESS)?.parse().ok()
+}
+
+/// The sandbox's private address, the one its container is pinned to. It answers on every port
+/// the sandbox listens on.
+pub(crate) fn private_address(container: &ContainerInspectResponse) -> Result<Ipv4Addr> {
+    container
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref())
+        .and_then(pinned)
+        .ok_or_else(|| {
+            Error::Invalid(
+                "this sandbox needs a restart before it gets a private address".to_owned(),
+            )
+        })
+}
+
+/// The connector beside a sandbox, outside the sandbox's size: the overlay image's
+/// `corral connector` without any capability, in the network namespace of the sandbox's
+/// container `sandbox`. Docker records the namespace it joins by the container's ID, which this
+/// names too, so that a remade sandbox remakes its connector.
+pub(crate) fn connector_body(
+    sandbox: &ContainerInspectResponse,
+    overlay: &str,
+    resources: &ConnectorResources,
+) -> Result<ContainerCreateBody> {
+    let sandbox_id = sandbox.id.as_deref().ok_or_else(|| {
+        Error::internal("the sandbox's container", "has no ID to join its network")
+    })?;
+    let shares = resources.cpu_request.get().saturating_mul(SHARES_PER_CPU) / 1000;
+    let host_config = HostConfig {
+        network_mode: Some(format!("container:{sandbox_id}")),
+        cap_drop: Some(vec!["ALL".to_owned()]),
+        restart_policy: Some(RestartPolicy {
+            name: Some(RestartPolicyNameEnum::NO),
+            maximum_retry_count: None,
+        }),
+        cpu_shares: Some(docker_quantity(Some(shares))?),
+        memory_reservation: Some(docker_quantity(Some(resources.memory_request.get()))?),
+        memory: Some(docker_quantity(Some(resources.memory_limit.get()))?),
+        ..HostConfig::default()
     };
+    Ok(digested(ContainerCreateBody {
+        image: Some(overlay.to_owned()),
+        user: Some(ROOT.to_owned()),
+        entrypoint: Some(CONNECTOR_ENTRYPOINT.map(ToOwned::to_owned).to_vec()),
+        labels: Some(identity_of(sandbox)),
+        host_config: Some(host_config),
+        ..ContainerCreateBody::default()
+    }))
+}
+
+fn digested(mut body: ContainerCreateBody) -> ContainerCreateBody {
     let digest = digest(&body);
     body.labels
         .get_or_insert_default()
@@ -263,6 +348,24 @@ fn identity_labels(id: &SandboxId, spec: &SandboxSpec) -> HashMap<String, String
     labels::of(id, spec).into_iter().collect()
 }
 
+/// The identity labels `container` was made with. Docker adds the image's labels to the
+/// container's.
+fn identity_of(container: &ContainerInspectResponse) -> HashMap<String, String> {
+    let labels = container
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref());
+    labels
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            (key.as_str() == MANAGED_BY || key.starts_with(LABEL_DOMAIN))
+                && ![DEFINITION, PRIVATE_ADDRESS].contains(&key.as_str())
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn docker_quantity(value: Option<u64>) -> Result<i64> {
     value
         .and_then(|value| i64::try_from(value).ok())
@@ -278,17 +381,21 @@ mod tests {
         ContainerConfig, ContainerCreateBody, ContainerInspectResponse, MountTypeEnum,
         RestartPolicyNameEnum,
     };
+    use corral_core::Error;
     use corral_core::domain::{
         Allocation, Handle, Port, ReachRequest, Reached, Resources, SandboxId, SandboxName, UserId,
     };
     use corral_core::ports::SandboxSpec;
 
     use super::{
-        Definition, Wiring, body, is_made_from, marks_readiness, name, reached, replacement_name,
-        sandbox_named, volume, volume_name,
+        Definition, Wiring, body, connector_body, is_made_from, marks_readiness, name,
+        private_address, reached, replacement_name, sandbox_named, volume, volume_name,
     };
+    use crate::ConnectorResources;
 
     const NETWORK: &str = "corral-sandboxes";
+    const ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 19, 0, 5);
+    const PINNED: &str = "corral.adamaq01.fr/private-address";
     const HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
     const WIRING: Wiring = Wiring {
         network: NETWORK,
@@ -308,6 +415,7 @@ mod tests {
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
             reach: None,
+            connector: false,
         }
     }
 
@@ -316,7 +424,7 @@ mod tests {
     }
 
     fn definition() -> Definition {
-        Definition::new(&id(), &spec()).unwrap()
+        Definition::new(&id(), &spec(), Some(ADDRESS)).unwrap()
     }
 
     /// The container Docker makes from `body`, which also carries the image's env and labels.
@@ -406,6 +514,62 @@ mod tests {
     }
 
     #[test]
+    fn a_container_is_pinned_to_its_private_address_which_a_remake_keeps() {
+        let original = body(&id(), &definition(), &WIRING);
+        let endpoints = original
+            .networking_config
+            .clone()
+            .and_then(|config| config.endpoints_config)
+            .unwrap();
+        assert_eq!(
+            endpoints[NETWORK]
+                .ipam_config
+                .as_ref()
+                .and_then(|ipam| ipam.ipv4_address.as_deref()),
+            Some("172.19.0.5")
+        );
+        let mut container = made(&original, "sha256:one");
+        assert_eq!(private_address(&container).unwrap(), ADDRESS);
+
+        let recorded = Definition::recorded(&id(), &container).unwrap();
+        assert!(is_made_from(
+            &container,
+            &body(&id(), &recorded, &WIRING),
+            "sha256:one"
+        ));
+        let elsewhere =
+            Definition::new(&id(), &spec(), Some(Ipv4Addr::new(172, 19, 0, 6))).unwrap();
+        assert!(!is_made_from(
+            &container,
+            &body(&id(), &elsewhere, &WIRING),
+            "sha256:one"
+        ));
+
+        container.id = Some("0123abcd".to_owned());
+        let connector =
+            connector_body(&container, "sha256:overlay", &ConnectorResources::default()).unwrap();
+        assert!(!connector.labels.unwrap().contains_key(PINNED));
+        let host = connector.host_config.unwrap();
+        assert_eq!(
+            (host.cap_add, host.cap_drop),
+            (None, Some(vec!["ALL".to_owned()])),
+            "the connector has no capability"
+        );
+    }
+
+    #[test]
+    fn a_container_made_before_pinning_needs_a_restart_for_a_private_address() {
+        let mut container = made(&body(&id(), &definition(), &WIRING), "sha256:one");
+        let labels = container.config.as_mut().unwrap().labels.as_mut().unwrap();
+        labels.remove(PINNED);
+        assert!(matches!(
+            private_address(&container),
+            Err(Error::Invalid(message))
+                if message == "this sandbox needs a restart before it gets a private address"
+        ));
+    }
+
+    #[test]
     fn a_container_from_before_the_run_dir_does_not_mark_its_readiness() {
         let mut container = made(&body(&id(), &definition(), &WIRING), "sha256:one");
         container.host_config.as_mut().unwrap().tmpfs = None;
@@ -469,7 +633,11 @@ mod tests {
         changed.image = "ghcr.io/adamaq01/corral-sandbox:2.0".to_owned();
         changed.resources.memory_bytes = Allocation::new(1 << 30, 8 << 30).unwrap();
 
-        let again = body(&id(), &Definition::new(&id(), &changed).unwrap(), &WIRING);
+        let again = body(
+            &id(),
+            &Definition::new(&id(), &changed, Some(ADDRESS)).unwrap(),
+            &WIRING,
+        );
 
         assert!(!is_made_from(&container, &again, "sha256:one"));
         assert_eq!(
@@ -479,7 +647,11 @@ mod tests {
         assert_eq!(again.host_config.unwrap().memory, Some(8 << 30));
         assert!(is_made_from(
             &container,
-            &body(&id(), &Definition::new(&id(), &spec()).unwrap(), &WIRING),
+            &body(
+                &id(),
+                &Definition::new(&id(), &spec(), Some(ADDRESS)).unwrap(),
+                &WIRING
+            ),
             "sha256:one"
         ));
     }
@@ -500,7 +672,11 @@ mod tests {
             reach: Some(ReachRequest::new(vec![port("9000/udp"), port("8080/tcp")]).unwrap()),
             ..spec()
         };
-        let original = body(&id(), &Definition::new(&id(), &asked).unwrap(), &WIRING);
+        let original = body(
+            &id(),
+            &Definition::new(&id(), &asked, Some(ADDRESS)).unwrap(),
+            &WIRING,
+        );
         let container = made(&original, "sha256:one");
 
         assert_eq!(

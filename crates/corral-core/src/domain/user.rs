@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use super::{Handle, PictureUrl};
+use super::{Handle, HostnameTemplates, PictureUrl};
 use crate::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -42,6 +42,8 @@ pub struct User {
     pub role: Role,
     pub status: UserStatus,
     pub created_at: DateTime<Utc>,
+    /// What names the user's public hostnames in place of the settings' templates.
+    pub hostname_templates: Option<HostnameTemplates>,
 }
 
 impl User {

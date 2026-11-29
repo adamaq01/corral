@@ -77,6 +77,28 @@ max_running = 6
 # The ports members may ask for: "any", or a list.
 # ports = ["8080/tcp", "25565/tcp", "25565/udp"]
 
+# Public reach exposes sandboxes' ports outside the home network: HTTP and HTTPS ports at public
+# hostnames, any TCP or UDP port at a private address. Each field set here is locked in the web
+# UI's Settings; one left out is set there. It is off until enabled.
+# [public]
+# enabled = true
+# Exposed ports at once, per member.
+# max_per_member = 4
+# Jinja templates that name public hostnames, tried first to last, with user, sandbox, port,
+# domain, random(n) and hash(n, ...). A member's own list replaces these.
+# templates = ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"]
+
+# The tunnel public reach goes through: one Cloudflare Tunnel per sandbox that exposes a port,
+# with its public hostnames under domain, the zone's domain. [public] enabled = true needs it.
+# Corral reads the API token from the variable api_token_env names when it starts.
+# kind = "memory", with only domain, makes tunnels that reach nothing, for tests.
+# [tunnel]
+# kind = "cloudflare"
+# api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
+# account_id = "0123456789abcdef0123456789abcdef"
+# zone_id = "fedcba9876543210fedcba9876543210"
+# domain = "adamaq01.fr"
+
 # The catalog entries here are locked in the web UI's Settings, where the admin adds more.
 # Users may also name images of their own from these registries, up to this download size.
 [catalog.named_images]

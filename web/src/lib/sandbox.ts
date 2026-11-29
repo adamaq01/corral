@@ -1,4 +1,12 @@
-import type { OfferedPorts, Port, Protocol, Reach } from '#lib/api/generated/index.js';
+import type {
+	Audience,
+	ExposedPort,
+	ExposureKind,
+	OfferedPorts,
+	Port,
+	Protocol,
+	Reach
+} from '#lib/api/generated/index.js';
 
 /** The repository URLs the server takes: no login in an https:// one, no password in any. */
 export const REPOSITORY_PATTERN =
@@ -69,4 +77,25 @@ export function chosenPorts(offered: OfferedPorts, text: string, checked: string
 	return offered === 'any'
 		? parsePorts(text)
 		: offered.filter((port) => checked.includes(portLabel(port)));
+}
+
+export const EXPOSED_PORT_RULES: Record<ExposureKind, string> = {
+	hostname: 'A port as number/tcp, not 22.',
+	private: 'A port as number/tcp or number/udp, not 22.'
+};
+
+export const AUDIENCES: Record<Audience, string> = { 'only-me': 'Only me', anyone: 'Anyone' };
+
+/** The one port `text` names, when it keeps the rule for `kind`. */
+export function exposedPort(text: string, kind: ExposureKind): Port | null {
+	const port = parsePorts(text, 1)?.[0];
+	return port && (kind === 'private' || port.protocol === 'tcp') ? port : null;
+}
+
+/** Where the exposed port answers, or null while its private address is still to come. */
+export function exposedAt(exposed: ExposedPort, privateAddress: string | null): string | null {
+	if (exposed.hostname) {
+		return `https://${exposed.hostname}`;
+	}
+	return privateAddress ? `${privateAddress}:${exposed.port.number}` : null;
 }

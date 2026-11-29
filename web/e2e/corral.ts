@@ -101,6 +101,13 @@ kind = "docker"
 network = "${this.network}"
 overlay_image = "${overlayImage}"
 
+[tunnel]
+kind = "memory"
+domain = "corral.example"
+
+[public]
+enabled = true
+
 [[catalog.images]]
 key = "dev"
 label = "Local build"
@@ -276,14 +283,22 @@ function freePort(host: string): Promise<number> {
 function removeSandboxes(network: string) {
 	const docker = (...args: string[]) =>
 		execFileSync('docker', args, { encoding: 'utf8' }).split(/\s+/).filter(Boolean);
-	for (const container of docker('ps', '--all', '--quiet', '--filter', `network=${network}`)) {
+	for (const container of docker(
+		'ps',
+		'--all',
+		'--format',
+		'{{.Names}}',
+		'--filter',
+		`network=${network}`
+	)) {
 		const volumes = docker(
 			'inspect',
 			'--format',
 			'{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}',
 			container
 		);
-		docker('rm', '--force', container);
+		// A connector joins its sandbox's network namespace, so the network does not list it.
+		docker('rm', '--force', container, `${container}-connector`);
 		for (const volume of volumes) {
 			docker('volume', 'rm', volume);
 		}

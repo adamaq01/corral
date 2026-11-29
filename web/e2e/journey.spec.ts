@@ -13,11 +13,19 @@ test.afterAll(() => rmSync(keyDir, { recursive: true, force: true }));
 function containersOf(handle: string): string[] {
 	return execFileSync(
 		'docker',
-		['ps', '--all', '--quiet', '--filter', `label=corral.adamaq01.fr/owner=${handle}`],
+		[
+			'ps',
+			'--all',
+			'--format',
+			'{{.Names}}',
+			'--filter',
+			`label=corral.adamaq01.fr/owner=${handle}`
+		],
 		{ encoding: 'utf8' }
 	)
 		.split('\n')
-		.filter(Boolean);
+		.filter(Boolean)
+		.sort();
 }
 
 test.use({ permissions: ['clipboard-read', 'clipboard-write'] });
@@ -239,7 +247,11 @@ test('a member keys, creates, reaches over SSH, configures and deletes a sandbox
 	});
 
 	await test.step('delete the sandbox', async () => {
-		expect(containersOf('dora')).toHaveLength(1);
+		const containers = containersOf('dora');
+		expect(containers, 'the sandbox and its connector').toEqual([
+			containers[0],
+			`${containers[0]}-connector`
+		]);
 		await page.getByRole('button', { name: 'Delete sandbox' }).click();
 		const dialog = page.getByRole('alertdialog', { name: 'Delete main?' });
 		await expect(dialog).toContainText('remove it from Herdr');

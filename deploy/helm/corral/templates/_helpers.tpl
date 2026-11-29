@@ -89,6 +89,9 @@ in its own Secret or a reference to an existing Secret.
 {{- range $name, $ref := .Values.registryPasswords }}
 {{- $env = append $env (dict "name" $name "ref" $ref) }}
 {{- end }}
+{{- with .Values.tunnel.cloudflare }}{{ if .enabled }}
+{{- $env = append $env (dict "name" "CORRAL_CLOUDFLARE_API_TOKEN" "ref" .apiToken) }}
+{{- end }}{{ end }}
 {{- toJson $env }}
 {{- end }}
 

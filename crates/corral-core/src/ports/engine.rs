@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,11 +8,16 @@ use secrecy::SecretString;
 use super::Inspection;
 use crate::Result;
 use crate::domain::{
-    Handle, HomeFiles, ReachRequest, Reached, Resources, SandboxId, SandboxName, SandboxStatus,
-    UserId, VariableName,
+    Handle, HomeFiles, Port, ReachRequest, Reached, Resources, SandboxId, SandboxName,
+    SandboxStatus, UserId, VariableName,
 };
 
 pub type VariableMap = BTreeMap<VariableName, SecretString>;
+
+/// The home file every boot carries, relative to the home: where the sandbox reaches Corral and
+/// the token of its start. The `corral` command in the sandbox reads it, and so does a connector
+/// beside the sandbox.
+pub const SANDBOX_FILE: &str = ".config/corral/sandbox.json";
 
 /// What a sandbox gets when it starts from stopped.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +45,9 @@ pub struct SandboxSpec {
     pub resources: Resources,
     /// The ports to reach it on from the home network, at an address the platform assigns.
     pub reach: Option<ReachRequest>,
+    /// Whether a connector runs beside it, outside its size, for the tunnel its exposures go
+    /// through.
+    pub connector: bool,
 }
 
 /// Whether a started sandbox takes sessions yet.
@@ -74,4 +83,8 @@ pub trait SandboxEngine: Send + Sync {
     /// The reach in force, which the last start from stopped applied and sleep keeps. `None`
     /// when the sandbox has none.
     async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>>;
+    /// Where its connector reaches the sandbox's private ports, `ports` being every one of them,
+    /// with what those ports need to answer there made. The same address every time until the
+    /// sandbox is deleted, asleep or awake.
+    async fn private_address(&self, id: &SandboxId, ports: &[Port]) -> Result<Ipv4Addr>;
 }

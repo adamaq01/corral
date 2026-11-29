@@ -649,6 +649,26 @@ impl Setup {
         self.secrets.remove_all(owner).await
     }
 
+    /// Keeps a value of Corral's own under the owner, such as a tunnel's token.
+    pub(super) async fn keep_secret(&self, owner: UserId, value: &str) -> Result<SecretId> {
+        let id = SecretId::generate();
+        let value = SecretSlice::from(value.as_bytes().to_vec());
+        self.secrets.put(owner, id, &value).await?;
+        Ok(id)
+    }
+
+    pub(super) async fn secret(
+        &self,
+        owner: UserId,
+        id: SecretId,
+    ) -> Result<Option<SecretSlice<u8>>> {
+        Ok(self.secrets.get(owner, &[id]).await?.remove(&id))
+    }
+
+    pub(super) async fn forget_secret(&self, owner: UserId, id: SecretId) -> Result<()> {
+        self.secrets.remove(owner, id).await.map(drop)
+    }
+
     async fn registry(&self, owner: UserId) -> Result<Registry> {
         let shared = self.repo.shared_entries().await?;
         let mut attachments = self.repo.attachments(owner).await?;

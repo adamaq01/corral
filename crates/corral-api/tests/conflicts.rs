@@ -37,6 +37,7 @@ async fn app(databases: &Databases) -> Router {
         store.clone(),
         store.clone(),
         Configured::default(),
+        false,
     );
     let sandboxes = Sandboxes::new(
         store.clone(),
@@ -45,6 +46,7 @@ async fn app(databases: &Databases) -> Router {
         Arc::new(FakeRegistry::default()),
         setup.clone(),
         settings.clone(),
+        None,
         Timeouts {
             wake_deadline: Duration::from_secs(1),
         },

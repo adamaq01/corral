@@ -81,6 +81,11 @@ impl Cluster {
             overlay_image: checkout_image("CORRAL_OVERLAY_IMAGE"),
             image_pull_secrets: Vec::new(),
             reach: ReachConfig::default(),
+            connector_resources: serde_json::from_value(json!({
+                "requests": {"cpu": "50m", "memory": "64Mi"},
+                "limits": {"memory": "256Mi"},
+            }))
+            .unwrap(),
         };
         let sandbox = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("agents.x-k8s.io", "v1beta1", "Sandbox"),
@@ -106,12 +111,25 @@ impl Cluster {
     /// Runs `argv` in the sandbox as the sandbox user, through the overlay's shell so that a
     /// missing program is exit 127, and returns its exit code and output.
     async fn exec(&self, id: &SandboxId, argv: &[&str]) -> (i32, String) {
-        let argv: Vec<&str> = ["/opt/corral/bin/sh", "-c", "exec \"$@\"", "sh"]
+        self.exec_in(id, "sandbox", "/opt/corral/bin/sh", argv)
+            .await
+    }
+
+    /// Runs `argv` in the pod's container `container` through its `shell`, and returns its exit
+    /// code and output.
+    async fn exec_in(
+        &self,
+        id: &SandboxId,
+        container: &str,
+        shell: &str,
+        argv: &[&str],
+    ) -> (i32, String) {
+        let argv: Vec<&str> = [shell, "-c", "exec \"$@\"", "sh"]
             .iter()
             .chain(argv)
             .copied()
             .collect();
-        let params = AttachParams::default().container("sandbox").stderr(false);
+        let params = AttachParams::default().container(container).stderr(false);
         let mut process = self.pods.exec(&id.0, argv, &params).await.unwrap();
         let mut stdout = Vec::new();
         if let Some(mut reader) = process.stdout() {
@@ -818,6 +836,191 @@ async fn inspection(cluster: Arc<Cluster>, id: SandboxId) {
     assert_eq!(fact(&stopped, "Home volume claim"), Some(claim.as_str()));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it() {
+    let _namespace = NAMESPACE.lock().await;
+    let Some(cluster) = Cluster::connect(1).await else {
+        return;
+    };
+    let cluster = Arc::new(cluster);
+    let id = cluster.create("exposing").await;
+    let scenario = tokio::spawn(connector(cluster.clone(), id.clone())).await;
+    cluster.engine.delete(&id).await.unwrap();
+    if let Err(failure) = scenario {
+        std::panic::resume_unwind(failure.into_panic());
+    }
+    wait_until("the exposing sandbox removed", GONE_WITHIN, || async {
+        cluster.sandboxes.get_opt(&id.0).await.unwrap().is_none()
+    })
+    .await;
+}
+
+async fn connector(cluster: Arc<Cluster>, id: SandboxId) {
+    let connected = SandboxSpec {
+        connector: true,
+        ..spec("exposing")
+    };
+    let mut first = boot(&[]);
+    first.files.insert(
+        HomePath::parse(".config/corral/sandbox.json").unwrap(),
+        HomeFile {
+            mode: FileMode::OWNER_ONLY,
+            content: SecretSlice::from(
+                br#"{"api": "http://corral.invalid", "web": "http://corral.invalid",
+                     "sandbox": "exposing", "token": "corral_sbx_test", "repository": null}"#
+                    .to_vec(),
+            ),
+        },
+    );
+    let started = cluster
+        .engine
+        .start(&id, Some(&connected), first, READY_WITHIN)
+        .await
+        .unwrap();
+    assert!(matches!(started.readiness, Readiness::Ready) && started.booted);
+    let containers = cluster
+        .pods
+        .get(&id.0)
+        .await
+        .unwrap()
+        .spec
+        .unwrap()
+        .containers;
+    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["sandbox", "connector"]);
+    let resources = |index: usize| serde_json::to_value(&containers[index].resources).unwrap();
+    assert_eq!(
+        resources(1),
+        json!({"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "256Mi"}})
+    );
+    assert_eq!(
+        resources(0),
+        json!({
+            "requests": {"cpu": "100m", "memory": "134217728"},
+            "limits": {"cpu": "1", "memory": "1073741824"},
+        }),
+        "the sandbox keeps its own size, with the CPU limit as the API server writes it back"
+    );
+    wait_until("the connector running", READY_WITHIN, || async {
+        let inspection = cluster.engine.inspect(&id).await.unwrap();
+        fact(&inspection, "Connector").is_some_and(|state| state.starts_with("Running since "))
+    })
+    .await;
+    let address = private_address(&cluster, &id).await;
+
+    cluster.engine.stop(&id).await.unwrap();
+    let started = cluster
+        .engine
+        .start(&id, Some(&spec("exposing")), boot(&[]), READY_WITHIN)
+        .await
+        .unwrap();
+    assert!(matches!(started.readiness, Readiness::Ready) && started.booted);
+    let containers = cluster
+        .pods
+        .get(&id.0)
+        .await
+        .unwrap()
+        .spec
+        .unwrap()
+        .containers;
+    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["sandbox"],
+        "the next start from stopped without one has no connector"
+    );
+    let db = Port::parse("5432/tcp").unwrap();
+    assert_eq!(
+        cluster.engine.private_address(&id, &[db]).await.unwrap(),
+        address,
+        "the private address stays across sleep and wake"
+    );
+}
+
+/// Asks for the sandbox's private address with one port, then another, and connects from the
+/// connector to a listener in the sandbox through it, as `cloudflared` does.
+async fn private_address(cluster: &Cluster, id: &SandboxId) -> std::net::Ipv4Addr {
+    let (db, dns) = (
+        Port::parse("5432/tcp").unwrap(),
+        Port::parse("53/udp").unwrap(),
+    );
+    let address = cluster.engine.private_address(id, &[db]).await.unwrap();
+    assert_eq!(
+        cluster
+            .engine
+            .private_address(id, &[dns, db])
+            .await
+            .unwrap(),
+        address,
+        "the address stays as the ports change"
+    );
+    let service = cluster
+        .services
+        .get(&format!("{}-private", id.0))
+        .await
+        .unwrap();
+    let spec = service.spec.unwrap();
+    assert_eq!(spec.type_.as_deref(), Some("ClusterIP"));
+    assert_eq!(
+        spec.cluster_ip.as_deref(),
+        Some(address.to_string().as_str())
+    );
+    let declared: Vec<(i32, Option<String>)> = spec
+        .ports
+        .unwrap_or_default()
+        .into_iter()
+        .map(|port| (port.port, port.protocol))
+        .collect();
+    assert_eq!(
+        declared,
+        [(53, Some("UDP".to_owned())), (5432, Some("TCP".to_owned()))]
+    );
+    let sandbox = cluster.sandboxes.get(&id.0).await.unwrap();
+    let owners: Vec<String> = service
+        .metadata
+        .owner_references
+        .unwrap_or_default()
+        .into_iter()
+        .map(|owner| format!("{} {}", owner.kind, owner.uid))
+        .collect();
+    assert_eq!(
+        owners,
+        [format!("Sandbox {}", sandbox.metadata.uid.unwrap())],
+        "the Service goes with its Sandbox"
+    );
+
+    let listening = cluster
+        .exec(
+            id,
+            &[
+                "/opt/corral/bin/sh",
+                "-c",
+                "/opt/corral/bin/busybox nc -lk -p 5432 -e /opt/corral/bin/busybox echo reached \
+                 </dev/null >/dev/null 2>&1 &",
+            ],
+        )
+        .await;
+    assert_eq!(listening.0, 0, "{listening:?}");
+    let target = address.to_string();
+    wait_until(
+        "the connector to reach the sandbox at its private address",
+        READY_WITHIN,
+        || async {
+            let dialed = cluster
+                .exec_in(
+                    id,
+                    "connector",
+                    "/bin/sh",
+                    &["/bin/busybox", "nc", "-w", "5", &target, "5432"],
+                )
+                .await;
+            dialed == (0, "reached\n".to_owned())
+        },
+    )
+    .await;
+    address
+}
+
 fn fact<'a>(inspection: &'a Inspection, label: &str) -> Option<&'a str> {
     inspection
         .facts
@@ -864,6 +1067,7 @@ fn spec(name: &str) -> SandboxSpec {
             home_bytes: NonZeroU64::new(1 << 30).unwrap(),
         },
         reach: None,
+        connector: false,
     }
 }
 

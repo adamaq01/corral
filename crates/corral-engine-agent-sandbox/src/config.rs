@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
+use k8s_openapi::api::core::v1::ResourceRequirements;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use serde::Deserialize;
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSandboxConfig {
     pub namespace: String,
@@ -18,6 +20,10 @@ pub struct AgentSandboxConfig {
     pub image_pull_secrets: Vec<String>,
     #[serde(default)]
     pub reach: ReachConfig,
+    /// What the connector beside a sandbox requests and may use, apart from the sandbox's own
+    /// size.
+    #[serde(default = "connector_resources")]
+    pub connector_resources: ResourceRequirements,
 }
 
 /// The Service of type `LoadBalancer` a sandbox with reach gets, whose address the load balancer
@@ -34,4 +40,18 @@ pub struct ReachConfig {
 
 fn overlay_image() -> String {
     "ghcr.io/adamaq01/corral-overlay:latest".to_owned()
+}
+
+pub(crate) fn connector_resources() -> ResourceRequirements {
+    let quantities = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, quantity)| ((*name).to_owned(), Quantity((*quantity).to_owned())))
+            .collect()
+    };
+    ResourceRequirements {
+        requests: Some(quantities(&[("cpu", "50m"), ("memory", "64Mi")])),
+        limits: Some(quantities(&[("memory", "256Mi")])),
+        ..ResourceRequirements::default()
+    }
 }

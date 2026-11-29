@@ -1,9 +1,10 @@
 //! `corral`, in a sandbox: acts on that sandbox through Corral's API, with the token Corral wrote
-//! into the home at the sandbox's start.
+//! into the home at the sandbox's start. Beside a sandbox, `corral connector` runs its tunnel.
 
 mod agents;
 mod client;
 mod command;
+mod connector;
 mod first_start;
 mod notices;
 mod sandbox_file;
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 use crate::client::{Client, Corral};
-use crate::command::{Command, USAGE};
+use crate::command::{Command, ExposeHow, Origin, Port, USAGE};
 use crate::sandbox_file::{Repository, SandboxFile};
 
 fn main() -> ExitCode {
@@ -45,6 +46,10 @@ fn main() -> ExitCode {
                 }
             }
             return ExitCode::SUCCESS;
+        }
+        Command::Connector => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            return connector::run(Path::new(connector::FILE), &path);
         }
         _ => {}
     }
@@ -107,10 +112,26 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
         }
         Command::Reach => {
             let reply = expect(corral.get("/api/sandbox")?, 200)?;
-            Ok(reach(&reply)
-                .map_or_else(|| "No reach".to_owned(), |reach| labelled("Reach", &reach)))
+            let lines = reached(&reply);
+            Ok(if lines.is_empty() {
+                "No reach".to_owned()
+            } else {
+                lines.join("\n")
+            })
         }
-        Command::Help | Command::FirstStart(_) | Command::AgentsApply => Ok(USAGE.to_owned()),
+        Command::Expose(port, how) => {
+            let change = expose_change(*port, *how);
+            let reply = expect(corral.post("/api/sandbox/expose", &change)?, 200)?;
+            Ok(exposed(&reply, *port, *how))
+        }
+        Command::Unexpose(port) => {
+            let path = format!("/api/sandbox/expose/{}", port.to_string().replace('/', "-"));
+            expect(corral.delete(&path)?, 200)?;
+            Ok(format!("Unexposed {port}"))
+        }
+        Command::Help | Command::FirstStart(_) | Command::AgentsApply | Command::Connector => {
+            Ok(USAGE.to_owned())
+        }
     }
 }
 
@@ -153,9 +174,7 @@ fn status(sandbox: &Value, repository: Option<&Repository>) -> String {
     }
     lines.push(labelled("Image", &field(&sandbox["image"])));
     lines.push(labelled("Size", &field(&sandbox["size"])));
-    if let Some(reach) = reach(sandbox) {
-        lines.push(labelled("Reach", &reach));
-    }
+    lines.extend(reached(sandbox));
     if let Some(at) = sandbox["deleteAt"].as_str() {
         lines.push(labelled(
             "Deletes",
@@ -172,18 +191,7 @@ fn reach(sandbox: &Value) -> Option<String> {
     if reach.is_null() {
         return None;
     }
-    let listed = |ports: &Value| -> Vec<String> {
-        let ports = ports.as_array().into_iter().flatten();
-        ports
-            .map(|port| {
-                format!(
-                    "{}/{}",
-                    port["number"],
-                    port["protocol"].as_str().unwrap_or("?")
-                )
-            })
-            .collect()
-    };
+    let listed = |ports: &Value| -> Vec<String> { items(ports).map(written).collect() };
     let mut ports = listed(&reach["ports"]);
     if ports.is_empty() {
         ports = listed(&reach["requested"]);
@@ -197,6 +205,92 @@ fn reach(sandbox: &Value) -> Option<String> {
     Some(format!("{address}, ports {}{restart}", ports.join(", ")))
 }
 
+/// The `Reach` line when the sandbox has reach, then the `Public` block when it exposes ports:
+/// one line for each, where it is reached and, at a public hostname, who may open it.
+fn reached(sandbox: &Value) -> Vec<String> {
+    let exposures = &sandbox["exposures"];
+    let public = items(&exposures["ports"])
+        .enumerate()
+        .map(|(index, exposure)| {
+            let port = written(&exposure["port"]);
+            let at = match exposure["hostname"].as_str() {
+                Some(hostname) => {
+                    let audience = if exposure["audience"] == "anyone" {
+                        "Anyone"
+                    } else {
+                        "Only me"
+                    };
+                    format!("https://{hostname}, port {port}, {audience}")
+                }
+                None => privately(&exposures["privateAddress"], &port),
+            };
+            let label = if index == 0 { "Public" } else { "" };
+            labelled(label, &until_set_up(at, exposure))
+        });
+    let reach = reach(sandbox).map(|reach| labelled("Reach", &reach));
+    reach.into_iter().chain(public).collect()
+}
+
+/// Where the port just exposed is reached, as Corral answered the exposing.
+fn exposed(sandbox: &Value, port: Port, how: ExposeHow) -> String {
+    let exposures = &sandbox["exposures"];
+    let exposure = items(&exposures["ports"])
+        .find(|exposure| exposure["port"] == json!(port))
+        .unwrap_or(&Value::Null);
+    let at = match (how, exposure["hostname"].as_str()) {
+        (ExposeHow::Private, _) => privately(&exposures["privateAddress"], &port.to_string()),
+        (ExposeHow::Hostname { .. }, Some(hostname)) => format!("https://{hostname}"),
+        (ExposeHow::Hostname { .. }, None) => format!("{port} at a public hostname"),
+    };
+    until_set_up(at, exposure)
+}
+
+/// The body of `POST /api/sandbox/expose`.
+fn expose_change(port: Port, how: ExposeHow) -> Value {
+    match how {
+        ExposeHow::Private => json!({ "port": port, "kind": "private" }),
+        ExposeHow::Hostname { origin, anyone } => json!({
+            "port": port,
+            "kind": "hostname",
+            "origin": match origin {
+                Origin::Http => "http",
+                Origin::Https { .. } => "https",
+            },
+            "insecure": matches!(origin, Origin::Https { insecure: true }),
+            "audience": if anyone { "anyone" } else { "only-me" },
+        }),
+    }
+}
+
+/// A port at the sandbox's private address, once it has one.
+fn privately(address: &Value, port: &str) -> String {
+    match address.as_str() {
+        Some(address) => format!("Private: {address}:{port}, through WARP"),
+        None => format!("Private: {port}, through WARP"),
+    }
+}
+
+fn until_set_up(at: String, exposure: &Value) -> String {
+    if exposure["pending"] == false {
+        at
+    } else {
+        format!("{at} (being set up)")
+    }
+}
+
+fn items(list: &Value) -> impl Iterator<Item = &Value> {
+    list.as_array().into_iter().flatten()
+}
+
+/// A port as Corral's API writes it, such as `8080/tcp`.
+fn written(port: &Value) -> String {
+    format!(
+        "{}/{}",
+        port["number"],
+        port["protocol"].as_str().unwrap_or("?")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -205,7 +299,7 @@ mod tests {
 
     use super::{run, with_notices};
     use crate::client::{Corral, Reply};
-    use crate::command::Command;
+    use crate::command::{Command, ExposeHow, Origin, Port, Protocol};
     use crate::sandbox_file::{Repository, SandboxFile};
 
     /// Answers every call with one reply and records the calls.
@@ -240,6 +334,10 @@ mod tests {
 
         fn post(&self, path: &str, body: &Value) -> Result<Reply, String> {
             Ok(self.reply(format!("POST {path} {body}")))
+        }
+
+        fn delete(&self, path: &str) -> Result<Reply, String> {
+            Ok(self.reply(format!("DELETE {path}")))
         }
     }
 
@@ -428,6 +526,238 @@ mod tests {
             outcome,
             Err("not the token of a running sandbox".to_owned())
         );
+    }
+
+    fn at_hostname(number: u16, hostname: &str, audience: &str, pending: bool) -> Value {
+        json!({
+            "port": {"number": number, "protocol": "tcp"},
+            "kind": "hostname",
+            "hostname": hostname,
+            "origin": "http",
+            "insecure": false,
+            "audience": audience,
+            "pending": pending,
+        })
+    }
+
+    fn at_private(number: u16, protocol: &str, pending: bool) -> Value {
+        json!({
+            "port": {"number": number, "protocol": protocol},
+            "kind": "private",
+            "hostname": null,
+            "origin": null,
+            "insecure": false,
+            "audience": null,
+            "pending": pending,
+        })
+    }
+
+    fn exposing(mut sandbox: Value, ports: Value, private_address: Value) -> Value {
+        sandbox["exposures"]["ports"] = ports;
+        sandbox["exposures"]["privateAddress"] = private_address;
+        sandbox
+    }
+
+    fn running() -> Value {
+        json!({
+            "ssh": {"username": "main.adam"},
+            "state": "running",
+            "image": "ubuntu",
+            "size": "small",
+        })
+    }
+
+    fn tcp(number: u16) -> Port {
+        Port {
+            number,
+            protocol: Protocol::Tcp,
+        }
+    }
+
+    #[test]
+    fn expose_prints_the_hostname() {
+        let only_me = ExposeHow::Hostname {
+            origin: Origin::Http,
+            anyone: false,
+        };
+        let web = at_hostname(8080, "adam.corral.example", "only-me", false);
+        let answer = exposing(running(), json!([web.clone()]), Value::Null);
+        let (outcome, calls) = ran(
+            &Command::Expose(tcp(8080), only_me),
+            &Fake::answering(200, answer),
+        );
+        assert_eq!(outcome.unwrap(), "https://adam.corral.example");
+        assert_eq!(
+            calls,
+            [
+                r#"POST /api/sandbox/expose {"audience":"only-me","insecure":false,"kind":"hostname","origin":"http","port":{"number":8080,"protocol":"tcp"}}"#
+            ]
+        );
+
+        let anyone = ExposeHow::Hostname {
+            origin: Origin::Https { insecure: true },
+            anyone: true,
+        };
+        let https = at_hostname(8443, "k3x9-adam.corral.example", "anyone", true);
+        let answer = exposing(running(), json!([web, https]), Value::Null);
+        let (outcome, calls) = ran(
+            &Command::Expose(tcp(8443), anyone),
+            &Fake::answering(200, answer),
+        );
+        assert_eq!(
+            outcome.unwrap(),
+            "https://k3x9-adam.corral.example (being set up)"
+        );
+        assert_eq!(
+            calls,
+            [
+                r#"POST /api/sandbox/expose {"audience":"anyone","insecure":true,"kind":"hostname","origin":"https","port":{"number":8443,"protocol":"tcp"}}"#
+            ]
+        );
+
+        let unlisted = exposing(running(), json!([]), Value::Null);
+        let (outcome, _) = ran(
+            &Command::Expose(tcp(8080), only_me),
+            &Fake::answering(200, unlisted),
+        );
+        assert_eq!(
+            outcome.unwrap(),
+            "8080/tcp at a public hostname (being set up)"
+        );
+
+        let twice = Fake::answering(
+            400,
+            json!({"error": "invalid: port 8080/tcp is already exposed"}),
+        );
+        let (outcome, _) = ran(&Command::Expose(tcp(8080), only_me), &twice);
+        assert_eq!(
+            outcome,
+            Err("invalid: port 8080/tcp is already exposed".to_owned())
+        );
+    }
+
+    #[test]
+    fn expose_private_prints_the_address() {
+        let dns = Port {
+            number: 53,
+            protocol: Protocol::Udp,
+        };
+        let expose = Command::Expose(dns, ExposeHow::Private);
+        for (answer, said) in [
+            (
+                exposing(
+                    running(),
+                    json!([at_private(53, "udp", false)]),
+                    json!("100.64.0.1"),
+                ),
+                "Private: 100.64.0.1:53/udp, through WARP",
+            ),
+            (
+                exposing(running(), json!([at_private(53, "udp", true)]), Value::Null),
+                "Private: 53/udp, through WARP (being set up)",
+            ),
+        ] {
+            let (outcome, calls) = ran(&expose, &Fake::answering(200, answer));
+            assert_eq!(outcome.unwrap(), said);
+            assert_eq!(
+                calls,
+                [
+                    r#"POST /api/sandbox/expose {"kind":"private","port":{"number":53,"protocol":"udp"}}"#
+                ]
+            );
+        }
+        let refused = Fake::answering(
+            400,
+            json!({"error": "invalid: this Corral does not expose sandboxes"}),
+        );
+        assert_eq!(
+            ran(&expose, &refused).0,
+            Err("invalid: this Corral does not expose sandboxes".to_owned())
+        );
+    }
+
+    #[test]
+    fn unexpose_names_the_port() {
+        let answer = exposing(running(), json!([]), Value::Null);
+        let (outcome, calls) = ran(&Command::Unexpose(tcp(8080)), &Fake::answering(200, answer));
+        assert_eq!(outcome.unwrap(), "Unexposed 8080/tcp");
+        assert_eq!(calls, ["DELETE /api/sandbox/expose/8080-tcp"]);
+
+        let dns = Port {
+            number: 53,
+            protocol: Protocol::Udp,
+        };
+        let missing = Fake::answering(404, json!({"error": "not found: exposed port 53/udp"}));
+        let (outcome, calls) = ran(&Command::Unexpose(dns), &missing);
+        assert_eq!(outcome, Err("not found: exposed port 53/udp".to_owned()));
+        assert_eq!(calls, ["DELETE /api/sandbox/expose/53-udp"]);
+    }
+
+    fn three_exposures(sandbox: Value) -> Value {
+        exposing(
+            sandbox,
+            json!([
+                at_private(5432, "tcp", false),
+                at_hostname(8080, "adam.corral.example", "only-me", false),
+                at_hostname(8443, "k3x9-adam.corral.example", "anyone", true),
+            ]),
+            json!("100.64.0.1"),
+        )
+    }
+
+    const PUBLIC: &str = "\
+Public      Private: 100.64.0.1:5432/tcp, through WARP
+            https://adam.corral.example, port 8080/tcp, Only me
+            https://k3x9-adam.corral.example, port 8443/tcp, Anyone (being set up)";
+
+    #[test]
+    fn status_lists_the_exposures() {
+        let reached = reaching(&reach(
+            &["8080/tcp"],
+            &["8080/tcp"],
+            Some("192.168.2.241"),
+            false,
+        ));
+        let (outcome, _) = ran(
+            &Command::Status,
+            &Fake::answering(200, three_exposures(reached.clone())),
+        );
+        assert_eq!(
+            outcome.unwrap(),
+            format!(
+                "Sandbox     main.adam\nState       running\nImage       ubuntu\n\
+                 Size        small\nReach       192.168.2.241, ports 8080/tcp\n{PUBLIC}\n\
+                 Deletes     at 2026-11-23T12:10:00Z, unless cancelled in the web UI"
+            )
+        );
+
+        let none = exposing(reached, json!([]), Value::Null);
+        let (outcome, _) = ran(&Command::Status, &Fake::answering(200, none));
+        assert!(!outcome.unwrap().contains("Public"));
+    }
+
+    #[test]
+    fn reach_lists_the_exposures_after_the_address() {
+        let reached = reaching(&reach(
+            &["8080/tcp"],
+            &["8080/tcp"],
+            Some("192.168.2.241"),
+            false,
+        ));
+        for (sandbox, said) in [
+            (
+                three_exposures(reached),
+                format!("Reach       192.168.2.241, ports 8080/tcp\n{PUBLIC}"),
+            ),
+            (three_exposures(reaching(&Value::Null)), PUBLIC.to_owned()),
+            (
+                exposing(reaching(&Value::Null), json!([]), Value::Null),
+                "No reach".to_owned(),
+            ),
+        ] {
+            let (outcome, _) = ran(&Command::Reach, &Fake::answering(200, sandbox));
+            assert_eq!(outcome.unwrap(), said);
+        }
     }
 
     #[test]

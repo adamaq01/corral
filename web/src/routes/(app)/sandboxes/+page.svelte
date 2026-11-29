@@ -117,7 +117,8 @@
 	{:else}
 		<ul class="grid gap-2" aria-label="Sandboxes">
 			{#each list.current.value as sandbox (sandbox.name)}
-				{@const stale = sandbox.staleSetup || (sandbox.reach?.stale ?? false)}
+				{@const stale =
+					sandbox.staleSetup || (sandbox.reach?.stale ?? false) || sandbox.exposures.needsRestart}
 				<li class="grid">
 					<div class="relative">
 						<Item.Root variant="outline" class={stale ? 'rounded-b-none' : undefined}>

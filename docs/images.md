@@ -18,15 +18,18 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
   `/etc/sudoers.d/corral-sandbox` for an image's own sudo.
 - `corral-shell`, the sandbox user's login shell: the image's bash, or the overlay's when the image
   has none, as a login shell. It prints the motd before an interactive login, then the sandbox's
-  address on the home network and its ports when it has reach, as `corral reach` says them. It
-  waits at most 2 seconds for Corral's answer, and prints nothing of the reach without one.
+  address on the home network and its ports when it has reach, and each port it exposes with its
+  public hostname or private address, as `corral reach` says them. It waits at most 2 seconds
+  for Corral's answer, and prints nothing of either without one.
 - OpenSSH's `sshd` and `sftp-server`, which `corral-sshd` runs for each SSH connection the
   gate opens: `sshd -i` as the sandbox user, over the exec's standard input and output, with the
   gate's key for that connection alone allowed and a host key the overlay ships, which the gate
   does not check since it reached the sandbox through the engine. Nothing in a sandbox listens
   for SSH.
-- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `restart`,
-  `sleep`, `delete --confirm`).
+- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `expose`,
+  `unexpose`, `restart`, `sleep`, `delete --confirm`).
+- Cloudflare's `cloudflared`, for the connector beside every sandbox of a Corral whose public reach
+  is on (below). It is in `/opt/corral/libexec`, off the `PATH` of sessions.
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
   `ps` still has them.
 - tini, which runs as PID 1 and reaps orphaned processes.
@@ -177,6 +180,43 @@ A new overlay reaches a sandbox at its next start from sleep: Docker remakes the
 home kept, and Kubernetes starts the pod from a new template. On Docker a changed reach does the
 same; on Kubernetes that start applies the reach Service, or removes it once the reach is
 removed.
+
+## The connector beside a sandbox
+
+The connector runs beside every sandbox of a Corral whose public reach is on, outside its size,
+and idles until the sandbox has a tunnel, so a sandbox's first exposure needs no restart. A start
+from sleep adds it once public reach is on, and removes it once public reach is off. A sandbox
+that started before public reach was turned on says **Restart to apply** until its next start. The
+connector is a container of its own from the overlay image, in the sandbox's network namespace.
+It runs `/bin/tini -- /bin/corral connector` as root without any capability, and has the
+sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-only at
+`/etc/corral/sandbox.json`. Nothing of it runs in the sandbox. The **Public reach** sections of
+[the chart's README](../deploy/helm/corral/README.md#public-reach) and
+[the Compose README](../deploy/compose/README.md#public-reach) say how to turn public reach on.
+
+- Docker: the container `corral-<id>-connector`, which gets the file before each start. It starts
+  after the sandbox's container, sleeps with it and is removed with it. Its resources are
+  `cpu_request`, `memory_request` and `memory_limit` under `[engine.connector]`, by default
+  `50m`, `64Mi` and `256Mi`.
+- Kubernetes: the container `connector` in the sandbox's pod, which reads the file from the
+  sandbox's home files Secret, `<id>-home`. Its resources are `connector_resources` under
+  `[engine]`, by default `requests = { cpu = "50m", memory = "64Mi" }` and
+  `limits = { memory = "256Mi" }`, which the chart sets from `sandboxes.connectorResources`.
+  Inspection shows its state as **Connector**.
+
+`corral connector` asks Corral for the sandbox's tunnel with that token, every 15 seconds while
+there is none and every 60 seconds while there is one. While there is one, it runs
+`cloudflared tunnel --no-autoupdate run` with the tunnel's token in its `TUNNEL_TOKEN` variable,
+never on its command line, its output on the connector's standard error. `cloudflared` verifies
+an HTTPS origin's certificate with the overlay's CA bundle, `/etc/ssl/certs/ca-certificates.crt`,
+which the connector names in `SSL_CERT_FILE`. Its metrics are on `localhost:20241`, in the network
+the connector shares with the sandbox. When
+`cloudflared` ends, the connector runs it again 5 seconds later, and at once when the token or
+the tunnel's ingress changes. `cloudflared` reaches a private port at the sandbox's private
+address, which the engine gives: the sandbox container's own address on Docker, and the cluster
+address of the Service `<id>-private` on Kubernetes. An answer without a tunnel ends
+`cloudflared`, and the connector keeps asking. While Corral does not answer, what runs keeps
+running. The connector never prints a token.
 
 ## Baking the overlay in
 

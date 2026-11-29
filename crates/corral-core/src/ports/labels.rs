@@ -61,6 +61,7 @@ mod tests {
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
             reach: None,
+            connector: false,
         }
     }
 

@@ -56,8 +56,10 @@ macro_rules! validated_string {
 
 mod catalog_key;
 mod entry;
+mod exposure;
 mod handle;
 mod home_file;
+mod hostname;
 mod image_reference;
 mod picture_url;
 mod quantity;
@@ -78,8 +80,10 @@ mod variable_name;
 
 pub use catalog_key::{ImageKey, SizeKey};
 pub use entry::{Attachment, Entry, EntryId, Owner, Shared, Target};
+pub use exposure::{Audience, Exposure, Exposures, Origin, Tunnel, TunnelPhase, TunnelRef};
 pub use handle::Handle;
 pub use home_file::{FileMode, HomeFile, HomeFiles, HomePath};
+pub use hostname::{Hostname, HostnameTemplates, TemplateInput, random_draw};
 pub use image_reference::ImageReference;
 pub use picture_url::PictureUrl;
 pub use quantity::{bytes, cpu_millis, format_bytes, format_cpu};

@@ -905,6 +905,7 @@ dependencies = [
  "futures-io",
  "futures-util",
  "getrandom 0.4.3",
+ "minijinja",
  "secrecy",
  "serde",
  "serde_json",
@@ -947,6 +948,7 @@ dependencies = [
  "chrono",
  "corral-core",
  "futures-util",
+ "ipnet",
  "secrecy",
  "serde",
  "serde_json",
@@ -1104,6 +1106,7 @@ dependencies = [
  "corral-secrets-vault",
  "corral-sql",
  "corral-store-sql",
+ "corral-tunnel-cloudflare",
  "kube",
  "rpassword",
  "rustls",
@@ -1150,6 +1153,21 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "corral-tunnel-cloudflare"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "corral-core",
+ "reqwest 0.12.28",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "wiremock",
 ]
 
 [[package]]
@@ -2622,9 +2640,12 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -3151,6 +3172,12 @@ dependencies = [
  "mime",
  "unicase",
 ]
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
 
 [[package]]
 name = "mio"

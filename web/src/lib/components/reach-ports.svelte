@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { OfferedPorts } from '#lib/api/generated/index.js';
+	import type { OfferedPorts, Port } from '#lib/api/generated/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -8,38 +8,44 @@
 	let {
 		offered,
 		text = $bindable(),
-		checked = $bindable(),
-		disabled = false
+		checked = $bindable([]),
+		disabled = false,
+		one
 	}: {
 		offered: OfferedPorts;
 		/** The ports typed, where any port goes. */
 		text: string;
 		/** The labels of the ports checked off, where the admin allows a list. */
-		checked: string[];
+		checked?: string[];
 		disabled?: boolean;
+		/** For a field of one port: the rule it states, and the port the text names if it keeps it. */
+		one?: { rule: string; port: (text: string) => Port | null };
 	} = $props();
 
-	const invalid = $derived(text.trim() !== '' && parsePorts(text) === null);
+	const rule = $derived(one?.rule ?? PORTS_RULE);
+	const invalid = $derived(
+		text.trim() !== '' && (one ? one.port(text) : parsePorts(text)) === null
+	);
 </script>
 
-{#if offered === 'any'}
+{#if one || offered === 'any'}
 	<Field.Field data-invalid={invalid ? true : undefined}>
-		<Field.Label for="sandbox-ports">Ports</Field.Label>
+		<Field.Label for="sandbox-ports">{one ? 'Port' : 'Ports'}</Field.Label>
 		<Input
 			id="sandbox-ports"
 			aria-describedby="sandbox-ports-rule"
 			aria-invalid={invalid ? true : undefined}
 			bind:value={text}
-			placeholder="8080/tcp 9000/udp"
+			placeholder={one ? '8080/tcp' : '8080/tcp 9000/udp'}
 			autocomplete="off"
 			autocapitalize="none"
 			spellcheck={false}
 			{disabled}
 		/>
 		{#if invalid}
-			<Field.Error id="sandbox-ports-rule">{PORTS_RULE}</Field.Error>
+			<Field.Error id="sandbox-ports-rule">{rule}</Field.Error>
 		{:else}
-			<Field.Description id="sandbox-ports-rule">{PORTS_RULE}</Field.Description>
+			<Field.Description id="sandbox-ports-rule">{rule}</Field.Description>
 		{/if}
 	</Field.Field>
 {:else}

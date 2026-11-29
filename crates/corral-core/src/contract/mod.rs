@@ -31,6 +31,7 @@ fn new_user(label: &str, created_at: DateTime<Utc>) -> User {
         role: Role::Member,
         status: UserStatus::Active,
         created_at,
+        hostname_templates: None,
     }
 }
 

@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test';
 import type {
 	AttachedEntry,
 	Catalog,
+	Exposures,
 	Me,
 	Reach,
 	Sandbox,
@@ -26,10 +27,50 @@ const catalog: Catalog = {
 	defaultsWithdrawn: false,
 	maxSandboxes: 8,
 	ssh: { host: 'corral.example.lan', port: 48291 },
-	reach: { offered: false, ports: 'any' }
+	reach: { offered: false, ports: 'any' },
+	public: { offered: false }
 };
 
 const offering: Catalog = { ...catalog, reach: { offered: true, ports: 'any' } };
+
+const exposingPorts: Catalog = { ...offering, public: { offered: true } };
+
+const exposures: Exposures = {
+	ports: [
+		{
+			port: { number: 5432, protocol: 'tcp' },
+			kind: 'private',
+			hostname: null,
+			origin: null,
+			insecure: false,
+			audience: null,
+			pending: false,
+			removing: false
+		},
+		{
+			port: { number: 8080, protocol: 'tcp' },
+			kind: 'hostname',
+			hostname: 'bob.corral.example',
+			origin: 'http',
+			insecure: false,
+			audience: 'only-me',
+			pending: false,
+			removing: false
+		},
+		{
+			port: { number: 8443, protocol: 'tcp' },
+			kind: 'hostname',
+			hostname: 'k3x9m2p7q4r8s1t6-bob.corral.example',
+			origin: 'https',
+			insecure: true,
+			audience: 'anyone',
+			pending: true,
+			removing: false
+		}
+	],
+	privateAddress: '100.64.0.1',
+	needsRestart: false
+};
 
 const reached: Reach = {
 	requested: [
@@ -49,7 +90,10 @@ function sandbox(
 	name: string,
 	status: SandboxStatus,
 	extra: Partial<
-		Pick<Sandbox, 'image' | 'size' | 'isDefault' | 'staleSetup' | 'deleteAt' | 'reach'>
+		Pick<
+			Sandbox,
+			'image' | 'size' | 'isDefault' | 'staleSetup' | 'deleteAt' | 'reach' | 'exposures'
+		>
 	> = {}
 ): Sandbox {
 	return {
@@ -63,6 +107,7 @@ function sandbox(
 		deleteAt: null,
 		repository: null,
 		reach: null,
+		exposures: { ports: [], privateAddress: null, needsRestart: false },
 		...status,
 		...extra
 	};
@@ -399,6 +444,30 @@ inEveryView((look) => {
 		const dialog = page.getByRole('dialog', { name: 'Ask for reach' });
 		await dialog.getByLabel('Ports').fill('8080/tcp 9000/udp');
 		await look(page, 'sandbox-ask-reach', { fullPage: false });
+	});
+
+	test('a sandbox exposing ports', async ({ page }) => {
+		await serve(page, {
+			'/api/sandboxes/main': sandbox(
+				'main',
+				{ state: 'running' },
+				{ isDefault: true, reach: reached, exposures }
+			),
+			'/api/sandboxes/main/setup': [],
+			'/api/setup': [],
+			'/api/catalog': exposingPorts,
+			'/api/me': me()
+		});
+		await page.goto('/sandboxes/main');
+		await page.getByRole('link', { name: 'https://bob.corral.example' }).waitFor();
+		await expect(page.getByText('Being set up')).toBeVisible();
+		await look(page, 'sandbox-public');
+
+		await page.getByRole('button', { name: 'Expose a port' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Expose a port' });
+		await dialog.getByLabel('Port', { exact: true }).fill('3000/tcp');
+		await dialog.getByRole('switch', { name: 'HTTPS origin' }).click();
+		await look(page, 'sandbox-expose', { fullPage: false });
 	});
 
 	test('a sandbox scheduled for deletion', async ({ page }) => {

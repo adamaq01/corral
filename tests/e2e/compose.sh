@@ -55,7 +55,7 @@ remove_stack() {
   done
   (cd / && env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME \
     docker compose --project-name "$project" down --volumes --remove-orphans --timeout 5 >/dev/null 2>&1)
-  docker network rm "$sandbox_network" >/dev/null 2>&1 || true
+  docker network rm "$sandbox_network" "$sandbox_network-subnet" >/dev/null 2>&1 || true
 }
 
 cleanup() {
@@ -99,10 +99,15 @@ sandbox_image=$CORRAL_SANDBOX_IMAGE
 overlay_image=$CORRAL_OVERLAY_IMAGE
 ok "$part checks of run $CORRAL_RUN_ID, images: server $server_image, sandbox $sandbox_image, overlay $overlay_image"
 
-# Corral makes the sandbox network when it is missing; made here, its gateway is known first.
-# Sandboxes reach the API through the host at that gateway, as they would through the host's LAN
-# address in a real install.
-docker network create "$sandbox_network" >/dev/null
+# Corral makes the sandbox network when it is missing; made here as Corral makes it, with a subnet
+# Docker's pool has free and the label that lets Corral pin sandboxes' addresses, its gateway is
+# known first. Sandboxes reach the API through the host at that gateway, as they would through the
+# host's LAN address in a real install.
+docker network create "$sandbox_network-subnet" >/dev/null
+sandbox_subnet=$(docker network inspect --format '{{(index .IPAM.Config 0).Subnet}}' "$sandbox_network-subnet")
+docker network rm "$sandbox_network-subnet" >/dev/null
+docker network create --subnet "$sandbox_subnet" --label app.kubernetes.io/managed-by=corral \
+  --label corral.adamaq01.fr/pinned-subnet=true "$sandbox_network" >/dev/null
 sandbox_gateway=$(docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$sandbox_network")
 
 cp -R "$repo/deploy/compose/." "$work/"

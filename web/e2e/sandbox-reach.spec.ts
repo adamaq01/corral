@@ -1,6 +1,9 @@
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import type {
+	ExposeChange,
+	ExposedPort,
 	Port,
+	PublicOffer,
 	Reach,
 	ReachOffer,
 	ReachRequest,
@@ -15,6 +18,44 @@ const tcp = (number: number): Port => ({ number, protocol: 'tcp' });
 const udp = (number: number): Port => ({ number, protocol: 'udp' });
 
 const anyPort: ReachOffer = { offered: true, ports: 'any' };
+const noPublic: PublicOffer = { offered: false };
+const publicOffer: PublicOffer = { offered: true };
+
+function atHostname(port: Port, hostname: string, extra: Partial<ExposedPort> = {}): ExposedPort {
+	return {
+		port,
+		kind: 'hostname',
+		hostname,
+		origin: 'http',
+		insecure: false,
+		audience: 'only-me',
+		pending: false,
+		removing: false,
+		...extra
+	};
+}
+
+function atPrivate(port: Port, extra: Partial<ExposedPort> = {}): ExposedPort {
+	return {
+		port,
+		kind: 'private',
+		hostname: null,
+		origin: null,
+		insecure: false,
+		audience: null,
+		pending: false,
+		removing: false,
+		...extra
+	};
+}
+
+function exposing(
+	status: SandboxStatus,
+	ports: ExposedPort[],
+	privateAddress: string | null = null
+): Sandbox {
+	return { ...main(status, null), exposures: { ports, privateAddress, needsRestart: false } };
+}
 
 function reach(extra: Partial<Reach> = {}): Reach {
 	return {
@@ -39,29 +80,57 @@ function main(status: SandboxStatus, reached: Reach | null, staleSetup = false):
 		deleteAt: null,
 		repository: null,
 		reach: reached,
+		exposures: { ports: [], privateAddress: null, needsRestart: false },
 		...status
 	};
 }
 
 type Sent = { method: string; body: ReachRequest | null };
 
+type Exposed = { method: string; path: string; body: ExposeChange | null };
+
+type Offers = {
+	reach?: ReachOffer;
+	public?: PublicOffer;
+	/** The signed-in member's email address, which "Only me" needs. */
+	email?: string | null;
+};
+
 /**
- * Opens main's page with Corral answering `shown` for it and offering `offer`. Each change of its
- * reach is kept and answered with what `answer` last set, which the page then shows.
+ * Opens main's page with Corral answering `shown` for it and offering `offers`. Each change of its
+ * reach or its exposures is kept and answered with what `answer` last set, which the page then
+ * shows.
  */
-async function open(page: Page, shown: Sandbox, offer: ReachOffer = anyPort) {
+async function open(
+	page: Page,
+	shown: Sandbox,
+	{ reach = anyPort, public: offered = noPublic, email = 'bob@example.lan' }: Offers = {}
+) {
 	let current = shown;
 	let next = shown;
 	const sent: Sent[] = [];
+	const exposed: Exposed[] = [];
 	await page.route('**/api/catalog', async (route) => {
 		const response = await route.fetch();
-		await route.fulfill({ response, json: { ...(await response.json()), reach: offer } });
+		const json = { ...(await response.json()), reach, public: offered };
+		await route.fulfill({ response, json });
+	});
+	await page.route('**/api/me', async (route) => {
+		const response = await route.fetch();
+		await route.fulfill({ response, json: { ...(await response.json()), email } });
 	});
 	await page.route('**/api/sandboxes/main', (route) => route.fulfill({ json: current }));
 	await page.route('**/api/sandboxes/main/setup', (route) => route.fulfill({ json: [] }));
 	await page.route('**/api/setup', (route) => route.fulfill({ json: [] }));
 	await page.route('**/api/sandboxes/main/reach', (route) => {
 		sent.push({ method: route.request().method(), body: route.request().postDataJSON() });
+		current = next;
+		return route.fulfill({ json: current });
+	});
+	await page.route(/\/api\/sandboxes\/main\/exposures(\/[^/]+)?$/, (route) => {
+		const request = route.request();
+		const path = new URL(request.url()).pathname;
+		exposed.push({ method: request.method(), path, body: request.postDataJSON() });
 		current = next;
 		return route.fulfill({ json: current });
 	});
@@ -73,6 +142,7 @@ async function open(page: Page, shown: Sandbox, offer: ReachOffer = anyPort) {
 	return {
 		card,
 		sent,
+		exposed,
 		answer: (sandbox: Sandbox) => (next = sandbox),
 		show: async (sandbox: Sandbox) => {
 			current = next = sandbox;
@@ -237,7 +307,7 @@ test('where the admin allows only some ports, the member checks them off', async
 	const { card, sent, answer } = await open(
 		page,
 		main({ state: 'running' }, reach({ requested: [udp(53)], ports: [udp(53)] })),
-		{ offered: true, ports: [tcp(8080), udp(53)] }
+		{ reach: { offered: true, ports: [tcp(8080), udp(53)] } }
 	);
 	await card.getByRole('button', { name: 'Change ports' }).click();
 	const dialog = page.getByRole('dialog', { name: 'Change ports' });
@@ -257,8 +327,7 @@ test('where Corral does not offer reach, the card is one line, and a reach in fo
 	page
 }) => {
 	const { card, show } = await open(page, main({ state: 'running' }, null), {
-		offered: false,
-		ports: 'any'
+		reach: { offered: false, ports: 'any' }
 	});
 	await expect(page.getByText('Reach is not offered on this Corral.')).toBeVisible();
 	await expect(card).toHaveCount(0);
@@ -300,4 +369,295 @@ test('a restart or a wake the engine refuses shows its sentence and keeps the re
 	);
 	await expect(card).toContainText('Address pending');
 	await expect(card).toContainText('It applies at the next start.');
+});
+
+const NOTHING_EXPOSED =
+	'Nothing is exposed outside the home network. Expose a port at a public hostname, or on the private network for devices running WARP.';
+
+const publicPart = (card: Locator) => card.getByRole('group', { name: 'Public', exact: true });
+const exposeDialog = (page: Page) => page.getByRole('dialog', { name: 'Expose a port' });
+
+test('with nothing exposed, a port is exposed at a public hostname that only its owner opens', async ({
+	page
+}) => {
+	const { card, exposed, answer } = await open(page, main({ state: 'running' }, null), {
+		reach: { offered: false, ports: 'any' },
+		public: publicOffer
+	});
+	const part = publicPart(card);
+	await expect(part).toContainText(NOTHING_EXPOSED);
+	await expect(card).toContainText('Not offered on this Corral.');
+	await expect(card.getByRole('button', { name: 'Ask for reach' })).toHaveCount(0);
+
+	await part.getByRole('button', { name: 'Expose a port' }).click();
+	const dialog = exposeDialog(page);
+	const port = dialog.getByLabel('Port', { exact: true });
+	const expose = dialog.getByRole('button', { name: 'Expose', exact: true });
+	const rule = 'A port as number/tcp, not 22.';
+	await expect(port).toHaveAttribute('placeholder', '8080/tcp');
+	await expect(port).toHaveAccessibleDescription(rule);
+	await expect(dialog.getByRole('radio', { name: 'As a public hostname' })).toBeChecked();
+	await expect(dialog.getByRole('switch', { name: 'HTTPS origin' })).not.toBeChecked();
+	await expect(dialog.getByRole('switch', { name: 'Its certificate is self-signed' })).toHaveCount(
+		0
+	);
+	const onlyMe = dialog.getByRole('radio', { name: 'Only me' });
+	await expect(onlyMe).toBeChecked();
+	await expect(onlyMe).toHaveAccessibleDescription('You alone, signed in as bob@example.lan.');
+	await expect(expose).toBeDisabled();
+	await port.fill('8080/udp');
+	await expect(dialog.getByRole('alert')).toHaveText(rule);
+	await expect(expose).toBeDisabled();
+
+	answer(exposing({ state: 'running' }, [atHostname(tcp(8080), 'bob.corral.example')]));
+	await port.fill('8080/tcp');
+	await expect(dialog.getByRole('alert')).toHaveCount(0);
+	await expose.click();
+	await expect(dialog).toBeHidden();
+	expect(exposed).toEqual([
+		{
+			method: 'PUT',
+			path: '/api/sandboxes/main/exposures',
+			body: {
+				port: tcp(8080),
+				kind: 'hostname',
+				origin: 'http',
+				insecure: false,
+				audience: 'only-me'
+			}
+		}
+	]);
+	await expect(toast(page)).toContainText('Exposed 8080/tcp at https://bob.corral.example');
+
+	const row = part.getByRole('listitem');
+	await expect(row.getByRole('link', { name: 'https://bob.corral.example' })).toHaveAttribute(
+		'href',
+		'https://bob.corral.example'
+	);
+	await expect(row.getByRole('button', { name: 'Copy https://bob.corral.example' })).toBeVisible();
+	await expect(row).toContainText('8080/tcp');
+	await expect(row).toContainText('Only me');
+	await expect(row).not.toContainText('Being set up');
+	await expect(part).toContainText('The ports it exposes outside the home network.');
+});
+
+test('an HTTPS port with a self-signed certificate is exposed to anyone, beside one for its owner', async ({
+	page
+}) => {
+	const web = atHostname(tcp(8080), 'bob.corral.example');
+	const { card, exposed, answer } = await open(page, exposing({ state: 'running' }, [web]), {
+		public: publicOffer
+	});
+	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
+	const dialog = exposeDialog(page);
+	await dialog.getByLabel('Port', { exact: true }).fill('8443/tcp');
+	await dialog.getByRole('switch', { name: 'HTTPS origin' }).click();
+	await dialog.getByRole('switch', { name: 'Its certificate is self-signed' }).click();
+	await dialog.getByRole('radio', { name: 'Anyone' }).click();
+	const secure = atHostname(tcp(8443), 'k3x9-bob.corral.example', {
+		origin: 'https',
+		insecure: true,
+		audience: 'anyone'
+	});
+	answer(exposing({ state: 'running' }, [web, secure]));
+	await dialog.getByRole('button', { name: 'Expose', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	expect(exposed.map(({ body }) => body)).toEqual([
+		{ port: tcp(8443), kind: 'hostname', origin: 'https', insecure: true, audience: 'anyone' }
+	]);
+	await expect(toast(page)).toContainText('Exposed 8443/tcp at https://k3x9-bob.corral.example');
+
+	const rows = publicPart(card).getByRole('listitem');
+	await expect(rows).toHaveCount(2);
+	await expect(rows.nth(0)).toContainText('https://bob.corral.example');
+	await expect(rows.nth(0)).toContainText('Only me');
+	await expect(rows.nth(1)).toContainText('https://k3x9-bob.corral.example');
+	await expect(rows.nth(1)).toContainText('Anyone');
+});
+
+test('a port on the private network answers at the private address, through WARP', async ({
+	page
+}) => {
+	const { card, exposed, answer } = await open(page, main({ state: 'running' }, null), {
+		public: publicOffer
+	});
+	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
+	const dialog = exposeDialog(page);
+	const port = dialog.getByLabel('Port', { exact: true });
+	await dialog.getByRole('radio', { name: 'On the private network' }).click();
+	await expect(port).toHaveAccessibleDescription('A port as number/tcp or number/udp, not 22.');
+	await expect(dialog.getByRole('switch', { name: 'HTTPS origin' })).toHaveCount(0);
+	await expect(dialog.getByRole('radio', { name: 'Only me' })).toHaveCount(0);
+	await port.fill('53/udp');
+	answer(exposing({ state: 'running' }, [atPrivate(udp(53))], '100.64.0.1'));
+	await dialog.getByRole('button', { name: 'Expose', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	expect(exposed.map(({ body }) => body)).toEqual([{ port: udp(53), kind: 'private' }]);
+	await expect(toast(page)).toContainText('Exposed 53/udp at 100.64.0.1:53, through WARP');
+
+	const row = publicPart(card).getByRole('listitem');
+	await expect(row).toContainText('100.64.0.1:53');
+	await expect(row).toContainText('53/udp');
+	await expect(row).toContainText('Through WARP');
+	await expect(row.getByRole('button', { name: 'Copy 100.64.0.1:53' })).toBeVisible();
+	await expect(row.getByRole('link')).toHaveCount(0);
+	await expect(publicPart(card).getByRole('link', { name: 'Set up WARP' })).toHaveAttribute(
+		'href',
+		/^https:\/\/developers\.cloudflare\.com\//
+	);
+});
+
+test("Corral's refusal shows its sentence in the dialog, which stays open", async ({ page }) => {
+	const { card } = await open(page, main({ state: 'running' }, null), { public: publicOffer });
+	const refusal = 'limit reached: you already expose 4 ports, the most this Corral allows';
+	await page.route('**/api/sandboxes/main/exposures', (route) =>
+		route.fulfill({ status: 422, json: { error: refusal } })
+	);
+	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
+	const dialog = exposeDialog(page);
+	await dialog.getByLabel('Port', { exact: true }).fill('3000/tcp');
+	await dialog.getByRole('button', { name: 'Expose', exact: true }).click();
+	await expect(dialog.getByRole('alert')).toHaveText(refusal);
+	await expect(dialog).toBeVisible();
+	await expect(toast(page)).toHaveCount(0);
+});
+
+test('a hostname being set up says so, and asleep the sandbox does not answer at its names', async ({
+	page
+}) => {
+	const { card, show } = await open(
+		page,
+		exposing({ state: 'running' }, [
+			atHostname(tcp(8080), 'bob.corral.example', { pending: true })
+		]),
+		{ public: publicOffer }
+	);
+	const row = publicPart(card).getByRole('listitem');
+	await expect(row).toContainText('Being set up');
+	await expect(row.getByRole('button', { name: 'Unexpose 8080/tcp' })).toBeVisible();
+	await expect(card).not.toContainText('Asleep');
+
+	await show(exposing({ state: 'sleeping' }, [atHostname(tcp(8080), 'bob.corral.example')]));
+	await expect(publicPart(card)).toContainText('Asleep, it does not answer at these names.');
+	await expect(row).not.toContainText('Being set up');
+});
+
+test('a port being removed says so, apart from one being set up', async ({ page }) => {
+	const { card } = await open(
+		page,
+		exposing({ state: 'running' }, [
+			atHostname(tcp(8080), 'bob.corral.example', { pending: true, removing: true }),
+			atHostname(tcp(3000), 'k3x9-bob.corral.example', { pending: true })
+		]),
+		{ public: publicOffer }
+	);
+	const rows = publicPart(card).getByRole('listitem');
+	await expect(rows.nth(0)).toContainText('Being removed');
+	await expect(rows.nth(0)).not.toContainText('Being set up');
+	await expect(rows.nth(1)).toContainText('Being set up');
+	await expect(rows.nth(1)).not.toContainText('Being removed');
+});
+
+test('a sandbox started before public reach was turned on says a restart applies it', async ({
+	page
+}) => {
+	const web = [atHostname(tcp(8080), 'bob.corral.example')];
+	const started = exposing({ state: 'running' }, web);
+	const before = { ...started, exposures: { ...started.exposures, needsRestart: true } };
+	const { card, show } = await open(page, before, { public: publicOffer });
+	const part = publicPart(card);
+	await expect(part).toContainText('Restart to apply');
+	await expect(part).toContainText(
+		'This sandbox started before public reach was turned on. Restart it, and what you expose answers.'
+	);
+	await expect(staleAlert(page)).toContainText('Public reach changed after this sandbox started.');
+	await expect(page.getByRole('button', { name: 'Restart' })).toBeVisible();
+
+	await show({ ...before, staleSetup: true });
+	await expect(staleAlert(page)).toContainText(
+		'Your setup and public reach changed after this sandbox started.'
+	);
+
+	await show(started);
+	await expect(part).not.toContainText('Restart to apply');
+	await expect(staleAlert(page)).toHaveCount(0);
+});
+
+test('the list says a restart applies public reach to a sandbox started before it was on', async ({
+	page
+}) => {
+	const started = exposing({ state: 'running' }, [atHostname(tcp(8080), 'bob.corral.example')]);
+	const before = { ...started, exposures: { ...started.exposures, needsRestart: true } };
+	const docs = { ...started, name: 'docs', isDefault: false };
+	await page.route('**/api/sandboxes', (route) => route.fulfill({ json: [before, docs] }));
+	await page.goto('/sandboxes');
+	const rows = page.getByRole('list', { name: 'Sandboxes' }).getByRole('listitem');
+	await expect(rows.nth(0)).toContainText('Restart to apply your changes.');
+	await expect(rows.nth(0).getByRole('button', { name: 'Restart main' })).toBeVisible();
+	await expect(rows.nth(1)).toContainText('docs');
+	await expect(rows.nth(1)).not.toContainText('Restart to apply');
+});
+
+test('unexposing asks first, without a typed name, and the port goes', async ({ page }) => {
+	const database = atPrivate(tcp(5432));
+	const { card, exposed, answer } = await open(
+		page,
+		exposing(
+			{ state: 'running' },
+			[database, atHostname(tcp(8080), 'bob.corral.example')],
+			'100.64.0.1'
+		),
+		{ public: publicOffer }
+	);
+	answer(exposing({ state: 'running' }, [database], '100.64.0.1'));
+	await publicPart(card).getByRole('button', { name: 'Unexpose 8080/tcp' }).click();
+	const confirm = page.getByRole('alertdialog');
+	await expect(confirm).toContainText('Unexpose 8080/tcp?');
+	await expect(confirm).toContainText('8080/tcp no longer answers at https://bob.corral.example.');
+	await expect(confirm.getByRole('textbox')).toHaveCount(0);
+	await confirm.getByRole('button', { name: 'Unexpose' }).click();
+	await expect(confirm).toBeHidden();
+	expect(exposed).toEqual([
+		{ method: 'DELETE', path: '/api/sandboxes/main/exposures/8080-tcp', body: null }
+	]);
+	await expect(toast(page)).toContainText('Unexposed 8080/tcp');
+	await expect(publicPart(card).getByRole('listitem')).toHaveCount(1);
+	await expect(publicPart(card).getByRole('listitem')).toContainText('100.64.0.1:5432');
+});
+
+test('a member with no email address is told "Only me" needs one, and may choose Anyone', async ({
+	page
+}) => {
+	const { card } = await open(page, main({ state: 'running' }, null), {
+		public: publicOffer,
+		email: null
+	});
+	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
+	const dialog = exposeDialog(page);
+	const expose = dialog.getByRole('button', { name: 'Expose', exact: true });
+	await dialog.getByLabel('Port', { exact: true }).fill('8080/tcp');
+	const onlyMe = dialog.getByRole('radio', { name: 'Only me' });
+	await expect(onlyMe).toBeChecked();
+	await expect(onlyMe).toHaveAccessibleDescription(
+		'Needs an email address on your account; this one has none.'
+	);
+	await expect(expose).toBeDisabled();
+	await dialog.getByRole('radio', { name: 'Anyone' }).click();
+	await expect(expose).toBeEnabled();
+});
+
+test('where Corral does not expose sandboxes, there is no Public part, and what is left can be unexposed', async ({
+	page
+}) => {
+	const { card, show } = await open(page, main({ state: 'running' }, null));
+	await expect(card).toBeVisible();
+	await expect(publicPart(card)).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Expose a port' })).toHaveCount(0);
+
+	await show(exposing({ state: 'running' }, [atHostname(tcp(8080), 'bob.corral.example')]));
+	await expect(publicPart(card)).toContainText(
+		'This Corral no longer exposes new ports. These stay until you unexpose them.'
+	);
+	await expect(publicPart(card).getByRole('button', { name: 'Unexpose 8080/tcp' })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Expose a port' })).toHaveCount(0);
 });

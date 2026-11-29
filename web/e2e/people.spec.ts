@@ -1,4 +1,9 @@
-import type { LocalAccount, User } from '../src/lib/api/generated/index.js';
+import type {
+	HostnameTemplatesChange,
+	LocalAccount,
+	PublicSettings,
+	User
+} from '../src/lib/api/generated/index.js';
 import { expect, test } from './fixtures';
 
 test.describe('an admin', () => {
@@ -17,7 +22,8 @@ test.describe('an admin', () => {
 			createdAt: '2026-11-02T09:30:00Z',
 			provider: 'local',
 			subject: 'adam',
-			allowance: null
+			allowance: null,
+			hostnameTemplates: null
 		};
 		const account: LocalAccount = {
 			username: 'adam',
@@ -37,5 +43,75 @@ test.describe('an admin', () => {
 		await expect(menu.getByRole('menuitem', { name: 'Reset password' })).toBeVisible();
 		await expect(menu.getByRole('menuitem', { name: 'Delete user' })).toBeVisible();
 		await expect(menu.getByRole('menuitem', { name: 'Delete account' })).toHaveCount(0);
+	});
+
+	test('gives a member their own hostname templates, then the defaults again', async ({ page }) => {
+		const defaults = ['{{ user }}.{{ domain }}', '{{ random(16) }}-{{ user }}.{{ domain }}'];
+		const own = '{{ sandbox }}-{{ user }}.{{ domain }}';
+		let kim: User = {
+			id: '5d1e2c3b-4a59-4f6e-8d7c-9b0a1f2e3d4c',
+			handle: 'kim',
+			email: 'kim@example.com',
+			picture: null,
+			role: 'member',
+			status: 'active',
+			createdAt: '2026-11-02T09:30:00Z',
+			provider: 'local',
+			subject: 'kim',
+			allowance: null,
+			hostnameTemplates: null
+		};
+		const settings: PublicSettings = {
+			tunnelAvailable: true,
+			enabled: { value: true, source: 'database' },
+			maxPerMember: { value: 4, source: 'database' },
+			templates: { value: defaults, source: 'database' }
+		};
+		const sent: HostnameTemplatesChange[] = [];
+		await page.route('**/api/admin/users', (route) => route.fulfill({ json: [kim] }));
+		await page.route('**/auth/local/accounts', (route) => route.fulfill({ json: [] }));
+		await page.route('**/api/admin/settings/public', (route) => route.fulfill({ json: settings }));
+		await page.route(`**/api/admin/users/${kim.id}/hostname-templates`, async (route) => {
+			const change: HostnameTemplatesChange = route.request().postDataJSON();
+			sent.push(change);
+			kim = { ...kim, hostnameTemplates: change.templates };
+			await route.fulfill({ json: kim });
+		});
+		await page.goto('/admin/people');
+		const dialog = page.getByRole('dialog', { name: 'Hostname templates for kim' });
+		const templates = dialog.getByRole('group', { name: 'Hostname templates' });
+		const values = () =>
+			templates
+				.getByRole('textbox')
+				.evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).value));
+		const open = async () => {
+			await page
+				.getByRole('table', { name: 'People' })
+				.getByRole('button', { name: 'Actions for kim' })
+				.click();
+			await page.getByRole('menuitem', { name: 'Hostname templates…' }).click();
+		};
+
+		await open();
+		await expect(dialog.getByRole('radio', { name: 'Use the defaults' })).toBeChecked();
+		expect(await values()).toEqual(defaults);
+		await templates.getByLabel('Template 1', { exact: true }).fill(own);
+		await expect(dialog.getByRole('radio', { name: 'Use their own' })).toBeChecked();
+		await templates.getByRole('button', { name: 'Remove template 2' }).click();
+		await expect(templates.getByRole('button', { name: 'Remove template 1' })).toBeDisabled();
+		await dialog.getByRole('button', { name: 'Save templates' }).click();
+		await expect(dialog).toBeHidden();
+		await expect(page.getByText('kim has their own hostname templates')).toBeVisible();
+
+		await open();
+		await expect(dialog.getByRole('radio', { name: 'Use their own' })).toBeChecked();
+		expect(await values()).toEqual([own]);
+		await dialog.getByRole('radio', { name: 'Use the defaults' }).click();
+		expect(await values()).toEqual(defaults);
+		await dialog.getByRole('button', { name: 'Save templates' }).click();
+		await expect(dialog).toBeHidden();
+		await expect(page.getByText('kim uses the default hostname templates again')).toBeVisible();
+
+		expect(sent).toEqual([{ templates: [own] }, { templates: null }]);
 	});
 });

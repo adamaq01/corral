@@ -9,8 +9,9 @@ use corral_api::{Api, ProviderRoutes, SshEndpoint};
 use corral_core::app::{
     Accounts, Keys, Lobby, SandboxLinks, Sandboxes, Setup, SshAccess, Timeouts,
 };
+use corral_core::fakes::MemoryTunnels;
 use corral_core::ports::{
-    IdentityProvider, RegistryLogins, RunningLimit, SandboxEngine, SecretStore,
+    IdentityProvider, RegistryLogins, RunningLimit, SandboxEngine, SecretStore, Tunnels,
 };
 use corral_engine_agent_sandbox::AgentSandboxEngine;
 use corral_engine_docker::DockerEngine;
@@ -22,10 +23,11 @@ use corral_secrets_database::DatabaseSecretStore;
 use corral_secrets_vault::VaultStore;
 use corral_sql::Pool;
 use corral_store_sql::Store;
+use corral_tunnel_cloudflare::CloudflareTunnels;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::{Adapters, EngineChoice, Oidc, SecretsChoice};
+use crate::adapters::{Adapters, EngineChoice, Oidc, SecretsChoice, TunnelChoice};
 use crate::config::{Config, FrontDoor};
 use crate::deletions;
 use crate::registry_logins::EnvRegistryLogins;
@@ -35,6 +37,7 @@ pub struct App {
     pub public: Router,
     pub internal: Router,
     pub deletions: JoinHandle<()>,
+    pub sandboxes: Sandboxes,
 }
 
 pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> {
@@ -45,7 +48,9 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         secrets,
         engine,
         oidc,
+        tunnel,
     } = Adapters::resolve(config)?;
+    let tunnels = tunnels(tunnel)?;
     let pool = database(&database_url).await?;
     let store = Arc::new(Store::open(pool.clone()).await?);
     let setup = setup(config, &store, secret_store(secrets, &pool).await?).await?;
@@ -55,6 +60,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         store.clone(),
         store.clone(),
         config.configured(),
+        tunnels.is_some(),
     );
     let logins = Arc::new(EnvRegistryLogins::new(settings.clone(), |name: &str| {
         std::env::var(name).ok()
@@ -67,6 +73,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         Arc::new(OciRegistry::new(logins.clone())),
         setup.clone(),
         settings.clone(),
+        tunnels,
         Timeouts {
             wake_deadline: Duration::from_secs(config.ssh.wake_deadline_secs),
         },
@@ -80,6 +87,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
     );
     let lobby = Lobby::new(store.clone(), sandboxes.clone(), setup.clone());
     let internal = front_door(config, access, lobby, gate_secret);
+    let settling = sandboxes.clone();
     let api = Api {
         accounts: Accounts::new(
             store.clone(),
@@ -109,6 +117,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         public: public.layer(from_fn(corral_api::access_log)),
         internal: internal.route("/healthz", get(healthz)),
         deletions,
+        sandboxes: settling,
     })
 }
 
@@ -149,6 +158,16 @@ pub async fn local_provider(config: &Config, pool: &Pool) -> Result<Option<Local
         return Ok(None);
     }
     Ok(Some(LocalProvider::open(pool.clone()).await?))
+}
+
+fn tunnels(choice: Option<TunnelChoice>) -> Result<Option<Arc<dyn Tunnels>>> {
+    Ok(match choice {
+        None => None,
+        Some(TunnelChoice::Cloudflare { config, api_token }) => {
+            Some(Arc::new(CloudflareTunnels::new(config, api_token)?))
+        }
+        Some(TunnelChoice::Memory { domain }) => Some(Arc::new(MemoryTunnels::new(&domain))),
+    })
 }
 
 async fn secret_store(choice: SecretsChoice, pool: &Pool) -> Result<Arc<dyn SecretStore>> {
@@ -256,6 +275,7 @@ mod tests {
                 "_store_migrations",
                 "credentials",
                 "credentials_to_adopt",
+                "exposures",
                 "local_accounts",
                 "member_allowances",
                 "sandbox_client_states",

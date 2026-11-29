@@ -3,9 +3,9 @@ use std::num::NonZeroU64;
 use super::seed_user;
 use crate::app::{
     Allowance, AllowedPorts, CatalogChange, CatalogDefaults, ImageOption, LimitsChange,
-    NamedImages, ReachChange, Registry, SizePreset, Source,
+    NamedImages, PublicChange, ReachChange, Registry, SizePreset, Source,
 };
-use crate::domain::{ImageKey, Port, SizeKey};
+use crate::domain::{HostnameTemplates, ImageKey, Port, SizeKey};
 use crate::fakes::{image_option, size_preset};
 use crate::ports::{SettingsRepo, UserRepo};
 
@@ -15,6 +15,7 @@ pub async fn settings_repo(users: &dyn UserRepo, settings: &dyn SettingsRepo) {
     the_catalog_round_trips_as_database_entries(settings).await;
     limits_round_trip_and_a_write_replaces_them(settings).await;
     reach_settings_round_trip(settings).await;
+    public_settings_round_trip(settings).await;
     registries_round_trip_and_a_write_replaces_them(settings).await;
     allowances_are_set_replaced_and_cleared(users, settings).await;
 }
@@ -152,6 +153,31 @@ async fn reach_settings_round_trip(settings: &dyn SettingsRepo) {
     ] {
         settings.set_reach(&reach).await.expect("set reach");
         assert_eq!(settings.reach().await.expect("read reach"), Some(reach));
+    }
+}
+
+async fn public_settings_round_trip(settings: &dyn SettingsRepo) {
+    assert_eq!(settings.public().await.expect("read public"), None);
+    let templates = HostnameTemplates::new(vec![
+        "{{ sandbox }}-{{ user }}.{{ domain }}".to_owned(),
+        "{{ random(8) }}.{{ domain }}".to_owned(),
+    ])
+    .expect("valid templates");
+    for public in [
+        PublicChange {
+            enabled: Some(true),
+            max_per_member: Some(6),
+            templates: Some(templates),
+        },
+        PublicChange {
+            enabled: Some(false),
+            max_per_member: None,
+            templates: None,
+        },
+        PublicChange::default(),
+    ] {
+        settings.set_public(&public).await.expect("set public");
+        assert_eq!(settings.public().await.expect("read public"), Some(public));
     }
 }
 

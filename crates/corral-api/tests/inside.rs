@@ -7,9 +7,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use corral_api::router;
 use corral_api::testing::{Browser, Reply, api, trusting_provider};
-use corral_core::app::SANDBOX_FILE;
 use corral_core::domain::{Handle, HomePath, Role, Sandbox, SandboxStatus};
 use corral_core::fakes::{EngineCall, PROVIDER, World, sandbox_name};
+use corral_core::ports::SANDBOX_FILE;
 use corral_core::ports::{SandboxEngine, UserRepo};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -165,6 +165,9 @@ async fn only_a_running_sandboxs_current_token_gets_in() {
             ("POST", "/api/sandbox/sleep"),
             ("POST", "/api/sandbox/stop"),
             ("POST", "/api/sandbox/delete"),
+            ("GET", "/api/sandbox/connector"),
+            ("POST", "/api/sandbox/expose"),
+            ("DELETE", "/api/sandbox/expose/8080-tcp"),
         ] {
             let reply = corral.inside(method, path, presented).await;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");

@@ -8,14 +8,16 @@ use serde::Deserialize;
 use tracing::{debug, info};
 use ts_rs::TS;
 
+use super::exposing::ExposureLocks;
 use super::{Catalog, ImageOption, Settings, Setup, SizePreset};
 use crate::domain::{
-    Admin, EntryId, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached, Repository,
-    Sandbox, SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken,
-    SizeKey, User, UserId,
+    Admin, EntryId, Exposures, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached,
+    Repository, Sandbox, SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus,
+    SandboxToken, SizeKey, User, UserId,
 };
 use crate::ports::{
-    ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, UserRepo,
+    ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, Tunnels,
+    UserRepo,
 };
 use crate::{Error, Result};
 
@@ -56,6 +58,9 @@ pub struct SandboxView {
     /// Runs without the latest change to its setup, which a restart applies.
     pub stale_setup: bool,
     pub reach: Option<SandboxReach>,
+    /// Runs without the connector that public reach, or a port it still exposes, gives it, which a
+    /// restart adds.
+    pub needs_connector: bool,
 }
 
 /// The reach a sandbox asks for, and what its engine has in force.
@@ -82,8 +87,11 @@ pub struct Sandboxes {
     pub(super) users: Arc<dyn UserRepo>,
     pub(super) engine: Arc<dyn SandboxEngine>,
     registry: Arc<dyn ImageRegistry>,
-    setup: Setup,
+    pub(super) setup: Setup,
     pub(super) settings: Settings,
+    /// What exposing goes through, when the config sets a tunnel.
+    pub(super) tunnels: Option<Arc<dyn Tunnels>>,
+    pub(super) exposure_locks: ExposureLocks,
     timeouts: Timeouts,
 }
 
@@ -97,6 +105,7 @@ pub struct UserDefaults {
 
 impl Sandboxes {
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repo: Arc<dyn SandboxRepo>,
         users: Arc<dyn UserRepo>,
@@ -104,6 +113,7 @@ impl Sandboxes {
         registry: Arc<dyn ImageRegistry>,
         setup: Setup,
         settings: Settings,
+        tunnels: Option<Arc<dyn Tunnels>>,
         timeouts: Timeouts,
     ) -> Self {
         Self {
@@ -113,6 +123,8 @@ impl Sandboxes {
             registry,
             setup,
             settings,
+            tunnels,
+            exposure_locks: ExposureLocks::default(),
             timeouts,
         }
     }
@@ -194,6 +206,7 @@ impl Sandboxes {
     async fn provision(&self, owner: &User, request: CreateSandbox) -> Result<Sandbox> {
         let catalog = self.catalog().await?;
         let offer = self.settings.reach().await?;
+        let public = self.settings.public().await?;
         if let Some(reach) = &request.reach {
             offer.check(reach)?;
         }
@@ -228,6 +241,8 @@ impl Sandboxes {
             reach: None,
             reach_changed_at: None,
             reach_applied: None,
+            connector_applied: false,
+            exposures: Exposures::default(),
         };
         self.repo
             .insert(&sandbox, self.max_sandboxes_for(owner).await?)
@@ -249,8 +264,14 @@ impl Sandboxes {
             self.forget(&sandbox).await?;
             return Err(error);
         }
-        let spec = spec_of(&catalog, &sandbox, owner.handle.clone(), offer.enabled)
-            .expect("the catalog offers what the sandbox was just made from");
+        let spec = spec_of(
+            &catalog,
+            &sandbox,
+            owner.handle.clone(),
+            offer.enabled,
+            public.enabled,
+        )
+        .expect("the catalog offers what the sandbox was just made from");
         if let Err(error) = self.engine.create(&sandbox.id, &spec).await {
             let _ = self.engine.delete(&sandbox.id).await;
             self.forget(&sandbox).await?;
@@ -344,10 +365,15 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Deletes the sandbox from the engine, home included, then forgets it.
+    /// Takes its tunnel down, deletes the sandbox from the engine, home included, then forgets
+    /// it, holding its exposures throughout so that none is made meanwhile.
     pub(super) async fn remove(&self, sandbox: &Sandbox) -> Result<()> {
+        let Some((_held, mut sandbox)) = self.hold_exposures(sandbox).await? else {
+            return Ok(());
+        };
+        self.take_tunnel_down(&mut sandbox).await?;
         self.engine.delete(&sandbox.id).await?;
-        self.forget(sandbox).await?;
+        self.forget(&sandbox).await?;
         info!(sandbox = %sandbox.id.0, "deleted a sandbox");
         Ok(())
     }
@@ -502,12 +528,16 @@ impl Sandboxes {
             .start(&sandbox.id, spec.as_ref(), boot, deadline)
             .await?;
         if started.booted {
-            let applied = spec.map_or_else(|| sandbox.reach_applied.clone(), |spec| spec.reach);
+            let (reach, connector) = match spec {
+                Some(spec) => (spec.reach, spec.connector),
+                None => (sandbox.reach_applied.clone(), sandbox.connector_applied),
+            };
             self.repo
-                .record_start(&sandbox.id, at, &token.hash(), applied.as_ref())
+                .record_start(&sandbox.id, at, &token.hash(), reach.as_ref(), connector)
                 .await?;
             sandbox.started_at = Some(at);
-            sandbox.reach_applied = applied;
+            sandbox.reach_applied = reach;
+            sandbox.connector_applied = connector;
         }
         let (id, booted, ms) = (&sandbox.id.0, started.booted, began.elapsed().as_millis());
         let ready = started.readiness == Readiness::Ready;
@@ -551,11 +581,13 @@ impl Sandboxes {
             Error::internal("store", format!("sandbox {} has no owner", sandbox.id.0))
         })?;
         let reach_offered = self.settings.reach().await?.enabled;
+        let public = self.settings.public().await?.enabled;
         Ok(spec_of(
             &self.catalog().await?,
             sandbox,
             owner.handle,
             reach_offered,
+            public,
         ))
     }
 
@@ -604,6 +636,15 @@ impl Sandboxes {
             requested: sandbox.reach.clone(),
             reached,
         });
+        let needs_connector = running
+            && sandbox.started_at.is_some()
+            && !sandbox.connector_applied
+            && (!sandbox.exposures.ports.is_empty()
+                || self
+                    .settings
+                    .public()
+                    .await
+                    .is_ok_and(|public| public.enabled));
         SandboxView {
             sandbox,
             owner,
@@ -611,6 +652,7 @@ impl Sandboxes {
             status,
             stale_setup,
             reach,
+            needs_connector,
         }
     }
 }
@@ -627,13 +669,15 @@ fn in_force(requested: Option<&ReachRequest>, reached: Option<&Reached>) -> bool
 }
 
 /// What the sandbox is made from now, from the catalog entries it was made from, disabled or not,
-/// with its reach while the settings offer reach. None once the catalog no longer has its image or
-/// its size.
+/// with its reach while the settings offer reach, and a connector while public reach is on, so
+/// that a first exposure needs no restart, or while it still exposes something, so that what it
+/// exposes answers until unexposed. None once the catalog no longer has its image or its size.
 fn spec_of(
     catalog: &Catalog,
     sandbox: &Sandbox,
     owner: Handle,
     reach_offered: bool,
+    public_on: bool,
 ) -> Option<SandboxSpec> {
     let image = match &sandbox.image {
         SandboxImage::Catalog(key) => catalog.image(Some(key)).ok()?.reference.clone(),
@@ -646,6 +690,7 @@ fn spec_of(
         image,
         resources: catalog.size(Some(&sandbox.size)).ok()?.resources,
         reach: sandbox.reach.clone().filter(|_| reach_offered),
+        connector: public_on || !sandbox.exposures.ports.is_empty(),
     })
 }
 
@@ -700,9 +745,11 @@ mod tests {
     use super::{CreateSandbox, SandboxReach, SandboxView, UserDefaults};
     use crate::app::EntryChange;
     use crate::app::{
-        Allowance, AllowedPorts, Catalog, CatalogChange, LimitsChange, NamedImages, ReachChange,
+        Allowance, AllowedPorts, Catalog, CatalogChange, ExposeHow, LimitsChange, NamedImages,
+        PublicChange, ReachChange,
     };
-    use crate::domain::{Admin, Handle, Port, ReachRequest, Reached, SandboxName};
+    use crate::domain::SandboxName;
+    use crate::domain::{Admin, Handle, Port, ReachRequest, Reached};
     use crate::domain::{Entry, Sandbox, SandboxStatus, SizeKey, User};
     use crate::fakes::{EngineCall, Logs};
     use crate::fakes::{
@@ -1272,6 +1319,7 @@ mod tests {
                     status: SandboxStatus::Running,
                     stale_setup: false,
                     reach: None,
+                    needs_connector: false,
                 },
                 SandboxView {
                     sandbox: dev.clone(),
@@ -1280,6 +1328,7 @@ mod tests {
                     status: SandboxStatus::Sleeping,
                     stale_setup: false,
                     reach: None,
+                    needs_connector: false,
                 },
             ]
         );
@@ -1894,6 +1943,94 @@ mod tests {
         ask(&b.name, &["3000/tcp"]).await.unwrap();
         w.sandboxes.restart(&adam, &b.name).await.unwrap();
         assert_eq!(in_force(&b).await, Some(at("10.0.0.2", &["3000/tcp"])));
+    }
+
+    /// Whether the engine's last call, a start, runs a connector beside the sandbox.
+    fn started_a_connector(w: &World) -> bool {
+        match w.engine.calls().last() {
+            Some(EngineCall::Start {
+                spec: Some(spec), ..
+            }) => spec.connector,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_sandbox_of_a_corral_with_public_reach_on_starts_with_a_connector() {
+        let w = World::tunnelled();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let earlier = w.sandbox(&adam, "earlier").await;
+        let public = PublicChange {
+            enabled: Some(true),
+            ..PublicChange::default()
+        };
+        w.settings.set_public(&root, public).await.unwrap();
+
+        let main = w.sandbox(&adam, "main").await;
+        assert!(
+            started_a_connector(&w),
+            "its first start, with nothing exposed"
+        );
+        let created = w.engine.calls().into_iter().find_map(|call| match call {
+            EngineCall::Create { id, spec } if id == main.id => Some(spec.connector),
+            _ => None,
+        });
+        assert_eq!(created, Some(true));
+        w.sandboxes.restart(&adam, &earlier.name).await.unwrap();
+        assert!(
+            started_a_connector(&w),
+            "one made before public reach was on, at its next start"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_sandbox_starts_with_a_connector_while_public_reach_is_off() {
+        let w = World::tunnelled();
+        let adam = w.member("adam").await;
+        w.sandbox(&adam, "main").await;
+        assert!(!started_a_connector(&w));
+    }
+
+    #[tokio::test]
+    async fn what_a_sandbox_still_exposes_keeps_its_connector_after_public_reach_is_off() {
+        let w = World::tunnelled();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let public = |enabled| PublicChange {
+            enabled: Some(enabled),
+            ..PublicChange::default()
+        };
+        let database = Port::parse("5432/tcp").unwrap();
+        w.settings.set_public(&root, public(true)).await.unwrap();
+        w.sandboxes
+            .expose(&adam, &main.name, database, ExposeHow::Private)
+            .await
+            .unwrap();
+        w.settings.set_public(&root, public(false)).await.unwrap();
+        let needs_connector = async || {
+            let view = w.sandboxes.get(&adam, &main.name).await.unwrap();
+            view.needs_connector
+        };
+        assert!(
+            needs_connector().await,
+            "started before public reach was on, it still exposes a port"
+        );
+
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert!(
+            started_a_connector(&w),
+            "what it still exposes keeps answering"
+        );
+        assert!(!needs_connector().await);
+
+        w.sandboxes
+            .unexpose(&adam, &main.name, database)
+            .await
+            .unwrap();
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert!(!started_a_connector(&w), "once it exposes nothing");
     }
 
     #[tokio::test]

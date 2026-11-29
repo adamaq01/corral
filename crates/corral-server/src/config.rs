@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use corral_core::app::{AllowedPorts, Configured, Registry, Source};
-use corral_core::domain::Port;
+use corral_core::domain::{Hostname, HostnameTemplates, Port};
 use corral_engine_agent_sandbox::AgentSandboxConfig;
 use corral_engine_docker::DockerConfig;
 use corral_frontdoor_gate::GateConfig;
 use corral_identity_oidc::OidcConfig;
 use corral_secrets_vault::VaultConfig;
+use corral_tunnel_cloudflare::CloudflareConfig;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -34,6 +35,9 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub reach: Reach,
+    #[serde(default)]
+    pub public: Public,
+    pub tunnel: Option<Tunnel>,
     #[serde(default)]
     pub catalog: ConfiguredCatalog,
     #[serde(default)]
@@ -206,6 +210,36 @@ pub struct Reach {
     pub ports: Option<AllowedPorts>,
 }
 
+/// A public setting the config leaves out is the admin's to set in the web UI.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Public {
+    pub enabled: Option<bool>,
+    pub max_per_member: Option<usize>,
+    /// Jinja templates for public hostnames, tried first to last.
+    pub templates: Option<HostnameTemplates>,
+}
+
+/// The tunnelling service public reach goes through.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Tunnel {
+    Cloudflare(CloudflareConfig),
+    /// Tunnels that reach nothing, for tests.
+    Memory {
+        domain: String,
+    },
+}
+
+impl Tunnel {
+    fn domain(&self) -> &str {
+        match self {
+            Self::Cloudflare(cloudflare) => &cloudflare.domain,
+            Self::Memory { domain } => domain,
+        }
+    }
+}
+
 fn allowed_ports<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<AllowedPorts>, D::Error> {
@@ -253,6 +287,17 @@ impl Config {
             "[reach] max_per_member must be at least 1"
         );
         ensure!(
+            config.public.max_per_member != Some(0),
+            "[public] max_per_member must be at least 1"
+        );
+        ensure!(
+            config.public.enabled != Some(true) || config.tunnel.is_some(),
+            "[public] needs a [tunnel]"
+        );
+        if let Some(tunnel) = &config.tunnel {
+            Hostname::parse(tunnel.domain()).context("[tunnel] domain")?;
+        }
+        ensure!(
             config.identity.local.is_some() || config.identity.oidc.is_some(),
             "no login method: add [identity.local], [identity.oidc] or both"
         );
@@ -273,8 +318,8 @@ impl Config {
         Ok(config)
     }
 
-    /// What the config sets of the catalog, limits, reach and registries, which settings show
-    /// locked.
+    /// What the config sets of the catalog, limits, reach, public reach and registries, which
+    /// settings show locked.
     #[must_use]
     pub fn configured(&self) -> Configured {
         let catalog = &self.catalog;
@@ -299,6 +344,9 @@ impl Config {
             reach_enabled: self.reach.enabled,
             reach_max_per_member: self.reach.max_per_member,
             reach_ports: self.reach.ports.clone(),
+            public_enabled: self.public.enabled,
+            public_max_per_member: self.public.max_per_member,
+            public_templates: self.public.templates.clone(),
         }
     }
 }
@@ -308,12 +356,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use corral_core::app::{AllowedPorts, Registry, Source};
-    use corral_core::domain::Port;
+    use corral_core::domain::{HostnameTemplates, Port};
     use corral_engine_agent_sandbox::ReachConfig;
     use corral_identity_oidc::ExpiryPolicy;
     use corral_secrets_vault::VaultAuth;
 
-    use super::{Config, Engine, FrontDoor, Secrets};
+    use super::{Config, Engine, FrontDoor, Secrets, Tunnel};
 
     const EXAMPLE: &str = include_str!("../config.example.toml");
     const COMPOSE: &str = include_str!("../../../deploy/compose/config.toml");
@@ -324,6 +372,11 @@ mod tests {
         [ssh]
         public_host = "corral.lan"
     "#;
+    const MEMORY_TUNNEL: &str = "[tunnel]\nkind = \"memory\"\ndomain = \"corral.example\"";
+    const CLOUDFLARE_TUNNEL: &str = "[tunnel]\nkind = \"cloudflare\"\n\
+                                     api_token_env = \"CORRAL_CLOUDFLARE_API_TOKEN\"\n\
+                                     account_id = \"acc-1\"\nzone_id = \"zone-1\"\n\
+                                     domain = \"corral.example\"";
 
     fn rejection(text: &str) -> String {
         match Config::parse(text) {
@@ -441,6 +494,26 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(config.engine, Engine::Docker(docker) if docker.network == "lan"));
+    }
+
+    #[test]
+    fn the_docker_engine_takes_the_subnet_of_the_network_it_makes() {
+        let docker = |engine: &str| {
+            Config::parse(&format!("{MINIMAL}\n[engine]\nkind = \"docker\"\n{engine}")).map(
+                |config| match config.engine {
+                    Engine::Docker(docker) => docker.subnet,
+                    Engine::AgentSandbox(_) => panic!("a Docker engine was configured"),
+                },
+            )
+        };
+        assert_eq!(docker("").unwrap(), None);
+        assert_eq!(
+            docker(r#"subnet = "10.77.0.0/24""#).unwrap(),
+            Some("10.77.0.0/24".parse().unwrap())
+        );
+        for refused in [r#"subnet = "10.77.0.0""#, r#"subnet = "fd00::/64""#] {
+            assert!(docker(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]
@@ -834,6 +907,134 @@ mod tests {
             let message = rejection(&format!("{MINIMAL}\n[reach]\n{reach}"));
             assert!(message.contains(expected), "{reach}: {message}");
         }
+    }
+
+    #[test]
+    fn public_is_read_into_configured() {
+        let public = |text: &str| {
+            let configured = Config::parse(text).unwrap().configured();
+            (
+                configured.public_enabled,
+                configured.public_max_per_member,
+                configured.public_templates,
+            )
+        };
+        assert_eq!(public(MINIMAL), (None, None, None));
+        let own = HostnameTemplates::new(vec![
+            "{{ sandbox }}-{{ user }}.{{ domain }}".to_owned(),
+            "{{ hash(8, user, sandbox, port) }}.{{ domain }}".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            public(&format!(
+                "{MINIMAL}\n[public]\nenabled = true\nmax_per_member = 2\n\
+                 templates = [\"{{{{ sandbox }}}}-{{{{ user }}}}.{{{{ domain }}}}\", \
+                 \"{{{{ hash(8, user, sandbox, port) }}}}.{{{{ domain }}}}\"]\n{MEMORY_TUNNEL}"
+            )),
+            (Some(true), Some(2), Some(own))
+        );
+        assert_eq!(
+            public(&format!("{MINIMAL}\n[public]\nenabled = false")),
+            (Some(false), None, None)
+        );
+    }
+
+    #[test]
+    fn a_bad_template_in_public_is_refused() {
+        for (public, expected) in [
+            (
+                r#"templates = ["{{ user }}.{{ domain }}", "{{ prot }}.{{ domain }}"]"#,
+                r#"template 2: unknown name "prot""#,
+            ),
+            (
+                "templates = []",
+                "a hostname template list needs at least one template",
+            ),
+            (
+                r#"templates = ["{{ random(2) }}.{{ domain }}"]"#,
+                "template 1: invalid operation: random(n) takes n from 4 to 32",
+            ),
+            (
+                r#"private_pool = "100.64.0.0/16""#,
+                "unknown field `private_pool`",
+            ),
+            (
+                "max_per_member = 0",
+                "[public] max_per_member must be at least 1",
+            ),
+            (r#"domain = "corral.example""#, "unknown field `domain`"),
+        ] {
+            let message = rejection(&format!("{MINIMAL}\n[public]\n{public}"));
+            assert!(message.contains(expected), "{public}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_tunnel_section_selects_its_kind() {
+        assert!(Config::parse(MINIMAL).unwrap().tunnel.is_none());
+        let config = Config::parse(&format!("{MINIMAL}\n{CLOUDFLARE_TUNNEL}")).unwrap();
+        let Some(Tunnel::Cloudflare(cloudflare)) = config.tunnel else {
+            panic!("cloudflare was configured");
+        };
+        assert_eq!(
+            (
+                cloudflare.api_token_env.as_str(),
+                cloudflare.account_id.as_str(),
+                cloudflare.zone_id.as_str(),
+                cloudflare.domain.as_str(),
+                cloudflare.base_url.as_str(),
+            ),
+            (
+                "CORRAL_CLOUDFLARE_API_TOKEN",
+                "acc-1",
+                "zone-1",
+                "corral.example",
+                "https://api.cloudflare.com/client/v4",
+            )
+        );
+        let config = Config::parse(&format!("{MINIMAL}\n{MEMORY_TUNNEL}")).unwrap();
+        assert!(matches!(
+            config.tunnel,
+            Some(Tunnel::Memory { domain }) if domain == "corral.example"
+        ));
+
+        for (tunnel, expected) in [
+            (
+                "[tunnel]\nkind = \"ngrok\"".to_owned(),
+                "unknown variant `ngrok`",
+            ),
+            (
+                CLOUDFLARE_TUNNEL.replace("zone_id = \"zone-1\"\n", ""),
+                "missing field `zone_id`",
+            ),
+            (
+                format!("{CLOUDFLARE_TUNNEL}\napi_token = \"in-the-file\""),
+                "unknown field `api_token`",
+            ),
+            (
+                MEMORY_TUNNEL.replace("corral.example", "Corral.Example"),
+                "[tunnel] domain: invalid: hostname \"Corral.Example\"",
+            ),
+            (
+                CLOUDFLARE_TUNNEL.replace("corral.example", "corral"),
+                "[tunnel] domain: invalid: hostname \"corral\"",
+            ),
+        ] {
+            let message = rejection(&format!("{MINIMAL}\n{tunnel}"));
+            assert!(message.contains(expected), "{tunnel}: {message}");
+        }
+    }
+
+    #[test]
+    fn public_reach_needs_a_tunnel() {
+        let message = rejection(&format!("{MINIMAL}\n[public]\nenabled = true"));
+        assert!(message.contains("[public] needs a [tunnel]"), "{message}");
+        assert!(Config::parse(&format!("{MINIMAL}\n[public]\nenabled = false")).is_ok());
+        let config = Config::parse(&format!(
+            "{MINIMAL}\n[public]\nenabled = true\n{MEMORY_TUNNEL}"
+        ))
+        .unwrap();
+        assert_eq!(config.configured().public_enabled, Some(true));
     }
 
     #[test]

@@ -155,6 +155,14 @@ sandboxes:
   # sandboxes.imagePullSecrets are Secrets in the sandbox namespace, each as name, that sandbox
   # pods pull their image and the overlay with.
   imagePullSecrets: []
+  # sandboxes.connectorResources are the requests and limits of the connector container, which
+  # runs beside each sandbox in its pod once public reach is on, outside the sandbox's size.
+  connectorResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
 
 # keepOnUninstall keeps the database volume or CNPG Cluster and the chart-created sandbox
 # namespace, with every sandbox and home in it, when the release is uninstalled or its Argo CD
@@ -188,6 +196,38 @@ reach:
   loadBalancerClass: ""
   # reach.annotations are added to each Service.
   annotations: {}
+
+# public exposes sandboxes' ports outside the home network through the tunnel: HTTP and HTTPS
+# ports at public hostnames, and any TCP or UDP port at the sandbox's private address. Each value
+# set here is shown locked in the web UI's Settings; one left empty is set there. Public reach is
+# off until enabled, which needs tunnel.cloudflare.enabled.
+public:
+  # public.enabled lets members expose ports.
+  enabled: null
+  # public.maxPerMember is how many ports each member may expose at once.
+  maxPerMember: null
+  # public.templates are the Jinja templates that name public hostnames, tried first to last,
+  # such as ["{{ user }}.{{ domain }}", "{{ random(16) }}-{{ user }}.{{ domain }}"].
+  templates: null
+
+# tunnel is the tunnel public reach goes through, which carries sandboxes' ports outside the home
+# network. Without one, public reach cannot be turned on.
+tunnel:
+  cloudflare:
+    # tunnel.cloudflare.enabled manages Cloudflare Tunnels, the DNS records of their public
+    # hostnames and their Access applications through the Cloudflare API.
+    enabled: false
+    # tunnel.cloudflare.accountId is the Cloudflare account the tunnels and Access applications
+    # are in.
+    accountId: ""
+    # tunnel.cloudflare.zoneId is the zone that holds the public hostnames' DNS records.
+    zoneId: ""
+    # tunnel.cloudflare.domain is the zone's domain, such as example.com, which every public
+    # hostname is under.
+    domain: ""
+    # tunnel.cloudflare.apiToken is the Cloudflare API token, a secret value as for
+    # identity.oidc.clientSecret, which Corral reads from CORRAL_CLOUDFLARE_API_TOKEN.
+    apiToken: {}
 
 # The images and sizes set here are shown locked in the web UI's Settings, where the admin adds
 # more.

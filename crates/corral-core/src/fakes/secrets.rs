@@ -1,18 +1,20 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 
 use super::lock;
-use crate::Result;
 use crate::domain::{SecretId, UserId, VariableName};
 use crate::ports::{SecretStore, VariableMap};
+use crate::{Error, Result};
 
 #[derive(Default)]
 pub struct MemorySecretStore {
     values: Mutex<BTreeMap<(UserId, SecretId), Vec<u8>>>,
     legacy: Mutex<BTreeMap<UserId, VariableMap>>,
+    fail_next_remove: AtomicBool,
 }
 
 impl MemorySecretStore {
@@ -22,6 +24,11 @@ impl MemorySecretStore {
             .entry(owner)
             .or_default()
             .insert(name.clone(), SecretString::from(value));
+    }
+
+    /// The next removal of a value fails, and the ones after it succeed.
+    pub fn fail_next_remove(&self) {
+        self.fail_next_remove.store(true, Ordering::SeqCst);
     }
 
     /// How many values the store keeps, of every owner.
@@ -54,6 +61,9 @@ impl SecretStore for MemorySecretStore {
     }
 
     async fn remove(&self, owner: UserId, id: SecretId) -> Result<bool> {
+        if self.fail_next_remove.swap(false, Ordering::SeqCst) {
+            return Err(Error::internal("secrets", "the secret store failed"));
+        }
         Ok(lock(&self.values).remove(&(owner, id)).is_some())
     }
 

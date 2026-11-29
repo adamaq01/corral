@@ -1,8 +1,9 @@
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use corral_core::domain::{ReachRequest, Reached, SandboxId, SandboxStatus};
+use corral_core::domain::{Port, ReachRequest, Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec, Started,
@@ -295,10 +296,15 @@ impl SandboxEngine for AgentSandboxEngine {
                     .await
                     .map_err(kube_error)?;
             }
-            self.services
-                .delete_opt(&manifest::reach_service_name(id), &params)
-                .await
-                .map_err(kube_error)?;
+            for service in [
+                manifest::reach_service_name(id),
+                manifest::private_service_name(id),
+            ] {
+                self.services
+                    .delete_opt(&service, &params)
+                    .await
+                    .map_err(kube_error)?;
+            }
             let claims = ListParams::default().labels(&format!("{SANDBOX_ID}={}", id.0));
             self.claims
                 .delete_collection(&params, &claims)
@@ -338,6 +344,27 @@ impl SandboxEngine for AgentSandboxEngine {
         let name = manifest::reach_service_name(id);
         let service = self.services.get_opt(&name).await.map_err(kube_error)?;
         Ok(service.as_ref().map(manifest::reached))
+    }
+
+    async fn private_address(&self, id: &SandboxId, ports: &[Port]) -> Result<Ipv4Addr> {
+        let given = async {
+            let sandbox = self.sandbox(id).await?;
+            let workload = Workload::recorded(&sandbox)?;
+            let service = manifest::private_service(id, ports, &workload, &sandbox);
+            let name = manifest::private_service_name(id);
+            let applied = self
+                .services
+                .patch(
+                    &name,
+                    &PatchParams::apply(MANAGER).force(),
+                    &Patch::Apply(&service),
+                )
+                .await
+                .map_err(kube_error)?;
+            debug!(sandbox = %id.0, kind = %"Service", %name, "applied a resource");
+            manifest::private_address(&applied)
+        };
+        logged("private address", id, given.await)
     }
 }
 

@@ -3,12 +3,12 @@ use std::cmp::Reverse;
 use chrono::{DateTime, Utc};
 use corral_core::ports::{EngineEvent, EventKind, Fact, Inspection, utc};
 use k8s_openapi::api::core::v1::{
-    ContainerState, ContainerStatus, Event, PersistentVolumeClaim, Pod,
+    ContainerState, ContainerStatus, Event, PersistentVolumeClaim, Pod, PodStatus,
 };
 use k8s_openapi::jiff::Timestamp;
 
 use crate::crd::Sandbox;
-use crate::manifest::CONTAINER;
+use crate::manifest::{CONNECTOR, CONTAINER};
 
 pub(crate) const RECENT_EVENTS: usize = 50;
 
@@ -31,13 +31,7 @@ pub(crate) fn describe(observed: Observed) -> Inspection {
         events,
     } = observed;
     let status = pod.as_ref().and_then(|pod| pod.status.as_ref());
-    let container = status.and_then(|status| {
-        status
-            .container_statuses
-            .iter()
-            .flatten()
-            .find(|container| container.name == CONTAINER)
-    });
+    let container = container_status(status, CONTAINER);
     let mut facts = vec![
         Fact::new("Namespace", namespace),
         Fact::new(
@@ -72,6 +66,12 @@ pub(crate) fn describe(observed: Observed) -> Inspection {
     ];
     if let Some(last) = container.and_then(|container| state(container.last_state.as_ref()?)) {
         facts.push(Fact::new("Last termination", last));
+    }
+    if let Some(connector) = container_status(status, CONNECTOR) {
+        facts.push(Fact::new(
+            "Connector",
+            connector.state.as_ref().and_then(state),
+        ));
     }
     facts.extend([
         Fact::new("Image", image(sandbox.as_ref(), pod.as_ref())),
@@ -117,6 +117,14 @@ pub(crate) fn describe(observed: Observed) -> Inspection {
         facts,
         events: recent(events),
     }
+}
+
+fn container_status<'a>(status: Option<&'a PodStatus>, name: &str) -> Option<&'a ContainerStatus> {
+    status?
+        .container_statuses
+        .iter()
+        .flatten()
+        .find(|container| container.name == name)
 }
 
 fn sandbox_ready(sandbox: &Sandbox) -> Option<String> {
@@ -444,6 +452,35 @@ mod tests {
         ] {
             assert!(facts.contains(&expected), "{expected:?} in {facts:?}");
         }
+    }
+
+    #[test]
+    fn a_connector_beside_the_sandbox_shows_its_state() {
+        let facts_of = |pod: Value| {
+            let inspection = describe(observed(Some(sandbox()), Some(pod), Some(claim())));
+            table(&inspection.facts)
+                .into_iter()
+                .filter(|(label, _)| *label == "Connector")
+                .map(|(_, value)| value.map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(facts_of(pod()), Vec::<Option<String>>::new());
+        let mut exposing = pod();
+        exposing["status"]["containerStatuses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "connector",
+                "image": "ghcr.io/adamaq01/corral-overlay:1",
+                "imageID": "ghcr.io/adamaq01/corral-overlay@sha256:def456",
+                "ready": true,
+                "restartCount": 0,
+                "state": {"running": {"startedAt": "2026-11-23T10:01:00Z"}},
+            }));
+        assert_eq!(
+            facts_of(exposing),
+            [Some("Running since 2026-11-23 10:01:00 UTC".to_owned())]
+        );
     }
 
     #[test]

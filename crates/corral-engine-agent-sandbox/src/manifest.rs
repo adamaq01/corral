@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use corral_core::domain::{
     Allocation, HomeFiles, Port, ReachRequest, Reached, Resources, SandboxId,
 };
 use corral_core::ports::home_staging::{self, Staged};
-use corral_core::ports::{SandboxSpec, VariableMap};
+use corral_core::ports::{SANDBOX_FILE, SandboxSpec, VariableMap};
 use corral_core::ports::{labels, session_env};
 use corral_core::{Error, Result};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, EnvVar, ImageVolumeSource, LocalObjectReference,
+    Capabilities, Container, EmptyDirVolumeSource, EnvVar, ImageVolumeSource, LocalObjectReference,
     PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, PodSecurityContext, PodSpec,
     PodTemplateSpec, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
     ServicePort, ServiceSpec, Volume, VolumeMount, VolumeResourceRequirements,
@@ -23,6 +24,7 @@ use crate::crd::{self, FailedPodPolicy, OperatingMode, Sandbox};
 use crate::{AgentSandboxConfig, ReachConfig};
 
 pub const CONTAINER: &str = "sandbox";
+pub const CONNECTOR: &str = "connector";
 
 const SANDBOX_UID: i64 = 1000;
 const ROOT: i64 = 0;
@@ -34,6 +36,10 @@ const CORRAL_INIT: &str = "/opt/corral/bin/corral-init";
 const TINI: &str = "/opt/corral/bin/tini";
 const HOME_FILES_VOLUME: &str = "home-files";
 const SESSION_ENV_VOLUME: &str = "session-env";
+/// The home files Secret's key that holds the sandbox file again, for the connector.
+const CONNECTOR_KEY: &str = "sandbox.json";
+const CONNECTOR_FILE: &str = "/etc/corral/sandbox.json";
+const CONNECTOR_COMMAND: [&str; 4] = ["/bin/tini", "--", "/bin/corral", "connector"];
 /// Where the init container writes the account files the sandbox container mounts.
 const ACCOUNTS_VOLUME: &str = "corral-accounts";
 const ACCOUNTS_PATH: &str = "/run/corral-accounts";
@@ -71,6 +77,11 @@ pub fn reach_service_name(id: &SandboxId) -> String {
     format!("{}-reach", id.0)
 }
 
+#[must_use]
+pub fn private_service_name(id: &SandboxId) -> String {
+    format!("{}-private", id.0)
+}
+
 /// What a pod template takes from its sandbox's spec. The rest comes from the engine as it is
 /// when the template is made.
 pub struct Workload {
@@ -78,6 +89,7 @@ pub struct Workload {
     annotations: BTreeMap<String, String>,
     image: String,
     resources: ResourceRequirements,
+    connector: bool,
 }
 
 impl Workload {
@@ -88,6 +100,7 @@ impl Workload {
             annotations: labels::annotations(spec),
             image: spec.image.clone(),
             resources: resources(&spec.resources),
+            connector: spec.connector,
         }
     }
 
@@ -100,10 +113,8 @@ impl Workload {
             )
         };
         let template = &sandbox.spec.pod_template;
-        let container = template
-            .spec
-            .iter()
-            .flat_map(|pod| &pod.containers)
+        let containers = || template.spec.iter().flat_map(|pod| &pod.containers);
+        let container = containers()
             .find(|container| container.name == CONTAINER)
             .ok_or_else(|| unreadable(&format!("container {CONTAINER}")))?;
         Ok(Self {
@@ -122,6 +133,7 @@ impl Workload {
                 .resources
                 .clone()
                 .ok_or_else(|| unreadable("resources"))?,
+            connector: containers().any(|container| container.name == CONNECTOR),
         })
     }
 }
@@ -176,14 +188,18 @@ pub fn env_secret(
     secret(secret_name(id), namespace, workload, data)
 }
 
-/// The home files as `corral-init` reads them, staged by key; refused beyond what a Secret
-/// holds.
+/// The home files as `corral-init` reads them, staged by key, with the sandbox file again under a
+/// key of its own for a connector; refused beyond what a Secret holds.
 pub fn home_secret(
     id: &SandboxId,
     files: &HomeFiles,
     namespace: &str,
     workload: &Workload,
 ) -> Result<Secret> {
+    let own = files
+        .iter()
+        .find(|(path, _)| path.as_str() == SANDBOX_FILE)
+        .filter(|_| workload.connector);
     let Staged { manifest, files } = home_staging::stage(files);
     let mut data = BTreeMap::from([(
         home_staging::MANIFEST.to_owned(),
@@ -191,6 +207,12 @@ pub fn home_secret(
     )]);
     for (key, file) in files {
         data.insert(key, ByteString(file.content.expose_secret().to_vec()));
+    }
+    if let Some((_, own)) = own {
+        data.insert(
+            CONNECTOR_KEY.to_owned(),
+            ByteString(own.content.expose_secret().to_vec()),
+        );
     }
     let size: usize = data
         .iter()
@@ -242,12 +264,6 @@ pub fn reach_service(
         annotations.insert(ADDRESS_POOL.to_owned(), pool.clone());
     }
     annotations.extend(workload.annotations.clone());
-    let port = |port: &Port| ServicePort {
-        name: Some(format!("p{}-{}", port.number(), port.protocol())),
-        port: i32::from(port.number()),
-        protocol: Some(port.protocol().to_string().to_ascii_uppercase()),
-        ..ServicePort::default()
-    };
     Some(Service {
         metadata: ObjectMeta {
             name: Some(reach_service_name(id)),
@@ -262,15 +278,69 @@ pub fn reach_service(
             allocate_load_balancer_node_ports: Some(false),
             external_traffic_policy: Some("Local".to_owned()),
             load_balancer_class: cfg.load_balancer_class.clone(),
-            selector: Some(BTreeMap::from([(
-                labels::SANDBOX_ID.to_owned(),
-                id.0.clone(),
-            )])),
-            ports: Some(reach.ports().iter().map(port).collect()),
+            selector: Some(selector(id)),
+            ports: Some(reach.ports().iter().copied().map(service_port).collect()),
             ..ServiceSpec::default()
         }),
         status: None,
     })
+}
+
+/// The `ClusterIP` Service whose address is the sandbox's private address, owned by its Sandbox
+/// `owner` so that it goes with it. It forwards only the ports it declares, so it declares each
+/// of `ports`.
+#[must_use]
+pub fn private_service(
+    id: &SandboxId,
+    ports: &[Port],
+    workload: &Workload,
+    owner: &Sandbox,
+) -> Service {
+    Service {
+        metadata: ObjectMeta {
+            name: Some(private_service_name(id)),
+            namespace: owner.metadata.namespace.clone(),
+            labels: Some(workload.labels.clone()),
+            annotations: Some(workload.annotations.clone()),
+            owner_references: owner.owner_ref(&()).map(|owner| vec![owner]),
+            ..ObjectMeta::default()
+        },
+        spec: Some(ServiceSpec {
+            type_: Some("ClusterIP".to_owned()),
+            ip_families: Some(vec!["IPv4".to_owned()]),
+            selector: Some(selector(id)),
+            ports: Some(ports.iter().copied().map(service_port).collect()),
+            ..ServiceSpec::default()
+        }),
+        status: None,
+    }
+}
+
+/// The address the cluster gave a sandbox's private Service.
+pub fn private_address(service: &Service) -> Result<Ipv4Addr> {
+    service
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.cluster_ip.as_deref()?.parse().ok())
+        .ok_or_else(|| {
+            Error::internal(
+                format!("Service {}", service.metadata.name.as_deref().unwrap_or("")),
+                "has no IPv4 cluster address",
+            )
+        })
+}
+
+fn selector(id: &SandboxId) -> BTreeMap<String, String> {
+    BTreeMap::from([(labels::SANDBOX_ID.to_owned(), id.0.clone())])
+}
+
+fn service_port(port: Port) -> ServicePort {
+    ServicePort {
+        name: Some(format!("p{}-{}", port.number(), port.protocol())),
+        port: i32::from(port.number()),
+        protocol: Some(port.protocol().to_string().to_ascii_uppercase()),
+        ..ServicePort::default()
+    }
 }
 
 /// The reach a sandbox's Service gives it: its ports, and its address once the load balancer
@@ -317,7 +387,13 @@ fn pod_spec(id: &SandboxId, workload: &Workload, cfg: &AgentSandboxConfig) -> Po
                 .collect()
         }),
         init_containers: Some(vec![init_container(workload)]),
-        containers: vec![sandbox_container(workload)],
+        containers: [
+            Some(sandbox_container(workload)),
+            workload.connector.then(|| connector_container(cfg)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         volumes: Some(vec![
             image_volume(OVERLAY_VOLUME, &cfg.overlay_image),
             Volume {
@@ -406,6 +482,33 @@ fn sandbox_container(workload: &Workload) -> Container {
             ..SecurityContext::default()
         }),
         volume_mounts: Some(mounts),
+        ..Container::default()
+    }
+}
+
+/// The overlay image's `corral connector`, in the pod beside the sandbox container and outside its
+/// size, without any capability, with the sandbox's own token file.
+fn connector_container(cfg: &AgentSandboxConfig) -> Container {
+    Container {
+        name: CONNECTOR.to_owned(),
+        image: Some(cfg.overlay_image.clone()),
+        // As the overlay's image volume pulls, so that a `latest` tag gives both the same image.
+        image_pull_policy: Some("IfNotPresent".to_owned()),
+        command: Some(argv(&CONNECTOR_COMMAND)),
+        resources: Some(cfg.connector_resources.clone()),
+        security_context: Some(SecurityContext {
+            run_as_user: Some(ROOT),
+            run_as_group: Some(ROOT),
+            capabilities: Some(Capabilities {
+                drop: Some(vec!["ALL".to_owned()]),
+                ..Capabilities::default()
+            }),
+            ..SecurityContext::default()
+        }),
+        volume_mounts: Some(vec![VolumeMount {
+            sub_path: Some(CONNECTOR_KEY.to_owned()),
+            ..read_only(HOME_FILES_VOLUME, CONNECTOR_FILE)
+        }]),
         ..Container::default()
     }
 }
@@ -511,7 +614,10 @@ mod tests {
     use secrecy::{SecretSlice, SecretString};
     use serde_json::{Value, json};
 
-    use super::{Workload, build, env_secret, home_secret, pod_template, reach_service, reached};
+    use super::{
+        Workload, build, env_secret, home_secret, pod_template, private_address, private_service,
+        reach_service, reached,
+    };
     use crate::{AgentSandboxConfig, ReachConfig};
 
     fn spec() -> SandboxSpec {
@@ -526,6 +632,7 @@ mod tests {
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
             reach: None,
+            connector: false,
         }
     }
 
@@ -552,6 +659,7 @@ mod tests {
             overlay_image: "ghcr.io/adamaq01/corral-overlay:sha-1".to_owned(),
             image_pull_secrets: Vec::new(),
             reach: ReachConfig::default(),
+            connector_resources: crate::config::connector_resources(),
         }
     }
 
@@ -729,6 +837,104 @@ mod tests {
             Workload::recorded(&bare),
             Err(Error::Internal { .. })
         ));
+    }
+
+    fn connected() -> SandboxSpec {
+        SandboxSpec {
+            connector: true,
+            ..spec()
+        }
+    }
+
+    #[test]
+    fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it_outside_its_size() {
+        let id = SandboxId("sbx-0123456789ab".to_owned());
+        let (plain, _) = manifests();
+        let sandbox = serde_json::to_value(build(&id, &connected(), &cfg())).unwrap();
+        let pod = &sandbox["spec"]["podTemplate"]["spec"];
+        let plain_pod = &plain["spec"]["podTemplate"]["spec"];
+        assert_eq!(pod["containers"][0], plain_pod["containers"][0]);
+        assert_eq!(pod["initContainers"], plain_pod["initContainers"]);
+        assert_eq!(pod["volumes"], plain_pod["volumes"]);
+        assert_eq!(
+            pod["containers"][1],
+            json!({
+                "name": "connector",
+                "image": "ghcr.io/adamaq01/corral-overlay:sha-1",
+                "imagePullPolicy": "IfNotPresent",
+                "command": ["/bin/tini", "--", "/bin/corral", "connector"],
+                "resources": {
+                    "requests": {"cpu": "50m", "memory": "64Mi"},
+                    "limits": {"memory": "256Mi"},
+                },
+                "securityContext": {
+                    "runAsUser": 0,
+                    "runAsGroup": 0,
+                    "capabilities": {"drop": ["ALL"]},
+                },
+                "volumeMounts": [{
+                    "name": "home-files",
+                    "mountPath": "/etc/corral/sandbox.json",
+                    "readOnly": true,
+                    "subPath": "sandbox.json",
+                }],
+            })
+        );
+        assert_eq!(pod["containers"].as_array().unwrap().len(), 2);
+
+        let cfg = AgentSandboxConfig {
+            connector_resources: serde_json::from_value(
+                json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "1Gi"}}),
+            )
+            .unwrap(),
+            ..cfg()
+        };
+        let sandbox = serde_json::to_value(build(&id, &connected(), &cfg)).unwrap();
+        let containers = &sandbox["spec"]["podTemplate"]["spec"]["containers"];
+        assert_eq!(
+            containers[1]["resources"],
+            json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "1Gi"}})
+        );
+        assert_eq!(
+            containers[0]["resources"],
+            json!({
+                "requests": {"cpu": "500m", "memory": "1073741824"},
+                "limits": {"cpu": "2000m", "memory": "4294967296"},
+            }),
+            "the sandbox keeps its own size"
+        );
+    }
+
+    #[test]
+    fn the_connector_reads_back_and_reads_the_sandbox_file_from_the_home_secret() {
+        let id = SandboxId("sbx-0123456789ab".to_owned());
+        let sandbox = build(&id, &connected(), &cfg());
+        let recorded = Workload::recorded(&sandbox).unwrap();
+        assert_eq!(
+            serde_json::to_value(pod_template(&id, &recorded, &cfg())).unwrap(),
+            serde_json::to_value(&sandbox.spec.pod_template).unwrap()
+        );
+
+        let own = HomeFile {
+            mode: FileMode::new(0o600).unwrap(),
+            content: SecretSlice::from(br#"{"token": "corral_sbx_1"}"#.to_vec()),
+        };
+        let mut files = home_files(&[2]);
+        files.insert(HomePath::parse(".config/corral/sandbox.json").unwrap(), own);
+        let data = |workload: &Workload| {
+            let secret = home_secret(&id, &files, "corral-sandboxes", workload).unwrap();
+            serde_json::to_value(secret).unwrap()["data"].clone()
+        };
+        let with_connector = data(&recorded);
+        assert_eq!(
+            with_connector["sandbox.json"], "eyJ0b2tlbiI6ICJjb3JyYWxfc2J4XzEifQ==",
+            "{with_connector}"
+        );
+        let without = data(&Workload::new(&id, &spec()));
+        assert!(without.get("sandbox.json").is_none(), "{without}");
+        let mut staged = with_connector.as_object().unwrap().clone();
+        staged.remove("sandbox.json");
+        assert_eq!(Value::Object(staged), without);
     }
 
     #[test]
@@ -957,5 +1163,65 @@ mod tests {
                 ports,
             }
         );
+    }
+
+    fn private_of(ports: &[&str]) -> Service {
+        let id = SandboxId("sbx-0123456789ab".to_owned());
+        let mut sandbox = build(&id, &spec(), &cfg());
+        sandbox.metadata.uid = Some(SANDBOX_UID.to_owned());
+        let ports: Vec<Port> = ports.iter().map(|text| port(text)).collect();
+        private_service(&id, &ports, &Workload::new(&id, &spec()), &sandbox)
+    }
+
+    #[test]
+    fn a_private_address_is_a_cluster_ip_with_each_private_port_that_goes_with_its_sandbox() {
+        let service = serde_json::to_value(private_of(&["53/udp", "5432/tcp"])).unwrap();
+        assert_eq!(
+            service,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "sbx-0123456789ab-private",
+                    "namespace": "corral-sandboxes",
+                    "labels": labels(),
+                    "annotations": annotations(),
+                    "ownerReferences": [{
+                        "apiVersion": "agents.x-k8s.io/v1beta1",
+                        "kind": "Sandbox",
+                        "name": "sbx-0123456789ab",
+                        "uid": SANDBOX_UID,
+                    }],
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "ipFamilies": ["IPv4"],
+                    "selector": {"corral.adamaq01.fr/sandbox-id": "sbx-0123456789ab"},
+                    "ports": [
+                        {"name": "p53-udp", "port": 53, "protocol": "UDP"},
+                        {"name": "p5432-tcp", "port": 5432, "protocol": "TCP"},
+                    ],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_private_service_reads_back_as_its_cluster_address() {
+        let as_served = |cluster_ip: Value| {
+            let mut service = serde_json::to_value(private_of(&["5432/tcp"])).unwrap();
+            service["spec"]["clusterIP"] = cluster_ip;
+            serde_json::from_value::<Service>(service).unwrap()
+        };
+        assert_eq!(
+            private_address(&as_served(json!("10.96.12.34"))).unwrap(),
+            "10.96.12.34".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        for unassigned in [json!(null), json!("None"), json!("fd00::12")] {
+            assert!(matches!(
+                private_address(&as_served(unassigned)),
+                Err(Error::Internal { .. })
+            ));
+        }
     }
 }
