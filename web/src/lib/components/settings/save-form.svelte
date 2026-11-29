@@ -8,11 +8,13 @@
 	let {
 		form,
 		what,
+		ready = true,
 		children
 	}: {
 		form: Pick<SettingsForm<unknown>, 'dirty' | 'saving' | 'failure' | 'save' | 'reset'>;
 		/** What the page changes, as the question on leaving it unsaved names it. */
 		what: string;
+		ready?: boolean;
 		children: Snippet;
 	} = $props();
 
@@ -27,7 +29,7 @@
 <form class="grid gap-6" onsubmit={submit}>
 	{@render children()}
 	<div class="flex flex-wrap items-center gap-3">
-		<Button type="submit" disabled={form.saving || !form.dirty}>
+		<Button type="submit" disabled={form.saving || !form.dirty || !ready}>
 			{#if form.saving}
 				<Spinner />
 			{/if}

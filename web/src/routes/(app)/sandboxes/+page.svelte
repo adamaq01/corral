@@ -1,6 +1,6 @@
 <script lang="ts">
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
-	import VariableIcon from '@lucide/svelte/icons/variable';
+	import InfoIcon from '@lucide/svelte/icons/info';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import RotateCwIcon from '@lucide/svelte/icons/rotate-cw';
 	import SquareTerminalIcon from '@lucide/svelte/icons/square-terminal';
@@ -15,6 +15,7 @@
 	import ListSkeleton from '#lib/components/list-skeleton.svelte';
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import PageHeader from '#lib/components/page-header.svelte';
+	import ReachAddress from '#lib/components/reach-address.svelte';
 	import RefreshStatus from '#lib/components/refresh-status.svelte';
 	import SandboxStateBadge from '#lib/components/sandbox-state-badge.svelte';
 	import StateAnnouncer from '#lib/components/state-announcer.svelte';
@@ -116,7 +117,7 @@
 	{:else}
 		<ul class="grid gap-2" aria-label="Sandboxes">
 			{#each list.current.value as sandbox (sandbox.name)}
-				{@const stale = sandbox.staleSetup}
+				{@const stale = sandbox.staleSetup || (sandbox.reach?.stale ?? false)}
 				<li class="grid">
 					<div class="relative">
 						<Item.Root variant="outline" class={stale ? 'rounded-b-none' : undefined}>
@@ -138,6 +139,13 @@
 												sandbox.size
 											)}
 										</Item.Description>
+										{#if sandbox.reach}
+											<ReachAddress
+												reach={sandbox.reach}
+												pendingText="Address pending"
+												class="w-fit text-sm text-muted-foreground"
+											/>
+										{/if}
 										{#if sandbox.state === 'failed'}
 											<p class="text-sm break-words text-destructive first-letter:uppercase">
 												{sandbox.detail}
@@ -163,14 +171,14 @@
 						<div
 							class="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-b-lg border border-t-0 px-3 py-2 text-sm"
 						>
-							<VariableIcon class="size-4 text-muted-foreground" aria-hidden="true" />
+							<InfoIcon class="size-4 text-muted-foreground" aria-hidden="true" />
 							<p class="min-w-0 flex-1 text-muted-foreground">
 								{#if failure}
 									<span class="text-destructive">
 										Restart failed: {failure}
 									</span>
 								{:else}
-									Restart to apply your setup changes.
+									Restart to apply your changes.
 								{/if}
 							</p>
 							<Button

@@ -10,9 +10,9 @@ use ts_rs::TS;
 
 use super::{Catalog, ImageOption, Settings, Setup, SizePreset};
 use crate::domain::{
-    Admin, EntryId, Handle, IdleLimits, ImageKey, ImageReference, Repository, Sandbox,
-    SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken, SizeKey,
-    User, UserId,
+    Admin, EntryId, Handle, ImageKey, ImageReference, Port, ReachRequest, Reached, Repository,
+    Sandbox, SandboxDefaults, SandboxId, SandboxImage, SandboxName, SandboxStatus, SandboxToken,
+    SizeKey, User, UserId,
 };
 use crate::ports::{
     ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, UserRepo,
@@ -22,7 +22,6 @@ use crate::{Error, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
     pub wake_deadline: Duration,
-    pub idle: IdleLimits,
 }
 
 /// Without an image or a size, the owner's default. An image reference names an image of the
@@ -43,6 +42,9 @@ pub struct CreateSandbox {
     /// What its first start clones into its home.
     #[ts(optional)]
     pub repository: Option<Repository>,
+    /// The ports to reach it on from the home network.
+    #[ts(optional)]
+    pub reach: Option<ReachRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,8 +55,18 @@ pub struct SandboxView {
     pub status: SandboxStatus,
     /// Runs without the latest change to its setup, which a restart applies.
     pub stale_setup: bool,
-    /// What its idle timeout and keep-awake are within.
-    pub idle: IdleLimits,
+    pub reach: Option<SandboxReach>,
+}
+
+/// The reach a sandbox asks for, and what its engine has in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxReach {
+    /// None once removed, while the reach in force lasts until the next start.
+    pub requested: Option<ReachRequest>,
+    /// None until a start applies a reach, or while the engine cannot say.
+    pub reached: Option<Reached>,
+    /// Runs without the latest change to its reach, which a restart applies.
+    pub stale: bool,
 }
 
 /// A sandbox with what its engine reports about how it runs.
@@ -71,7 +83,7 @@ pub struct Sandboxes {
     pub(super) engine: Arc<dyn SandboxEngine>,
     registry: Arc<dyn ImageRegistry>,
     setup: Setup,
-    settings: Settings,
+    pub(super) settings: Settings,
     timeouts: Timeouts,
 }
 
@@ -170,6 +182,7 @@ impl Sandboxes {
             size: None,
             setup: None,
             repository: None,
+            reach: None,
         };
         match self.provision(owner, request).await {
             // Another login made it first.
@@ -180,6 +193,10 @@ impl Sandboxes {
 
     async fn provision(&self, owner: &User, request: CreateSandbox) -> Result<Sandbox> {
         let catalog = self.catalog().await?;
+        let offer = self.settings.reach().await?;
+        if let Some(reach) = &request.reach {
+            offer.check(reach)?;
+        }
         let UserDefaults { defaults, .. } = self.defaults_in(&catalog, owner).await?;
         let image = match (request.image_reference, request.image) {
             (Some(_), Some(_)) => {
@@ -197,7 +214,7 @@ impl Sandboxes {
             ),
         };
         let size = offered_size(&catalog, request.size.as_ref().unwrap_or(&defaults.size))?;
-        let sandbox = Sandbox {
+        let mut sandbox = Sandbox {
             id: SandboxId::generate(&owner.handle, &request.name),
             owner: owner.id,
             name: request.name,
@@ -207,22 +224,32 @@ impl Sandboxes {
             started_at: None,
             setup_changed_at: None,
             delete_at: None,
-            idle_timeout: None,
-            keep_awake_until: None,
             repository: request.repository,
+            reach: None,
+            reach_changed_at: None,
+            reach_applied: None,
         };
         self.repo
             .insert(&sandbox, self.max_sandboxes_for(owner).await?)
             .await?;
-        if let Err(error) = self
-            .setup
-            .attach_new(&sandbox, request.setup.as_deref())
-            .await
-        {
+        let prepared = async {
+            if let Some(reach) = request.reach {
+                let max = Some(offer.max_per_member);
+                self.repo
+                    .set_reach(&sandbox.id, Some(&reach), sandbox.created_at, max)
+                    .await?;
+                sandbox.reach = Some(reach);
+                sandbox.reach_changed_at = Some(sandbox.created_at);
+            }
+            self.setup
+                .attach_new(&sandbox, request.setup.as_deref())
+                .await
+        };
+        if let Err(error) = prepared.await {
             self.forget(&sandbox).await?;
             return Err(error);
         }
-        let spec = spec_of(&catalog, &sandbox, owner.handle.clone())
+        let spec = spec_of(&catalog, &sandbox, owner.handle.clone(), offer.enabled)
             .expect("the catalog offers what the sandbox was just made from");
         if let Err(error) = self.engine.create(&sandbox.id, &spec).await {
             let _ = self.engine.delete(&sandbox.id).await;
@@ -369,45 +396,6 @@ impl Sandboxes {
         self.engine.stop(&sandbox.id).await
     }
 
-    /// Sets how long the sandbox stays awake without work, or with `None` gives it the default.
-    pub async fn set_idle_timeout(
-        &self,
-        owner: &User,
-        name: &SandboxName,
-        timeout: Option<Duration>,
-    ) -> Result<SandboxView> {
-        let checked = async {
-            if let Some(timeout) = timeout {
-                self.timeouts.idle.check_timeout(timeout)?;
-            }
-            self.find(owner, name).await
-        };
-        let sandbox = checked
-            .await
-            .inspect_err(refused("set_idle_timeout", owner))?;
-        self.repo.set_idle_timeout(&sandbox.id, timeout).await?;
-        self.get(owner, name).await
-    }
-
-    /// Keeps the sandbox awake until `until` whether or not it is at work, or with `None` lets it
-    /// sleep once idle again.
-    pub async fn keep_awake(
-        &self,
-        owner: &User,
-        name: &SandboxName,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<SandboxView> {
-        let checked = async {
-            if let Some(until) = until {
-                self.timeouts.idle.check_keep_awake(until, Utc::now())?;
-            }
-            self.find(owner, name).await
-        };
-        let sandbox = checked.await.inspect_err(refused("keep_awake", owner))?;
-        self.repo.set_keep_awake_until(&sandbox.id, until).await?;
-        self.get(owner, name).await
-    }
-
     /// What a client adapter of the front door kept for the sandbox, such as what it answers for
     /// the sandbox while it sleeps.
     pub async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {
@@ -423,6 +411,47 @@ impl Sandboxes {
             .status(&sandbox.id)
             .await
             .unwrap_or_else(|_| SandboxStatus::Failed("engine status unavailable".to_owned()))
+    }
+
+    /// Asks for reach within the reach settings, which the sandbox's next start applies.
+    pub async fn set_reach(
+        &self,
+        owner: &User,
+        name: &SandboxName,
+        request: ReachRequest,
+    ) -> Result<SandboxView> {
+        let asked = async {
+            let sandbox = self.find(owner, name).await?;
+            let offer = self.settings.reach().await?;
+            offer.check(&request)?;
+            if sandbox.reach.as_ref() == Some(&request) {
+                return Ok(());
+            }
+            let max = Some(offer.max_per_member);
+            self.repo
+                .set_reach(&sandbox.id, Some(&request), Utc::now(), max)
+                .await?;
+            let ports: Vec<String> = request.ports().iter().map(ToString::to_string).collect();
+            info!(sandbox = %sandbox.id.0, ports = %ports.join(","), "set a sandbox's reach");
+            Ok(())
+        };
+        asked.await.inspect_err(refused("set_reach", owner))?;
+        self.get(owner, name).await
+    }
+
+    /// Removes the sandbox's reach, which its next start takes away.
+    pub async fn clear_reach(&self, owner: &User, name: &SandboxName) -> Result<SandboxView> {
+        let sandbox = self
+            .find(owner, name)
+            .await
+            .inspect_err(refused("clear_reach", owner))?;
+        if sandbox.reach.is_some() {
+            self.repo
+                .set_reach(&sandbox.id, None, Utc::now(), None)
+                .await?;
+            info!(sandbox = %sandbox.id.0, "removed a sandbox's reach");
+        }
+        self.get(owner, name).await
     }
 
     pub async fn set_default(&self, owner: &User, name: &SandboxName) -> Result<()> {
@@ -473,10 +502,12 @@ impl Sandboxes {
             .start(&sandbox.id, spec.as_ref(), boot, deadline)
             .await?;
         if started.booted {
+            let applied = spec.map_or_else(|| sandbox.reach_applied.clone(), |spec| spec.reach);
             self.repo
-                .record_start(&sandbox.id, at, &token.hash())
+                .record_start(&sandbox.id, at, &token.hash(), applied.as_ref())
                 .await?;
             sandbox.started_at = Some(at);
+            sandbox.reach_applied = applied;
         }
         let (id, booted, ms) = (&sandbox.id.0, started.booted, began.elapsed().as_millis());
         let ready = started.readiness == Readiness::Ready;
@@ -519,7 +550,13 @@ impl Sandboxes {
         let owner = self.users.get(sandbox.owner).await?.ok_or_else(|| {
             Error::internal("store", format!("sandbox {} has no owner", sandbox.id.0))
         })?;
-        Ok(spec_of(&self.catalog().await?, sandbox, owner.handle))
+        let reach_offered = self.settings.reach().await?.enabled;
+        Ok(spec_of(
+            &self.catalog().await?,
+            sandbox,
+            owner.handle,
+            reach_offered,
+        ))
     }
 
     pub(super) async fn find(&self, owner: &User, name: &SandboxName) -> Result<Sandbox> {
@@ -552,24 +589,52 @@ impl Sandboxes {
 
     async fn view(&self, sandbox: Sandbox, owner: User, is_default: bool) -> SandboxView {
         let status = self.status(&sandbox).await;
-        let stale_setup = status == SandboxStatus::Running
-            && sandbox
-                .setup_changed_at
-                .is_some_and(|changed| sandbox.started_at.is_none_or(|started| started < changed));
+        let running = status == SandboxStatus::Running;
+        let changed_since_start = |changed: Option<DateTime<Utc>>| {
+            running
+                && changed.is_some_and(|changed| {
+                    sandbox.started_at.is_none_or(|started| started < changed)
+                })
+        };
+        let stale_setup = changed_since_start(sandbox.setup_changed_at);
+        let reached = self.engine.reach(&sandbox.id).await.ok().flatten();
+        let reach = (sandbox.reach.is_some() || reached.is_some()).then(|| SandboxReach {
+            stale: changed_since_start(sandbox.reach_changed_at)
+                && !in_force(sandbox.reach.as_ref(), reached.as_ref()),
+            requested: sandbox.reach.clone(),
+            reached,
+        });
         SandboxView {
             sandbox,
             owner,
             is_default,
             status,
             stale_setup,
-            idle: self.timeouts.idle,
+            reach,
         }
     }
 }
 
-/// What the sandbox is made from now, from the catalog entries it was made from, disabled or not.
-/// None once the catalog no longer has its image or its size.
-fn spec_of(catalog: &Catalog, sandbox: &Sandbox, owner: Handle) -> Option<SandboxSpec> {
+/// Whether the reach in force has the ports asked for, in whatever order the engine reports them.
+fn in_force(requested: Option<&ReachRequest>, reached: Option<&Reached>) -> bool {
+    let sorted = |ports: &[Port]| {
+        let mut ports = ports.to_vec();
+        ports.sort_unstable();
+        ports
+    };
+    requested.map(|request| sorted(request.ports()))
+        == reached.map(|reached| sorted(&reached.ports))
+}
+
+/// What the sandbox is made from now, from the catalog entries it was made from, disabled or not,
+/// with its reach while the settings offer reach. None once the catalog no longer has its image or
+/// its size.
+fn spec_of(
+    catalog: &Catalog,
+    sandbox: &Sandbox,
+    owner: Handle,
+    reach_offered: bool,
+) -> Option<SandboxSpec> {
     let image = match &sandbox.image {
         SandboxImage::Catalog(key) => catalog.image(Some(key)).ok()?.reference.clone(),
         SandboxImage::Named(reference) => reference.to_string(),
@@ -580,6 +645,7 @@ fn spec_of(catalog: &Catalog, sandbox: &Sandbox, owner: Handle) -> Option<Sandbo
         name: sandbox.name.clone(),
         image,
         resources: catalog.size(Some(&sandbox.size)).ok()?.resources,
+        reach: sandbox.reach.clone().filter(|_| reach_offered),
     })
 }
 
@@ -631,10 +697,12 @@ mod tests {
 
     use std::num::NonZeroU64;
 
-    use super::{CreateSandbox, SandboxView, UserDefaults};
+    use super::{CreateSandbox, SandboxReach, SandboxView, UserDefaults};
     use crate::app::EntryChange;
-    use crate::app::{Allowance, Catalog, CatalogChange, LimitsChange, NamedImages};
-    use crate::domain::Handle;
+    use crate::app::{
+        Allowance, AllowedPorts, Catalog, CatalogChange, LimitsChange, NamedImages, ReachChange,
+    };
+    use crate::domain::{Admin, Handle, Port, ReachRequest, Reached, SandboxName};
     use crate::domain::{Entry, Sandbox, SandboxStatus, SizeKey, User};
     use crate::fakes::{EngineCall, Logs};
     use crate::fakes::{
@@ -1203,7 +1271,7 @@ mod tests {
                     is_default: true,
                     status: SandboxStatus::Running,
                     stale_setup: false,
-                    idle: crate::fakes::IDLE,
+                    reach: None,
                 },
                 SandboxView {
                     sandbox: dev.clone(),
@@ -1211,7 +1279,7 @@ mod tests {
                     is_default: false,
                     status: SandboxStatus::Sleeping,
                     stale_setup: false,
-                    idle: crate::fakes::IDLE,
+                    reach: None,
                 },
             ]
         );
@@ -1424,66 +1492,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_owner_sets_the_idle_timeout_and_keeps_a_sandbox_awake_within_the_limits() {
-        let w = World::new();
-        let adam = w.member("adam").await;
-        let eve = w.member("eve").await;
-        let main = w.sandbox(&adam, "main").await;
-        let hour = Duration::from_hours(1);
-
-        let view = w
-            .sandboxes
-            .set_idle_timeout(&adam, &main.name, Some(hour))
-            .await
-            .unwrap();
-        assert_eq!(view.sandbox.idle_timeout, Some(hour));
-        assert_eq!(view.idle.timeout_of(&view.sandbox), hour);
-        let until = chrono::Utc::now() + chrono::TimeDelta::hours(4);
-        let view = w
-            .sandboxes
-            .keep_awake(&adam, &main.name, Some(until))
-            .await
-            .unwrap();
-        assert_eq!(view.sandbox.keep_awake_until, Some(until));
-
-        for refused in [Duration::from_secs(30), Duration::from_hours(5)] {
-            assert!(matches!(
-                w.sandboxes
-                    .set_idle_timeout(&adam, &main.name, Some(refused))
-                    .await,
-                Err(Error::Invalid(_))
-            ));
-        }
-        let too_far = chrono::Utc::now() + chrono::TimeDelta::hours(25);
-        assert!(matches!(
-            w.sandboxes
-                .keep_awake(&adam, &main.name, Some(too_far))
-                .await,
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            w.sandboxes.set_idle_timeout(&eve, &main.name, None).await,
-            Err(Error::NotFound(_))
-        ));
-
-        let view = w
-            .sandboxes
-            .set_idle_timeout(&adam, &main.name, None)
-            .await
-            .unwrap();
-        let view = w
-            .sandboxes
-            .keep_awake(&adam, &view.sandbox.name, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            (view.sandbox.idle_timeout, view.sandbox.keep_awake_until),
-            (None, None)
-        );
-        assert_eq!(view.idle.timeout_of(&view.sandbox), Duration::from_mins(30));
-    }
-
     fn large() -> crate::domain::Resources {
         catalog()
             .size(Some(&SizeKey::parse("large").unwrap()))
@@ -1670,5 +1678,334 @@ mod tests {
                 .await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    fn ports(texts: &[&str]) -> Vec<Port> {
+        texts
+            .iter()
+            .map(|text| Port::parse(text).unwrap())
+            .collect()
+    }
+
+    fn reach(texts: &[&str]) -> ReachRequest {
+        ReachRequest::new(ports(texts)).unwrap()
+    }
+
+    fn at(address: &str, texts: &[&str]) -> Reached {
+        Reached {
+            address: Some(address.parse().unwrap()),
+            ports: ports(texts),
+        }
+    }
+
+    fn past_allowance<T: std::fmt::Debug>(result: Result<T>) -> String {
+        match result {
+            Err(Error::LimitReached(message)) => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn offer_reach(w: &World, root: &Admin, change: ReachChange) {
+        w.settings.set_reach(root, change).await.unwrap();
+    }
+
+    fn offering(ports: AllowedPorts) -> ReachChange {
+        ReachChange {
+            enabled: Some(true),
+            max_per_member: None,
+            ports: Some(ports),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reach_is_asked_for_within_the_settings_and_applied_at_the_next_start() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let dev = w.sandbox(&adam, "dev").await;
+        let ask = async |name: &SandboxName, texts: &[&str]| {
+            w.sandboxes.set_reach(&adam, name, reach(texts)).await
+        };
+        let reach_of = async |name: &SandboxName| w.sandboxes.get(&adam, name).await.unwrap().reach;
+
+        assert_eq!(
+            refusal(ask(&main.name, &["8080/tcp"]).await),
+            "this Corral does not offer reach"
+        );
+        offer_reach(
+            &w,
+            &root,
+            offering(AllowedPorts::Only(ports(&["8080/tcp", "3000/tcp"]))),
+        )
+        .await;
+        assert_eq!(
+            refusal(ask(&main.name, &["8080/tcp", "9000/udp"]).await),
+            "port 9000/udp is not offered; the admin allows 8080/tcp, 3000/tcp"
+        );
+        assert_eq!(reach_of(&main.name).await, None);
+
+        let asked = ask(&main.name, &["8080/tcp", "3000/tcp"]).await.unwrap();
+        assert_eq!(
+            asked.reach,
+            Some(SandboxReach {
+                requested: Some(reach(&["8080/tcp", "3000/tcp"])),
+                reached: None,
+                stale: true,
+            })
+        );
+        assert_eq!(
+            past_allowance(ask(&dev.name, &["3000/tcp"]).await),
+            "you already have 1 sandbox with reach, the most this Corral allows"
+        );
+        assert_eq!(reach_of(&dev.name).await, None);
+        let changed = ask(&main.name, &["8080/tcp"]).await.unwrap();
+        assert_eq!(changed.reach.unwrap().requested, Some(reach(&["8080/tcp"])));
+
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        let applied = Some(SandboxReach {
+            requested: Some(reach(&["8080/tcp"])),
+            reached: Some(at("10.0.0.1", &["8080/tcp"])),
+            stale: false,
+        });
+        assert_eq!(reach_of(&main.name).await, applied);
+        let again = ask(&main.name, &["8080/tcp"]).await.unwrap();
+        assert_eq!(
+            again.reach, applied,
+            "asking for the same ports changes nothing"
+        );
+
+        w.sandboxes.stop(&adam, &main.name).await.unwrap();
+        assert_eq!(
+            reach_of(&main.name).await,
+            applied,
+            "asleep, it keeps its address"
+        );
+        let cleared = w.sandboxes.clear_reach(&adam, &main.name).await.unwrap();
+        assert_eq!(
+            cleared.reach,
+            Some(SandboxReach {
+                requested: None,
+                reached: Some(at("10.0.0.1", &["8080/tcp"])),
+                stale: false,
+            }),
+            "asleep, its address goes at its next start"
+        );
+        w.sandboxes.wake(&adam, &main.name).await.unwrap();
+        assert_eq!(w.engine.reach(&main.id).await.unwrap(), None);
+        assert_eq!(reach_of(&main.name).await, None);
+
+        ask(&dev.name, &["3000/tcp"]).await.unwrap();
+        w.engine.set_reach_pending();
+        w.sandboxes.restart(&adam, &dev.name).await.unwrap();
+        assert_eq!(
+            reach_of(&dev.name).await,
+            Some(SandboxReach {
+                requested: Some(reach(&["3000/tcp"])),
+                reached: Some(Reached {
+                    address: None,
+                    ports: ports(&["3000/tcp"]),
+                }),
+                stale: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_reach_from_a_running_sandbox_is_stale_until_its_restart() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        offer_reach(&w, &root, offering(AllowedPorts::Any)).await;
+        let ask = async || {
+            w.sandboxes
+                .set_reach(&adam, &main.name, reach(&["8080/tcp"]))
+                .await
+                .unwrap()
+        };
+        ask().await;
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        let in_force = Some(at("10.0.0.1", &["8080/tcp"]));
+        let applied = Some(SandboxReach {
+            requested: Some(reach(&["8080/tcp"])),
+            reached: in_force.clone(),
+            stale: false,
+        });
+        let removed = Some(SandboxReach {
+            requested: None,
+            reached: in_force.clone(),
+            stale: true,
+        });
+
+        let cleared = w.sandboxes.clear_reach(&adam, &main.name).await.unwrap();
+        assert_eq!(cleared.reach, removed, "its ports answer until a restart");
+        assert_eq!(
+            w.sandboxes.list(&adam).await.unwrap()[0].reach,
+            removed,
+            "the list says the same"
+        );
+        assert_eq!(
+            ask().await.reach,
+            applied,
+            "asking again for the ports in force leaves nothing to apply"
+        );
+
+        w.sandboxes.clear_reach(&adam, &main.name).await.unwrap();
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert_eq!(w.engine.reach(&main.id).await.unwrap(), None);
+        assert_eq!(
+            w.sandboxes.get(&adam, &main.name).await.unwrap().reach,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_reach_frees_the_allowance_only_at_the_next_start() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let a = w.sandbox(&adam, "a").await;
+        let b = w.sandbox(&adam, "b").await;
+        let one_each = ReachChange {
+            max_per_member: Some(1),
+            ..offering(AllowedPorts::Any)
+        };
+        offer_reach(&w, &root, one_each).await;
+        let ask = async |name: &SandboxName, texts: &[&str]| {
+            w.sandboxes.set_reach(&adam, name, reach(texts)).await
+        };
+        let in_force = async |sandbox: &Sandbox| w.engine.reach(&sandbox.id).await.unwrap();
+
+        ask(&a.name, &["8080/tcp"]).await.unwrap();
+        w.sandboxes.restart(&adam, &a.name).await.unwrap();
+        w.sandboxes.clear_reach(&adam, &a.name).await.unwrap();
+        assert_eq!(in_force(&a).await, Some(at("10.0.0.1", &["8080/tcp"])));
+        assert_eq!(
+            past_allowance(ask(&b.name, &["3000/tcp"]).await),
+            "you already have 1 sandbox with reach, the most this Corral allows",
+            "its address holds until its next start"
+        );
+
+        w.sandboxes.stop(&adam, &a.name).await.unwrap();
+        let stopped = w.sandboxes.resolve(&adam, Some(&a.name)).await.unwrap();
+        w.sandboxes.start(&stopped).await.unwrap();
+        assert_eq!(in_force(&a).await, None);
+        ask(&b.name, &["3000/tcp"]).await.unwrap();
+        w.sandboxes.restart(&adam, &b.name).await.unwrap();
+        assert_eq!(in_force(&b).await, Some(at("10.0.0.2", &["3000/tcp"])));
+    }
+
+    #[tokio::test]
+    async fn the_admin_turning_reach_off_leaves_existing_reach_until_the_next_start() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let eve = w.member("eve").await;
+        let main = w.sandbox(&adam, "main").await;
+        let eves = w.sandbox(&eve, "main").await;
+        offer_reach(&w, &root, offering(AllowedPorts::Any)).await;
+        w.sandboxes
+            .set_reach(&adam, &main.name, reach(&["8080/tcp"]))
+            .await
+            .unwrap();
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        let applied = Some(SandboxReach {
+            requested: Some(reach(&["8080/tcp"])),
+            reached: Some(at("10.0.0.1", &["8080/tcp"])),
+            stale: false,
+        });
+
+        let off = ReachChange {
+            enabled: Some(false),
+            ..ReachChange::default()
+        };
+        offer_reach(&w, &root, off).await;
+        assert_eq!(
+            w.sandboxes.get(&adam, &main.name).await.unwrap().reach,
+            applied
+        );
+        assert_eq!(
+            refusal(
+                w.sandboxes
+                    .set_reach(&eve, &eves.name, reach(&["8080/udp"]))
+                    .await
+            ),
+            "this Corral does not offer reach"
+        );
+
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert_eq!(w.engine.reach(&main.id).await.unwrap(), None);
+        let calls = w.engine.calls();
+        let Some(EngineCall::Start {
+            spec: Some(spec), ..
+        }) = calls.last()
+        else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(spec.reach, None);
+
+        offer_reach(&w, &root, offering(AllowedPorts::Any)).await;
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert_eq!(
+            w.sandboxes.get(&adam, &main.name).await.unwrap().reach,
+            applied
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_made_with_reach_is_held_to_the_same_settings() {
+        let w = World::new();
+        let root = admin_proof(&w.admin("root").await);
+        let adam = w.member("adam").await;
+        let with_reach = |name: &str, texts: &[&str]| CreateSandbox {
+            reach: Some(reach(texts)),
+            ..request(name, None, None)
+        };
+
+        assert_eq!(
+            refusal(
+                w.sandboxes
+                    .create(&adam, with_reach("web", &["8080/tcp"]))
+                    .await
+            ),
+            "this Corral does not offer reach"
+        );
+        offer_reach(&w, &root, offering(AllowedPorts::Any)).await;
+        let made = w
+            .sandboxes
+            .create(&adam, with_reach("web", &["8080/tcp"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            made.reach,
+            Some(SandboxReach {
+                requested: Some(reach(&["8080/tcp"])),
+                reached: Some(at("10.0.0.1", &["8080/tcp"])),
+                stale: false,
+            })
+        );
+        assert_eq!(
+            w.sandboxes.get(&adam, &made.sandbox.name).await.unwrap(),
+            made
+        );
+
+        assert_eq!(
+            past_allowance(
+                w.sandboxes
+                    .create(&adam, with_reach("game", &["25565/tcp"]))
+                    .await
+            ),
+            "you already have 1 sandbox with reach, the most this Corral allows"
+        );
+        let names: Vec<String> = w
+            .sandboxes
+            .list(&adam)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|view| view.sandbox.name.to_string())
+            .collect();
+        assert_eq!(names, ["web"]);
     }
 }

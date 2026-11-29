@@ -1,7 +1,6 @@
 //! `corral`, in a sandbox: acts on that sandbox through Corral's API, with the token Corral wrote
 //! into the home at the sandbox's start.
 
-mod activity;
 mod agents;
 mod client;
 mod command;
@@ -34,7 +33,6 @@ fn main() -> ExitCode {
     };
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
     match command {
-        Command::ReportActivity => activity::run(&home),
         Command::FirstStart(part) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
             first_start::run(part, &home, &path, first_start::TIMEOUT);
@@ -79,30 +77,15 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
         Command::Restart => {
             expect(corral.post("/api/sandbox/restart", &json!({}))?, 202)?;
             Ok(format!(
-                "Corral accepted the restart of {name}. This session ends as the sandbox stops; \
-                 connect again in a moment."
+                "Corral accepted the restart of {name}. This session ends as the sandbox \
+                 restarts; connect again in a moment."
             ))
         }
-        Command::Stop => {
-            expect(corral.post("/api/sandbox/stop", &json!({}))?, 202)?;
+        Command::Sleep => {
+            expect(corral.post("/api/sandbox/sleep", &json!({}))?, 202)?;
             Ok(format!(
-                "Corral accepted the stop of {name}. This session ends as the sandbox goes to \
-                 sleep; connecting again wakes it."
+                "{name} goes to sleep now, which ends this session. Connecting again wakes it."
             ))
-        }
-        Command::KeepAwake(time) => {
-            let for_secs = time.map(|time| time.as_secs());
-            let reply = expect(
-                corral.post("/api/sandbox/keep-awake", &json!({ "forSecs": for_secs }))?,
-                200,
-            )?;
-            Ok(match reply["idle"]["keepAwakeUntil"].as_str() {
-                Some(until) => format!("{name} stays awake until {until}, with or without work."),
-                None => format!(
-                    "{name} sleeps again after {} with no work.",
-                    idle_timeout(&reply)
-                ),
-            })
         }
         Command::Delete(None) => Err(format!(
             "corral delete puts {name} to sleep now and deletes it, with everything in its home, \
@@ -122,22 +105,12 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
                 file.web.trim_end_matches('/')
             ))
         }
-        Command::Help | Command::ReportActivity | Command::FirstStart(_) | Command::AgentsApply => {
-            Ok(USAGE.to_owned())
+        Command::Reach => {
+            let reply = expect(corral.get("/api/sandbox")?, 200)?;
+            Ok(reach(&reply)
+                .map_or_else(|| "No reach".to_owned(), |reach| labelled("Reach", &reach)))
         }
-    }
-}
-
-/// The sandbox's idle timeout, as `30 min` or `2 h`.
-fn idle_timeout(sandbox: &Value) -> String {
-    let Some(secs) = sandbox["idle"]["timeoutSecs"].as_u64() else {
-        return "its idle timeout".to_owned();
-    };
-    let minutes = secs / 60;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => format!("{minutes} min"),
-        (hours, 0) => format!("{hours} h"),
-        (hours, minutes) => format!("{hours} h {minutes} min"),
+        Command::Help | Command::FirstStart(_) | Command::AgentsApply => Ok(USAGE.to_owned()),
     }
 }
 
@@ -158,39 +131,70 @@ fn expect(reply: client::Reply, status: u16) -> Result<Value, String> {
     }
 }
 
+fn labelled(label: &str, value: &str) -> String {
+    format!("{label:<10}  {value}")
+}
+
 fn status(sandbox: &Value, repository: Option<&Repository>) -> String {
     let field = |value: &Value| value.as_str().unwrap_or("?").to_owned();
-    let line = |label: &str, value: String| format!("{label:<10}  {value}");
     let mut lines = vec![
-        line("Sandbox", field(&sandbox["ssh"]["username"])),
-        line("State", field(&sandbox["state"])),
+        labelled("Sandbox", &field(&sandbox["ssh"]["username"])),
+        labelled("State", &field(&sandbox["state"])),
     ];
     if let Some(repository) = repository {
         let branch = match &repository.branch {
             Some(branch) => format!(", branch {branch}"),
             None => String::new(),
         };
-        lines.push(line("Repository", format!("{}{branch}", repository.url)));
-    }
-    lines.push(line("Image", field(&sandbox["image"])));
-    lines.push(line("Size", field(&sandbox["size"])));
-    lines.push(line(
-        "Sleeps",
-        format!("after {} with no work", idle_timeout(sandbox)),
-    ));
-    if let Some(until) = sandbox["idle"]["keepAwakeUntil"].as_str() {
-        lines.push(line(
-            "Awake",
-            format!("until {until}, with or without work"),
+        lines.push(labelled(
+            "Repository",
+            &format!("{}{branch}", repository.url),
         ));
     }
+    lines.push(labelled("Image", &field(&sandbox["image"])));
+    lines.push(labelled("Size", &field(&sandbox["size"])));
+    if let Some(reach) = reach(sandbox) {
+        lines.push(labelled("Reach", &reach));
+    }
     if let Some(at) = sandbox["deleteAt"].as_str() {
-        lines.push(line(
+        lines.push(labelled(
             "Deletes",
-            format!("at {at}, unless cancelled in the web UI"),
+            &format!("at {at}, unless cancelled in the web UI"),
         ));
     }
     lines.join("\n")
+}
+
+/// The address and ports the home network reaches the sandbox on, if it has reach. Before any
+/// start applied it, the ports are the ones asked for.
+fn reach(sandbox: &Value) -> Option<String> {
+    let reach = &sandbox["reach"];
+    if reach.is_null() {
+        return None;
+    }
+    let listed = |ports: &Value| -> Vec<String> {
+        let ports = ports.as_array().into_iter().flatten();
+        ports
+            .map(|port| {
+                format!(
+                    "{}/{}",
+                    port["number"],
+                    port["protocol"].as_str().unwrap_or("?")
+                )
+            })
+            .collect()
+    };
+    let mut ports = listed(&reach["ports"]);
+    if ports.is_empty() {
+        ports = listed(&reach["requested"]);
+    }
+    let address = reach["address"].as_str().unwrap_or("address pending");
+    let restart = if reach["stale"].as_bool() == Some(true) {
+        ". Restart to apply your changes: corral restart"
+    } else {
+        ""
+    };
+    Some(format!("{address}, ports {}{restart}", ports.join(", ")))
 }
 
 #[cfg(test)]
@@ -263,15 +267,22 @@ mod tests {
     }
 
     #[test]
-    fn restart_and_stop_say_the_session_ends() {
-        for (command, path) in [
-            (Command::Restart, "/api/sandbox/restart"),
-            (Command::Stop, "/api/sandbox/stop"),
+    fn restart_and_sleep_say_the_session_ends() {
+        for (command, path, said) in [
+            (
+                Command::Restart,
+                "/api/sandbox/restart",
+                "Corral accepted the restart of main. This session ends as the sandbox restarts; \
+                 connect again in a moment.",
+            ),
+            (
+                Command::Sleep,
+                "/api/sandbox/sleep",
+                "main goes to sleep now, which ends this session. Connecting again wakes it.",
+            ),
         ] {
             let (outcome, calls) = ran(&command, &Fake::answering(202, Value::Null));
-            let said = outcome.unwrap();
-            assert!(said.starts_with("Corral accepted the"), "{said}");
-            assert!(said.contains("This session ends"), "{said}");
+            assert_eq!(outcome.unwrap(), said);
             assert_eq!(calls, [format!("POST {path} {{}}")]);
         }
     }
@@ -283,14 +294,11 @@ mod tests {
             "state": "running",
             "image": "ubuntu",
             "size": "small",
-            "idle": {"timeoutSecs": 5400, "keepAwakeUntil": "2026-11-25T18:00:00Z"},
         });
         let (outcome, calls) = ran(&Command::Status, &Fake::answering(200, sandbox));
         assert_eq!(
             outcome.unwrap(),
-            "Sandbox     main.adam\nState       running\nImage       ubuntu\nSize        small\n\
-             Sleeps      after 1 h 30 min with no work\n\
-             Awake       until 2026-11-25T18:00:00Z, with or without work"
+            "Sandbox     main.adam\nState       running\nImage       ubuntu\nSize        small"
         );
         assert_eq!(calls, ["GET /api/sandbox"]);
     }
@@ -302,7 +310,6 @@ mod tests {
             "state": "running",
             "image": "ubuntu",
             "size": "small",
-            "idle": {"timeoutSecs": 1800},
         });
         for (branch, line) in [
             (
@@ -324,30 +331,103 @@ mod tests {
                 outcome.unwrap(),
                 format!(
                     "Sandbox     main.adam\nState       running\n{line}\nImage       ubuntu\n\
-                     Size        small\nSleeps      after 30 min with no work"
+                     Size        small"
+                )
+            );
+        }
+    }
+
+    fn reach(requested: &[&str], ports: &[&str], address: Option<&str>, stale: bool) -> Value {
+        let listed = |ports: &[&str]| -> Vec<Value> {
+            ports
+                .iter()
+                .map(|port| {
+                    let (number, protocol) = port.split_once('/').unwrap();
+                    json!({"number": number.parse::<u16>().unwrap(), "protocol": protocol})
+                })
+                .collect()
+        };
+        json!({
+            "requested": (!requested.is_empty()).then(|| listed(requested)),
+            "ports": listed(ports),
+            "address": address,
+            "pending": !requested.is_empty() && address.is_none(),
+            "stale": stale,
+        })
+    }
+
+    fn reaching(reach: &Value) -> Value {
+        json!({
+            "ssh": {"username": "main.adam"},
+            "state": "running",
+            "image": "ubuntu",
+            "size": "small",
+            "deleteAt": "2026-11-23T12:10:00Z",
+            "reach": reach,
+        })
+    }
+
+    #[test]
+    fn status_shows_the_reach_after_the_size() {
+        let both = ["8080/tcp", "9000/udp"];
+        let restart = ". Restart to apply your changes: corral restart";
+        for (reach, line) in [
+            (
+                reach(&both, &both, Some("192.168.2.241"), false),
+                "Reach       192.168.2.241, ports 8080/tcp, 9000/udp\n".to_owned(),
+            ),
+            (
+                reach(&["8080/tcp"], &["8080/tcp"], None, false),
+                "Reach       address pending, ports 8080/tcp\n".to_owned(),
+            ),
+            (
+                reach(&["8080/tcp"], &[], None, true),
+                format!("Reach       address pending, ports 8080/tcp{restart}\n"),
+            ),
+            (
+                reach(&[], &["8080/tcp"], Some("192.168.2.241"), true),
+                format!("Reach       192.168.2.241, ports 8080/tcp{restart}\n"),
+            ),
+            (Value::Null, String::new()),
+        ] {
+            let (outcome, _) = ran(&Command::Status, &Fake::answering(200, reaching(&reach)));
+            assert_eq!(
+                outcome.unwrap(),
+                format!(
+                    "Sandbox     main.adam\nState       running\nImage       ubuntu\n\
+                     Size        small\n{line}Deletes     at 2026-11-23T12:10:00Z, unless \
+                     cancelled in the web UI"
                 )
             );
         }
     }
 
     #[test]
-    fn keep_awake_says_until_when_or_after_how_long_it_sleeps_again() {
-        let kept = json!({"idle": {"timeoutSecs": 1800, "keepAwakeUntil": "2026-11-25T18:00:00Z"}});
-        let four_hours = Command::KeepAwake(Some(std::time::Duration::from_hours(4)));
-        let (outcome, calls) = ran(&four_hours, &Fake::answering(200, kept));
-        assert_eq!(
-            outcome.unwrap(),
-            "main stays awake until 2026-11-25T18:00:00Z, with or without work."
+    fn reach_prints_the_address_and_ports_or_no_reach() {
+        let both = ["8080/tcp", "9000/udp"];
+        for (reach, said) in [
+            (
+                reach(&both, &both, Some("192.168.2.241"), false),
+                "Reach       192.168.2.241, ports 8080/tcp, 9000/udp",
+            ),
+            (
+                reach(&["8080/tcp"], &["8080/tcp"], None, false),
+                "Reach       address pending, ports 8080/tcp",
+            ),
+            (Value::Null, "No reach"),
+        ] {
+            let (outcome, calls) = ran(&Command::Reach, &Fake::answering(200, reaching(&reach)));
+            assert_eq!(outcome.unwrap(), said);
+            assert_eq!(calls, ["GET /api/sandbox"]);
+        }
+        let (outcome, _) = ran(
+            &Command::Reach,
+            &Fake::answering(401, json!({"error": "not the token of a running sandbox"})),
         );
-        assert_eq!(calls, [r#"POST /api/sandbox/keep-awake {"forSecs":14400}"#]);
-
-        let off = json!({"idle": {"timeoutSecs": 1800, "keepAwakeUntil": null}});
-        let (outcome, calls) = ran(&Command::KeepAwake(None), &Fake::answering(200, off));
         assert_eq!(
-            outcome.unwrap(),
-            "main sleeps again after 30 min with no work."
+            outcome,
+            Err("not the token of a running sandbox".to_owned())
         );
-        assert_eq!(calls, [r#"POST /api/sandbox/keep-awake {"forSecs":null}"#]);
     }
 
     #[test]
@@ -390,7 +470,7 @@ mod tests {
         let off = Fake::answering(403, json!({"error": "deleting from inside is off"}));
         let (outcome, _) = ran(&Command::Delete(Some("main".to_owned())), &off);
         assert_eq!(outcome, Err("deleting from inside is off".to_owned()));
-        let (outcome, _) = ran(&Command::Stop, &Fake::answering(502, Value::Null));
+        let (outcome, _) = ran(&Command::Sleep, &Fake::answering(502, Value::Null));
         assert_eq!(outcome, Err("Corral answered 502".to_owned()));
     }
 }

@@ -85,7 +85,7 @@ Open `base_url` in a browser and sign in with the admin account from step 6. The
    ```
 
 The sandbox's page also shows the Herdr command (`hc machine add ...`) and an `~/.ssh/config`
-block, and wakes, stops, restarts or deletes the sandbox.
+block, and wakes, puts to sleep, restarts or deletes the sandbox.
 
 - `ssh -p 48291 <name>@<public_host>` opens the default sandbox: the first one created, or the
   one set with **Make default** on its page.
@@ -139,20 +139,12 @@ block, and wakes, stops, restarts or deletes the sandbox.
   homes, keys, setup and local account. The username is free again afterwards, and a new
   account with it starts empty. A deletion that fails part way leaves the user with status
   Deleting, unable to log in, and deleting them again finishes it.
-- A sandbox sleeps (its container stops) after 30 minutes with no work, and wakes on the next SSH
-  login. Work is what a person does through SSH (typing, commands, file transfers, forwarded
-  traffic) or the sandbox's own processor and network use, which it reports to Corral every
-  minute: an agent answering or running tools is at work, one waiting at its prompt is not. An open
-  but untouched connection does not keep a sandbox awake, and neither does Herdr: while the sandbox
-  sleeps, the gate answers Herdr for it, so Herdr shows the sandbox connected with no terminals,
-  and the first terminal opened there wakes it. Sleep keeps the container, so its files survive
-  until the sandbox is deleted, and ends its programs.
-- Each sandbox's page sets how long it stays awake with no work, up to `max_timeout_secs`, and
-  keeps it awake for a while (an hour, four, until tomorrow morning) whatever it does. `[idle]` in
-  `config.toml` sets the default timeout, those limits, and what counts as busy
-  (`busy_cpu_percent` of one core, `busy_network_bytes_per_sec`). A sandbox that reports nothing,
-  such as one started before an upgrade to this version, stays awake until it is restarted, and
-  Corral logs that it does.
+- A sandbox sleeps when you put it to sleep (**Sleep** on its page, or `corral sleep` inside it)
+  or when `corral delete` schedules its deletion, and wakes on the next SSH login. Corral never
+  puts a sandbox to sleep on its own. While it sleeps, the gate answers Herdr for it, so Herdr
+  shows the sandbox connected with no terminals: Herdr reconnecting does not wake it, and the
+  first terminal opened there does. Sleep keeps the container, so its files survive until the
+  sandbox is deleted, and ends its programs.
 
 ### Presets
 
@@ -201,14 +193,14 @@ it. [docs/images.md](../../docs/images.md) has what each start does.
 
 The `corral` command acts on the sandbox it runs in:
 
-- `corral status` shows the sandbox and its state.
-- `corral restart` and `corral stop` restart or stop it. Corral accepts the request and does it
-  next, so the session that asked ends as the sandbox stops.
-- `corral keep-awake 4h` keeps it awake for that long (`30m`, `4h`, `2d`), with or without work,
-  and `corral keep-awake off` lets it sleep once idle again.
-- `corral delete --confirm <sandbox>` stops the sandbox at once and deletes it, with its home, 10
-  minutes later. It is refused until you turn it on in your **Account**. Until the deletion, the
-  sandbox stays stopped and its page offers **Cancel deletion**.
+- `corral status` shows the sandbox, its state and its reach.
+- `corral reach` shows the sandbox's address on the home network and its ports, or `No reach`.
+  An interactive login prints the same line when the sandbox has reach.
+- `corral restart` restarts it, and `corral sleep` puts it to sleep. Corral accepts the request
+  and does it next, so the session that asked ends as the sandbox restarts or goes to sleep.
+- `corral delete --confirm <sandbox>` puts the sandbox to sleep at once and deletes it, with its
+  home, 10 minutes later. It is refused until you turn it on in your **Account**. Until the
+  deletion, the sandbox stays asleep and its page offers **Cancel deletion**.
 
 At every start Corral writes `~/.config/corral/sandbox.json`, readable only by the sandbox user,
 with a token that works for that sandbox alone while it runs. The command calls Corral's API at
@@ -218,7 +210,7 @@ address.
 
 The web UI runs on a JSON API at the same address (`/api` and `/auth`), which scripts can call
 too. Every `POST` and `PUT` there needs `Content-Type: application/json`, including the ones
-without a body, such as `POST /api/sandboxes/main/stop`.
+without a body, such as `POST /api/sandboxes/main/sleep`.
 
 ## Single sign-on and opkssh
 
@@ -263,6 +255,8 @@ the CA into the `corral` container and point `SSL_CERT_FILE` at it.
 - Sandboxes join the `corral-sandboxes` network, which Corral creates when it is missing; neither
   Corral nor the gate is on it. Every sandbox on it can reach every other sandbox's ports. Users
   have passwordless sudo inside their own sandbox. Both are accepted for a group of trusted users.
+- A sandbox with reach answers on its ports to anyone who reaches the host's address. The admin's
+  Reach settings decide whether members may ask for it and which ports.
 - A sandbox's container starts as root, running only the overlay's static `corral-init`, which
   writes the sandbox user and prepares the home; the image's own entrypoint never runs, and
   every session runs as the sandbox user, uid 1000.
@@ -302,6 +296,14 @@ the CA into the `corral` container and point `SSL_CERT_FILE` at it.
   its next start: restart it from its page, and the start remakes its container, its home kept.
 - `docker compose down` stops Corral and the gate only. Sandbox containers are not part of the
   Compose project: running ones keep running, on the `corral-sandboxes` network.
+- Reach: a sandbox with reach has each of its ports published at the same number on the Docker
+  host, at `host_address` under `[engine]` (`kind = "docker"`), the address the host answers on
+  for the home network, which Corral gives as the sandbox's address. Unset, the ports are
+  published on every address of the host and Corral gives no address. The host has each port
+  once: Corral refuses a port another sandbox publishes, asleep or not, and names that sandbox;
+  the ports this Compose file publishes (8080 and 48291) are not free either. A change to a
+  sandbox's ports takes effect at its next start from sleep, which remakes its container, its
+  home kept.
 
 ## Logs
 
@@ -319,8 +321,8 @@ default, they have:
 
 `RUST_LOG` in `.env` sets both, and takes `tracing` directives: a level, then `target=level`
 pairs. `info,corral_api=debug,corral_frontdoor_gate=debug` adds the requests for the web UI's
-files, probes and sandboxes' activity reports, and the SSH connections that fail or never
-authenticate. `corral_engine_docker=debug` shows each container operation.
+files and probes, and the SSH connections that fail or never authenticate.
+`corral_engine_docker=debug` shows each container operation.
 
 Nothing in the logs is a secret or a member's value: no password, token, setup value, query
 string, request body, or anything an SSH session carries.

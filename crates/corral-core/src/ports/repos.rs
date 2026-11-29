@@ -1,14 +1,12 @@
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::Result;
 use crate::domain::{
-    Handle, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey, TokenHash,
-    User, UserId,
+    Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
+    TokenHash, User, UserId,
 };
+use crate::{Error, Result};
 
 #[async_trait]
 pub trait UserRepo: Send + Sync {
@@ -58,13 +56,15 @@ pub trait SandboxRepo: Send + Sync {
     async fn default_id(&self, owner: UserId) -> Result<Option<SandboxId>>;
     /// Does nothing unless `id` is one of the owner's sandboxes.
     async fn set_default(&self, owner: UserId, id: &SandboxId) -> Result<()>;
-    /// Sets the sandbox's `started_at`, and the token of that start in place of any earlier one.
-    /// Does nothing unless the sandbox exists.
+    /// Sets the sandbox's `started_at`, its `reach_applied` to the reach that start applied, and
+    /// the token of that start in place of any earlier one. Does nothing unless the sandbox
+    /// exists.
     async fn record_start(
         &self,
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
+        reach: Option<&ReachRequest>,
     ) -> Result<()>;
     /// Sets `setup_changed_at` of each of the sandboxes that exists.
     async fn record_setup_change(&self, which: Changed<'_>, at: DateTime<Utc>) -> Result<()>;
@@ -76,19 +76,34 @@ pub trait SandboxRepo: Send + Sync {
     async fn set_delete_at(&self, id: &SandboxId, at: Option<DateTime<Utc>>) -> Result<()>;
     /// Every sandbox whose deletion is due at `now`, oldest first.
     async fn due_for_deletion(&self, now: DateTime<Utc>) -> Result<Vec<Sandbox>>;
-    /// Sets the owner's idle timeout, or with `None` leaves the default. Does nothing unless the
-    /// sandbox exists.
-    async fn set_idle_timeout(&self, id: &SandboxId, timeout: Option<Duration>) -> Result<()>;
-    /// Keeps the sandbox awake until `until`, or with `None` no longer. Does nothing unless the
-    /// sandbox exists.
-    async fn set_keep_awake_until(
+    /// Keeps the reach the sandbox asks for, or with `None` removes it, and sets its
+    /// `reach_changed_at`. A sandbox holds reach while it asks for one or its `reach_applied`
+    /// has one. With `max_per_member`, a sandbox that holds none whose owner already has that
+    /// many that do is refused with `past_reach_allowance`, checked atomically with the change.
+    /// Does nothing unless the sandbox exists.
+    async fn set_reach(
         &self,
         id: &SandboxId,
-        until: Option<DateTime<Utc>>,
+        reach: Option<&ReachRequest>,
+        at: DateTime<Utc>,
+        max_per_member: Option<usize>,
     ) -> Result<()>;
     /// What a client adapter of the front door last kept for the sandbox.
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>>;
     /// Keeps `state` for the client adapter in place of what it kept before. Does nothing unless
     /// the sandbox exists.
     async fn set_client_state(&self, id: &SandboxId, client: &str, state: &str) -> Result<()>;
+}
+
+/// What `SandboxRepo::set_reach` refuses with past the allowance.
+#[must_use]
+pub fn past_reach_allowance(max_per_member: usize) -> Error {
+    let sandboxes = if max_per_member == 1 {
+        "sandbox"
+    } else {
+        "sandboxes"
+    };
+    Error::LimitReached(format!(
+        "you already have {max_per_member} {sandboxes} with reach, the most this Corral allows"
+    ))
 }

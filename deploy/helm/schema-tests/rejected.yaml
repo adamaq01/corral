@@ -137,13 +137,9 @@ gate:
   service:
     type: Ingress
 ---
-# expect: at '/idle/checkIntervalSecs': minimum: got 0, want 1
+# expect: additional properties 'idle' not allowed
 idle:
-  checkIntervalSecs: 0
----
-# expect: at '/idle': additional properties 'probeIntervalSecs' not allowed
-idle:
-  probeIntervalSecs: 60
+  timeoutSecs: 1800
 ---
 # expect: at '/sandboxes/namespace/name': 'Corral_Sandboxes' does not match pattern
 sandboxes:
@@ -211,6 +207,30 @@ limits:
 # expect: at '/limits/maxRunning': minimum: got 0, want 1
 limits:
   maxRunning: 0
+---
+# expect: at '/reach': additional properties 'pool' not allowed
+reach:
+  pool: default
+---
+# expect: at '/reach/maxPerMember': minimum: got 0, want 1
+reach:
+  maxPerMember: 0
+---
+# expect: at '/reach/enabled': got string, want null or boolean
+reach:
+  enabled: "yes"
+---
+# expect: at '/reach/ports/0': '8080' does not match pattern
+reach:
+  ports: ["8080"]
+---
+# expect: at '/reach/ports': minItems: got 0, want 1
+reach:
+  ports: []
+---
+# expect: at '/reach/ports': value must be 'any'
+reach:
+  ports: all
 ---
 # expect: 'ghcr-token' does not match pattern '^[A-Z][A-Z0-9_]*$'
 registryPasswords:

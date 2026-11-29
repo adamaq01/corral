@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -6,8 +7,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 
 use super::lock;
-use crate::domain::HomeFiles;
-use crate::domain::{SandboxId, SandboxStatus};
+use crate::domain::{HomeFiles, ReachRequest, Reached, SandboxId, SandboxStatus};
 use crate::ports::{
     Boot, EngineEvent, EventKind, Fact, Inspection, Readiness, SandboxEngine, SandboxSpec, Started,
     VariableMap,
@@ -41,6 +41,8 @@ struct State {
     failing_creates: bool,
     deletes_before_failing: Option<usize>,
     running_limit: Option<String>,
+    reach_pending: bool,
+    created: u8,
     sandboxes: BTreeMap<SandboxId, FakeSandbox>,
     /// The most recent first.
     events: BTreeMap<SandboxId, Vec<EngineEvent>>,
@@ -50,6 +52,9 @@ struct State {
 struct FakeSandbox {
     status: SandboxStatus,
     boot: Boot,
+    /// `10.0.0.<n>` for the sandbox created `n`th.
+    address: IpAddr,
+    reach: Option<ReachRequest>,
 }
 
 impl State {
@@ -69,6 +74,11 @@ impl FakeEngine {
     /// Whether a start leaves a stopped sandbox still waking instead of ready.
     pub fn set_waking(&self, waking: bool) {
         lock(&self.state).waking = waking;
+    }
+
+    /// From now on its reach has no address, as a pool with none to give.
+    pub fn set_reach_pending(&self) {
+        lock(&self.state).reach_pending = true;
     }
 
     pub fn fail_creates(&self) {
@@ -128,10 +138,19 @@ impl SandboxEngine for FakeEngine {
         if state.failing_creates {
             return Err(Error::internal("fake engine", "create failed"));
         }
-        state.sandboxes.entry(id.clone()).or_insert(FakeSandbox {
-            status: SandboxStatus::Sleeping,
-            boot: Boot::default(),
-        });
+        if !state.sandboxes.contains_key(id) {
+            state.created += 1;
+            let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, state.created));
+            state.sandboxes.insert(
+                id.clone(),
+                FakeSandbox {
+                    status: SandboxStatus::Sleeping,
+                    boot: Boot::default(),
+                    address,
+                    reach: None,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -158,6 +177,9 @@ impl SandboxEngine for FakeEngine {
         }
         if booted {
             sandbox.boot = boot;
+            if let Some(spec) = spec {
+                sandbox.reach.clone_from(&spec.reach);
+            }
         }
         // A sandbox already starting is up by the next start, unless starts leave it waking.
         let readiness = if waking && sandbox.status != SandboxStatus::Running {
@@ -209,5 +231,15 @@ impl SandboxEngine for FakeEngine {
             ],
             events: state.events.get(id).cloned().unwrap_or_default(),
         })
+    }
+
+    async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>> {
+        let mut state = lock(&self.state);
+        let pending = state.reach_pending;
+        let sandbox = state.sandbox(id)?;
+        Ok(sandbox.reach.as_ref().map(|reach| Reached {
+            address: (!pending).then_some(sandbox.address),
+            ports: reach.ports().to_vec(),
+        }))
     }
 }

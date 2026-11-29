@@ -4,9 +4,9 @@ use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::dto::{
     AllowanceChange, CatalogChangeDto, CatalogDto, CatalogSettings, ConfirmDeletion,
-    DeleteFromInside, IdleTimeoutChange, KeepAwake, KeyDto, LimitsChangeDto, LimitsSettings, Me,
-    NewKey, OwnedSandbox, RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, SandboxDto,
-    ScheduledDeletion, UserDto, Wake,
+    DeleteFromInside, KeyDto, LimitsChangeDto, LimitsSettings, Me, NewKey, OwnedSandbox,
+    ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
+    SandboxDetailsDto, SandboxDto, ScheduledDeletion, UserDto, Wake,
 };
 use crate::error::ErrorBody;
 use crate::provider::ProviderListing;
@@ -15,7 +15,7 @@ use crate::setup_dto::{
     SharedEntryChangeDto, SharedEntryDto, ValueInput,
 };
 use corral_core::app::{CreateSandbox, FILE_LIMIT, VARIABLE_LIMIT};
-use corral_core::domain::{SandboxDefaults, SandboxStatus};
+use corral_core::domain::{ReachRequest, SandboxDefaults, SandboxStatus};
 
 /// TypeScript declarations of the types the API takes and answers with, and of every type they
 /// use, for the web UI.
@@ -39,9 +39,8 @@ impl TypeScript {
             .add::<SandboxDefaults>()
             .add::<SandboxDto>()
             .add::<SandboxStatus>()
+            .add::<ReachRequest>()
             .add::<Wake>()
-            .add::<IdleTimeoutChange>()
-            .add::<KeepAwake>()
             .add::<ConfirmDeletion>()
             .add::<ScheduledDeletion>()
             .add::<DeleteFromInside>()
@@ -64,6 +63,8 @@ impl TypeScript {
             .add::<CatalogChangeDto>()
             .add::<LimitsSettings>()
             .add::<LimitsChangeDto>()
+            .add::<ReachSettingsDto>()
+            .add::<ReachSettingsChangeDto>()
             .add::<RegistriesSettings>()
             .add::<RegistryChangeDto>()
             .add::<ProviderListing>()

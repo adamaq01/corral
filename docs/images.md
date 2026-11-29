@@ -17,14 +17,16 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
 - Passwordless sudo: the overlay's sudo (built without PAM), and a rule in
   `/etc/sudoers.d/corral-sandbox` for an image's own sudo.
 - `corral-shell`, the sandbox user's login shell: the image's bash, or the overlay's when the image
-  has none, as a login shell. It prints the motd before an interactive login.
+  has none, as a login shell. It prints the motd before an interactive login, then the sandbox's
+  address on the home network and its ports when it has reach, as `corral reach` says them. It
+  waits at most 2 seconds for Corral's answer, and prints nothing of the reach without one.
 - OpenSSH's `sshd` and `sftp-server`, which `corral-sshd` runs for each SSH connection the
   gate opens: `sshd -i` as the sandbox user, over the exec's standard input and output, with the
   gate's key for that connection alone allowed and a host key the overlay ships, which the gate
   does not check since it reached the sandbox through the engine. Nothing in a sandbox listens
   for SSH.
-- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `restart`, `stop`,
-  `delete --confirm`).
+- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `restart`,
+  `sleep`, `delete --confirm`).
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
   `ps` still has them.
 - tini, which runs as PID 1 and reaps orphaned processes.
@@ -157,7 +159,9 @@ Docker (Docker Engine 28 or later, for image mounts): the container mounts the o
 mount pinned to the image ID Corral pulled when it started, runs as root
 `/opt/corral/bin/tini -- /opt/corral/bin/corral-init docker`, which writes the accounts, sudo rule,
 and profile, prepares the home as the sandbox user, then marks the sandbox ready in a tmpfs at
-`/run/corral` and waits. Each SSH connection is a `docker exec` of `corral-sshd` as uid 1000.
+`/run/corral` and waits. Each SSH connection is a `docker exec` of `corral-sshd` as uid 1000. A
+sandbox with reach has each of its ports published at the same number on the host's
+`host_address` under `[engine]`, or on every address of the host when it is unset.
 
 Kubernetes (1.35 or later, for image volumes): the pod mounts the overlay as an image volume, and
 the sandbox's variables at `/etc/corral/sshd_env.conf` in both of its containers. A root init
@@ -165,10 +169,14 @@ container runs `corral-init prepare`, which writes the account files into an emp
 the home as the sandbox user. The sandbox container runs as uid 1000 under tini, with those files
 mounted over the image's `/etc/passwd`, `/etc/group`, `/etc/shadow`,
 `/etc/sudoers.d/corral-sandbox` and `/etc/profile.d/corral.sh`. Each SSH connection is a pod exec
-of `corral-sshd`.
+of `corral-sshd`. A sandbox with reach has a Service of type LoadBalancer, `<id>-reach`, with each
+of its ports and a selector on its pod. The load balancer assigns its address, from the MetalLB
+pool that `address_pool` under `[engine.reach]` names when it is set.
 
 A new overlay reaches a sandbox at its next start from sleep: Docker remakes the container, its
-home kept, and Kubernetes starts the pod from a new template.
+home kept, and Kubernetes starts the pod from a new template. On Docker a changed reach does the
+same; on Kubernetes that start applies the reach Service, or removes it once the reach is
+removed.
 
 ## Baking the overlay in
 

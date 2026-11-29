@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use corral_core::domain::{Allocation, HomeFiles, Resources, SandboxId};
+use corral_core::domain::{
+    Allocation, HomeFiles, Port, ReachRequest, Reached, Resources, SandboxId,
+};
 use corral_core::ports::home_staging::{self, Staged};
 use corral_core::ports::{SandboxSpec, VariableMap};
 use corral_core::ports::{labels, session_env};
@@ -9,15 +11,16 @@ use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     Container, EmptyDirVolumeSource, EnvVar, ImageVolumeSource, LocalObjectReference,
     PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, PodSecurityContext, PodSpec,
-    PodTemplateSpec, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Volume,
-    VolumeMount, VolumeResourceRequirements,
+    PodTemplateSpec, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
+    ServicePort, ServiceSpec, Volume, VolumeMount, VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::Resource;
 use secrecy::ExposeSecret;
 
-use crate::AgentSandboxConfig;
 use crate::crd::{self, FailedPodPolicy, OperatingMode, Sandbox};
+use crate::{AgentSandboxConfig, ReachConfig};
 
 pub const CONTAINER: &str = "sandbox";
 
@@ -45,6 +48,7 @@ const ACCOUNT_FILES: [(&str, &str); 5] = [
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/corral/bin:/opt/corral/fallback";
 // Kubernetes refuses a Secret whose data is larger.
 const SECRET_LIMIT: usize = 1 << 20;
+const ADDRESS_POOL: &str = "metallb.io/address-pool";
 
 #[must_use]
 pub fn secret_name(id: &SandboxId) -> String {
@@ -60,6 +64,11 @@ pub fn home_claim_name(id: &SandboxId) -> String {
 #[must_use]
 pub fn home_secret_name(id: &SandboxId) -> String {
     format!("{}-home", id.0)
+}
+
+#[must_use]
+pub fn reach_service_name(id: &SandboxId) -> String {
+    format!("{}-reach", id.0)
 }
 
 /// What a pod template takes from its sandbox's spec. The rest comes from the engine as it is
@@ -215,6 +224,73 @@ fn secret(
         data: Some(data),
         ..Secret::default()
     }
+}
+
+/// The Service of type `LoadBalancer` that gives the sandbox its reach, owned by its Sandbox
+/// `owner` so that it goes with it. None without reach.
+#[must_use]
+pub fn reach_service(
+    id: &SandboxId,
+    reach: Option<&ReachRequest>,
+    cfg: &ReachConfig,
+    workload: &Workload,
+    owner: &Sandbox,
+) -> Option<Service> {
+    let reach = reach?;
+    let mut annotations = cfg.annotations.clone();
+    if let Some(pool) = &cfg.address_pool {
+        annotations.insert(ADDRESS_POOL.to_owned(), pool.clone());
+    }
+    annotations.extend(workload.annotations.clone());
+    let port = |port: &Port| ServicePort {
+        name: Some(format!("p{}-{}", port.number(), port.protocol())),
+        port: i32::from(port.number()),
+        protocol: Some(port.protocol().to_string().to_ascii_uppercase()),
+        ..ServicePort::default()
+    };
+    Some(Service {
+        metadata: ObjectMeta {
+            name: Some(reach_service_name(id)),
+            namespace: owner.metadata.namespace.clone(),
+            labels: Some(workload.labels.clone()),
+            annotations: Some(annotations),
+            owner_references: owner.owner_ref(&()).map(|owner| vec![owner]),
+            ..ObjectMeta::default()
+        },
+        spec: Some(ServiceSpec {
+            type_: Some("LoadBalancer".to_owned()),
+            allocate_load_balancer_node_ports: Some(false),
+            external_traffic_policy: Some("Local".to_owned()),
+            load_balancer_class: cfg.load_balancer_class.clone(),
+            selector: Some(BTreeMap::from([(
+                labels::SANDBOX_ID.to_owned(),
+                id.0.clone(),
+            )])),
+            ports: Some(reach.ports().iter().map(port).collect()),
+            ..ServiceSpec::default()
+        }),
+        status: None,
+    })
+}
+
+/// The reach a sandbox's Service gives it: its ports, and its address once the load balancer
+/// assigned one.
+#[must_use]
+pub fn reached(service: &Service) -> Reached {
+    let ports = service
+        .spec
+        .iter()
+        .flat_map(|spec| spec.ports.iter().flatten())
+        .filter_map(|port| {
+            let protocol = port.protocol.as_deref().unwrap_or("TCP");
+            Port::parse(&format!("{}/{}", port.port, protocol.to_ascii_lowercase())).ok()
+        })
+        .collect();
+    let address = service.status.as_ref().and_then(|status| {
+        let ingress = status.load_balancer.as_ref()?.ingress.as_ref()?.first()?;
+        ingress.ip.as_deref()?.parse().ok()
+    });
+    Reached { address, ports }
 }
 
 /// The image's own entrypoint never runs. A root init container, running only the overlay's
@@ -422,19 +498,21 @@ fn home_claim(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroU64;
 
     use corral_core::Error;
     use corral_core::domain::{
-        Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Resources, SandboxId,
-        SandboxName, UserId, VariableName,
+        Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Port, ReachRequest, Reached,
+        Resources, SandboxId, SandboxName, UserId, VariableName,
     };
     use corral_core::ports::{SandboxSpec, VariableMap};
+    use k8s_openapi::api::core::v1::Service;
     use secrecy::{SecretSlice, SecretString};
     use serde_json::{Value, json};
 
-    use super::{Workload, build, env_secret, home_secret, pod_template};
-    use crate::AgentSandboxConfig;
+    use super::{Workload, build, env_secret, home_secret, pod_template, reach_service, reached};
+    use crate::{AgentSandboxConfig, ReachConfig};
 
     fn spec() -> SandboxSpec {
         SandboxSpec {
@@ -447,6 +525,7 @@ mod tests {
                 memory_bytes: Allocation::new(1 << 30, 4 << 30).unwrap(),
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
+            reach: None,
         }
     }
 
@@ -472,6 +551,7 @@ mod tests {
             storage_class: Some("tns-csi-nvmeof".to_owned()),
             overlay_image: "ghcr.io/adamaq01/corral-overlay:sha-1".to_owned(),
             image_pull_secrets: Vec::new(),
+            reach: ReachConfig::default(),
         }
     }
 
@@ -755,5 +835,127 @@ mod tests {
             home_secret(&id, &home_files(&[1 << 19, fits + 1]), "ns", &workload),
             Err(Error::Invalid(_))
         ));
+    }
+
+    const SANDBOX_UID: &str = "5f0c3a52-8b1e-4d6f-9a7e-2c4b1d0e9f37";
+
+    fn port(text: &str) -> Port {
+        Port::parse(text).unwrap()
+    }
+
+    fn reaching(ports: &[&str]) -> ReachRequest {
+        ReachRequest::new(ports.iter().map(|text| port(text)).collect()).unwrap()
+    }
+
+    fn reach_of(reach: Option<&ReachRequest>, settings: &ReachConfig) -> Option<Service> {
+        let id = SandboxId("sbx-0123456789ab".to_owned());
+        let mut sandbox = build(&id, &spec(), &cfg());
+        sandbox.metadata.uid = Some(SANDBOX_UID.to_owned());
+        reach_service(&id, reach, settings, &Workload::new(&id, &spec()), &sandbox)
+    }
+
+    #[test]
+    fn a_reach_is_a_load_balancer_service_in_the_pool_that_goes_with_its_sandbox() {
+        let cfg = ReachConfig {
+            address_pool: Some("default".to_owned()),
+            load_balancer_class: Some("metallb.io/metallb".to_owned()),
+            annotations: BTreeMap::from([("lan.example/team".to_owned(), "home".to_owned())]),
+        };
+        let service = reach_of(Some(&reaching(&["8080/tcp", "53/udp"])), &cfg).unwrap();
+        let service = serde_json::to_value(service).unwrap();
+
+        let mut annotations = annotations();
+        annotations["metallb.io/address-pool"] = json!("default");
+        annotations["lan.example/team"] = json!("home");
+        assert_eq!(
+            service,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "sbx-0123456789ab-reach",
+                    "namespace": "corral-sandboxes",
+                    "labels": labels(),
+                    "annotations": annotations,
+                    "ownerReferences": [{
+                        "apiVersion": "agents.x-k8s.io/v1beta1",
+                        "kind": "Sandbox",
+                        "name": "sbx-0123456789ab",
+                        "uid": SANDBOX_UID,
+                    }],
+                },
+                "spec": {
+                    "type": "LoadBalancer",
+                    "allocateLoadBalancerNodePorts": false,
+                    "externalTrafficPolicy": "Local",
+                    "loadBalancerClass": "metallb.io/metallb",
+                    "selector": {"corral.adamaq01.fr/sandbox-id": "sbx-0123456789ab"},
+                    "ports": [
+                        {"name": "p8080-tcp", "port": 8080, "protocol": "TCP"},
+                        {"name": "p53-udp", "port": 53, "protocol": "UDP"},
+                    ],
+                },
+            })
+        );
+
+        let (sandbox, _) = manifests();
+        let pod = &sandbox["spec"]["podTemplate"]["metadata"]["labels"];
+        let selector = service["spec"]["selector"].as_object().unwrap();
+        assert!(!selector.is_empty());
+        for (key, value) in selector {
+            assert_eq!(&pod[key], value, "the sandbox's pod has {key}");
+        }
+    }
+
+    #[test]
+    fn without_a_pool_or_a_class_the_load_balancer_picks_them_and_without_reach_there_is_no_service()
+     {
+        let service = reach_of(Some(&reaching(&["8080/tcp"])), &ReachConfig::default()).unwrap();
+        let service = serde_json::to_value(service).unwrap();
+        assert_eq!(service["metadata"]["annotations"], annotations());
+        assert!(
+            service["spec"].get("loadBalancerClass").is_none(),
+            "{service}"
+        );
+
+        let cfg = ReachConfig {
+            address_pool: Some("default".to_owned()),
+            ..ReachConfig::default()
+        };
+        assert!(reach_of(None, &cfg).is_none());
+    }
+
+    #[test]
+    fn a_reach_service_reads_back_as_its_ports_and_its_address_once_assigned() {
+        let made = reach_of(
+            Some(&reaching(&["8080/tcp", "8080/udp"])),
+            &ReachConfig::default(),
+        )
+        .unwrap();
+        let as_served = |status: Value| {
+            let mut service = serde_json::to_value(&made).unwrap();
+            service["status"] = status;
+            serde_json::from_value::<Service>(service).unwrap()
+        };
+        let ports = vec![port("8080/tcp"), port("8080/udp")];
+
+        for unassigned in [json!(null), json!({"loadBalancer": {}})] {
+            assert_eq!(
+                reached(&as_served(unassigned)),
+                Reached {
+                    address: None,
+                    ports: ports.clone()
+                }
+            );
+        }
+        let assigned =
+            json!({"loadBalancer": {"ingress": [{"ip": "192.168.2.241", "ipMode": "VIP"}]}});
+        assert_eq!(
+            reached(&as_served(assigned)),
+            Reached {
+                address: Some("192.168.2.241".parse().unwrap()),
+                ports,
+            }
+        );
     }
 }

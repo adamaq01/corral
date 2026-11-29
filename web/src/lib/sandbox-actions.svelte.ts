@@ -5,11 +5,11 @@ import { states, type Power, type State } from '#lib/sandbox-status.js';
 
 const calls: Record<Power, (name: string) => Promise<{ ready: boolean } | void>> = {
 	wake: sandboxes.wake,
-	stop: sandboxes.stop,
+	sleep: sandboxes.sleep,
 	restart: sandboxes.restart
 };
 
-const leadsTo: Record<Power, State> = { wake: 'running', stop: 'sleeping', restart: 'running' };
+const leadsTo: Record<Power, State> = { wake: 'running', sleep: 'sleeping', restart: 'running' };
 
 /** How long after a power's request a sandbox not yet in the state it leads to is watched. */
 const WATCH_MS = 3 * 60_000;

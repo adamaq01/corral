@@ -12,6 +12,11 @@ export type Allowance = { maxSandboxes: number, };
 export type AllowanceChange = { maxSandboxes: number | null, };
 
 /**
+ * `"any"`, or the ports allowed as the config writes them, such as `["8080/tcp", "53/udp"]`.
+ */
+export type AllowedPorts = "any" | Array<string>;
+
+/**
  * An entry attached to a sandbox, with the value it has there in place of its own, if any.
  */
 export type AttachedEntry = { entry: SetupEntry, override: StoredValue | null, };
@@ -33,7 +38,7 @@ defaultSize: SizeKey,
  * The signed-in user picked an image or a size the catalog no longer offers, and its first
  * stands in for it in their defaults.
  */
-defaultsWithdrawn: boolean, maxSandboxes: number, ssh: SshEndpoint, };
+defaultsWithdrawn: boolean, maxSandboxes: number, ssh: SshEndpoint, reach: ReachOffer, };
 
 /**
  * The database part of the catalog, which replaces what the admin saved before.
@@ -73,7 +78,11 @@ setup?: Array<EntryId>,
 /**
  * What its first start clones into its home.
  */
-repository?: Repository, };
+repository?: Repository,
+/**
+ * The ports to reach it on from the home network.
+ */
+reach?: ReachRequest, };
 
 /**
  * Whether `corral delete` inside the user's sandboxes may schedule their deletion.
@@ -130,36 +139,9 @@ value: string | null, };
 
 export type Handle = string;
 
-/**
- * How long a sandbox stays awake without work, and within what its owner may choose.
- */
-export type Idle = {
-/**
- * Its idle timeout: its owner's choice within the maximum, or the default.
- */
-timeoutSecs: number,
-/**
- * Whether its owner chose the timeout.
- */
-chosen: boolean, defaultTimeoutSecs: number, minTimeoutSecs: number, maxTimeoutSecs: number,
-/**
- * Until when it stays awake with or without work, if its owner asked.
- */
-keepAwakeUntil: string | null, maxKeepAwakeSecs: number, };
-
-/**
- * An owner's idle timeout, or `null` for the default.
- */
-export type IdleTimeoutChange = { timeoutSecs: number | null, };
-
 export type ImageKey = string;
 
 export type ImageSetting = { source: Source, key: ImageKey, label: string, reference: string, description: string, enabled: boolean, };
-
-/**
- * Keeps a sandbox awake until a time, or with `null` no longer.
- */
-export type KeepAwake = { until: string | null, };
 
 /**
  * The database part of the limits; `null` leaves the built-in default.
@@ -177,7 +159,17 @@ yours: boolean, };
 /**
  * A value and who owns it: the admin changes only what the database owns.
  */
+export type LockedBool = { value: boolean, source: Source, };
+
+/**
+ * A value and who owns it: the admin changes only what the database owns.
+ */
 export type LockedNumber = { value: number, source: Source, };
+
+/**
+ * Ports and who owns them: the admin changes only what the database owns.
+ */
+export type LockedPorts = { value: AllowedPorts, source: Source, };
 
 export type LoginKind = "redirect" | "password";
 
@@ -243,6 +235,11 @@ export type NewSharedEntry = { shared: Shared, kind: EntryKind,
 target: string, secret: boolean, template?: boolean, executable?: boolean, applyToNew: boolean, value: ValueInput, };
 
 /**
+ * `"any"`, or the only ports the admin allows.
+ */
+export type OfferedPorts = "any" | Array<Port>;
+
+/**
  * What a user's laptop needs to log in with opkssh, for the connect page.
  */
 export type OpksshLogin = { issuer: string, clientId: string,
@@ -263,11 +260,15 @@ staleSetup: boolean,
 /**
  * When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
  */
-deleteAt: string | null, idle: Idle,
+deleteAt: string | null,
 /**
  * What its first start clones into its home.
  */
-repository: Repository | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
+repository: Repository | null,
+/**
+ * Where the home network reaches it, when it asks to be.
+ */
+reach: Reach | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
 
 export type Owner = { handle: Handle, picture: PictureUrl | null, };
 
@@ -276,6 +277,13 @@ export type PasswordChange = { current: string, password: string, };
 export type PasswordLogin = { username: string, password: string, };
 
 export type PictureUrl = string;
+
+/**
+ * A port a sandbox listens on, written `8080/tcp`.
+ */
+export type Port = { number: number, protocol: Protocol, };
+
+export type Protocol = "tcp" | "udp";
 
 export type Provider = { id: string, label: string, kind: LoginKind,
 /**
@@ -291,6 +299,44 @@ accounts: string | null,
  * provider that vouches for opkssh certificates.
  */
 opkssh: string | null, };
+
+/**
+ * The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
+ */
+export type Reach = {
+/**
+ * What its next start applies; `null` once removed, while the reach in force lasts until then.
+ */
+requested: Array<Port> | null,
+/**
+ * The ports the home network reaches it on now.
+ */
+ports: Array<Port>, address: string | null,
+/**
+ * Asked for, with no address yet.
+ */
+pending: boolean,
+/**
+ * Runs without the latest change to its reach, which a restart applies.
+ */
+stale: boolean, };
+
+/**
+ * Whether members may ask for reach, and on which ports.
+ */
+export type ReachOffer = { offered: boolean, ports: OfferedPorts, };
+
+/**
+ * The ports a sandbox asks to be reached on, at an address of the home network.
+ */
+export type ReachRequest = { ports: Array<Port>, };
+
+export type ReachSettings = { enabled: LockedBool, maxPerMember: LockedNumber, ports: LockedPorts, };
+
+/**
+ * The database part of the reach settings; `null` leaves the built-in default.
+ */
+export type ReachSettingsChange = { enabled: boolean | null, maxPerMember: number | null, ports: AllowedPorts | null, };
 
 export type RegistriesSettings = { registries: Array<RegistrySetting>,
 /**
@@ -345,11 +391,15 @@ staleSetup: boolean,
 /**
  * When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
  */
-deleteAt: string | null, idle: Idle,
+deleteAt: string | null,
 /**
  * What its first start clones into its home.
  */
-repository: Repository | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
+repository: Repository | null,
+/**
+ * Where the home network reaches it, when it asks to be.
+ */
+reach: Reach | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
 
 /**
  * The image and size a user's new sandbox gets when its creation names none.

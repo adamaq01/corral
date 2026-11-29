@@ -37,9 +37,8 @@ export function wakeSandbox(handle: string, name: string): Promise<OwnedSandbox>
 	return api.post<OwnedSandbox>(`${sandbox(handle, name)}/wake`);
 }
 
-/** Puts the sandbox of `handle` to sleep. */
-export function stopSandbox(handle: string, name: string): Promise<void> {
-	return api.post(`${sandbox(handle, name)}/stop`);
+export function sleepSandbox(handle: string, name: string): Promise<void> {
+	return api.post(`${sandbox(handle, name)}/sleep`);
 }
 
 export function restartSandbox(handle: string, name: string): Promise<void> {

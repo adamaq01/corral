@@ -7,13 +7,14 @@ import type {
 	LocalAccount,
 	OwnedSandbox,
 	Provider,
+	ReachSettings,
 	RegistriesSettings,
 	SandboxDetails,
 	SandboxStatus,
 	SharedEntry,
 	User
 } from '../src/lib/api/generated/index.js';
-import { expect, test, idle } from './fixtures';
+import { expect, test } from './fixtures';
 import { inEveryView } from './views';
 
 const days = (n: number) => new Date(Date.UTC(2026, 10, 22 - n, 9, 30)).toISOString();
@@ -187,14 +188,36 @@ const sharedSetup: SharedEntry[] = [
 ];
 
 const sandboxes: OwnedSandbox[] = [
-	sandbox('ada', 'main', 'dev', 'small', true, { state: 'running' }, 39),
+	{
+		...sandbox('ada', 'main', 'dev', 'small', true, { state: 'running' }, 39),
+		reach: {
+			requested: [
+				{ number: 8080, protocol: 'tcp' },
+				{ number: 9000, protocol: 'udp' }
+			],
+			ports: [
+				{ number: 8080, protocol: 'tcp' },
+				{ number: 9000, protocol: 'udp' }
+			],
+			address: '192.168.2.241',
+			pending: false,
+			stale: false
+		}
+	},
 	{
 		...sandbox('ada', 'scratch', 'dev', 'small', false, { state: 'sleeping' }, 20),
 		deleteAt: '2026-11-24T18:40:00Z'
 	},
 	{
 		...sandbox('bob', 'main', 'dev', 'small', true, { state: 'starting' }, 1),
-		staleSetup: true
+		staleSetup: true,
+		reach: {
+			requested: [{ number: 3000, protocol: 'tcp' }],
+			ports: [{ number: 3000, protocol: 'tcp' }],
+			address: null,
+			pending: true,
+			stale: false
+		}
 	},
 	sandbox(
 		'grace-hopper',
@@ -212,15 +235,27 @@ const id = 'sbx-4f2a9c1e7b3d';
 const at = (minutes: number) => new Date(Date.UTC(2026, 10, 22, 10, minutes, 12)).toISOString();
 
 const failing: SandboxDetails = {
-	sandbox: sandbox(
-		'grace-hopper',
-		'compiler',
-		'dev',
-		'small',
-		true,
-		{ state: 'failed', detail: 'Pod is not ready' },
-		10
-	),
+	sandbox: {
+		...sandbox(
+			'grace-hopper',
+			'compiler',
+			'dev',
+			'small',
+			true,
+			{ state: 'failed', detail: 'Pod is not ready' },
+			10
+		),
+		reach: {
+			requested: [
+				{ number: 8080, protocol: 'tcp' },
+				{ number: 9000, protocol: 'udp' }
+			],
+			ports: [{ number: 8080, protocol: 'tcp' }],
+			address: '192.168.2.241',
+			pending: false,
+			stale: false
+		}
+	},
 	facts: [
 		fact('Namespace', 'corral-sandboxes'),
 		fact('Sandbox', id),
@@ -410,6 +445,18 @@ inEveryView((look) => {
 		await look(page, 'settings-limits');
 	});
 
+	test('settings, reach', async ({ page }) => {
+		await answer(page, '/api/admin/settings/reach', {
+			enabled: { value: true, source: 'database' },
+			maxPerMember: { value: 2, source: 'config' },
+			ports: { value: ['8080/tcp', '53/udp'], source: 'database' }
+		} satisfies ReachSettings);
+		await page.goto('/admin/settings/reach');
+		await expect(page.getByLabel('Sandboxes with reach per member')).toBeDisabled();
+		await expect(page.getByLabel('Allowed ports')).toHaveValue('8080/tcp 53/udp');
+		await look(page, 'settings-reach');
+	});
+
 	test('settings, registries', async ({ page }) => {
 		await answer(page, '/api/admin/settings/registries', registries);
 		await page.goto('/admin/settings/registries');
@@ -444,6 +491,18 @@ inEveryView((look) => {
 		const detail = page.getByText('the image could not be pulled');
 		await expect(detail).toBeVisible();
 		expect(await detail.evaluate((text) => text.scrollWidth <= text.clientWidth)).toBe(true);
+		const row = (fullName: string) =>
+			page
+				.getByRole('row')
+				.filter({ has: page.getByRole('link', { name: `${fullName} details` }) });
+		const reach = (fullName: string, ports: string | RegExp) =>
+			row(fullName).getByTitle(ports).filter({ visible: true });
+		await expect(
+			page.getByRole('columnheader', { name: 'Reach', includeHidden: true })
+		).toBeAttached();
+		await expect(reach('main.ada', '8080/tcp, 9000/udp')).toHaveText('192.168.2.241');
+		await expect(reach('main.bob', '3000/tcp')).toHaveText(/pending$/);
+		await expect(reach('scratch.ada', /\/(tcp|udp)/)).toHaveCount(0);
 		await look(page, 'admin-sandboxes');
 
 		const actions = page.getByRole('button', { name: 'Actions for main.ada' });
@@ -473,6 +532,22 @@ inEveryView((look) => {
 		await page.getByRole('link', { name: 'compiler.grace-hopper details' }).click();
 		await expect(page).toHaveURL('/admin/sandboxes/grace-hopper/compiler');
 		await page.getByText('OOMKilling').waitFor();
+		await expect(page.locator('header').filter({ hasText: 'SSH username' })).toHaveText(
+			/^\s*compiler\s*Failed\s*Default\s*GH\s*grace-hopper\s*SSH username\s*compiler\.grace-hopper\s*Local build · Small · Created/
+		);
+		const reach = page
+			.locator('[data-slot="card"]')
+			.filter({ has: page.getByRole('heading', { level: 2, name: 'Reach' }) });
+		await expect(reach.getByRole('figure')).toContainText('192.168.2.241');
+		await expect(reach.getByRole('list', { name: 'Ports' }).getByRole('listitem')).toHaveText([
+			'8080/tcp'
+		]);
+		await expect(reach.getByRole('button')).toHaveCount(1);
+		await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+			'Reach',
+			'What it runs on',
+			'Recent events'
+		]);
 		await look(page, 'admin-sandbox');
 	});
 
@@ -569,9 +644,9 @@ function sandbox(
 		ssh: { username: `${name}.${owner}`, host: 'corral.example.com', port: 2222 },
 		createdAt: days(age),
 		staleSetup: false,
-		idle,
 		deleteAt: null,
 		repository: null,
+		reach: null,
 		...status
 	};
 }

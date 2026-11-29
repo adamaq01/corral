@@ -9,18 +9,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use corral_core::Error;
 use corral_core::app::{
-    Arrival, Catalog, Choice, Entrance, FailureWindow, Lobby, Made, Network, Offer, SshAccess,
+    AllowedPorts, Arrival, Catalog, Choice, Entrance, FailureWindow, Lobby, Made, Network, Offer,
+    SshAccess,
 };
-use corral_core::domain::{Repository, Sandbox, SandboxId, SshUsername, Target};
-use corral_core::ports::ActivitySignals;
+use corral_core::domain::{
+    Port, ReachRequest, Repository, Sandbox, SandboxId, SshUsername, Target,
+};
+use corral_core::{Error, Result};
 
 use crate::api::{
     self, ARRIVE, AUTHENTICATE, Arrive, Arrived, Authenticate, Authenticated, CHECK_IMAGE,
     CLIENT_STATE, CREATE, CheckImage, ClientState, Create, Created, Enter, Entered, EntryKind,
-    ImageChecked, ImageChoice, LOBBY, MadeEntry, NamedImages, OfferedEntry, RepositorySpec,
-    SizeChoice, WORKED, Worked,
+    ImageChecked, ImageChoice, LOBBY, MadeEntry, NamedImages, OfferedEntry, ReachOffer, ReachSpec,
+    RepositorySpec, SizeChoice,
 };
 use crate::{GateConfig, GateSecret};
 
@@ -30,7 +32,6 @@ const LOCKOUT_WINDOW: Duration = Duration::from_mins(5);
 struct Gatekeeper {
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
-    activity: Arc<dyn ActivitySignals>,
     settings: GateConfig,
     failures: FailureWindow<Network>,
 }
@@ -39,21 +40,18 @@ struct Gatekeeper {
 pub fn router(
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
-    activity: Arc<dyn ActivitySignals>,
     settings: GateConfig,
     secret: GateSecret,
 ) -> Router {
     let gatekeeper = Gatekeeper {
         access,
         lobby,
-        activity,
         settings,
         failures: FailureWindow::new(MAX_FAILED_CONNECTIONS, LOCKOUT_WINDOW),
     };
     Router::new()
         .route(AUTHENTICATE, post(authenticate))
         .route(ARRIVE, post(arrive))
-        .route(WORKED, post(worked))
         .route(CLIENT_STATE, post(client_state))
         .route(LOBBY, post(enter))
         .route(CHECK_IMAGE, post(check_image))
@@ -169,18 +167,6 @@ async fn arrive(
     }
 }
 
-async fn worked(
-    State(gatekeeper): State<Arc<Gatekeeper>>,
-    request: Result<Json<Worked>, JsonRejection>,
-) -> StatusCode {
-    let Ok(Json(Worked { sandboxes })) = request else {
-        return StatusCode::BAD_REQUEST;
-    };
-    let sandboxes: Vec<SandboxId> = sandboxes.into_iter().map(SandboxId).collect();
-    gatekeeper.activity.worked(&sandboxes);
-    StatusCode::NO_CONTENT
-}
-
 async fn client_state(
     State(gatekeeper): State<Arc<Gatekeeper>>,
     request: Result<Json<ClientState>, JsonRejection>,
@@ -255,11 +241,16 @@ async fn create(
         Ok(repository) => repository,
         Err(error) => return refused(&error),
     };
+    let reach = match spec.reach.map(|reach| requested(&reach)).transpose() {
+        Ok(reach) => reach,
+        Err(error) => return refused(&error),
+    };
     let choice = Choice {
         image: spec.image,
         size: spec.size,
         setup: spec.setup,
         repository,
+        reach,
     };
     // As in arrive: the sandbox is made whole even when the gate stops waiting.
     let lobby = gatekeeper.lobby.clone();
@@ -273,6 +264,15 @@ async fn create(
         .into_response(),
         Err(error) => refused(&error),
     }
+}
+
+fn requested(reach: &ReachSpec) -> Result<ReachRequest> {
+    let ports = reach.ports.iter().map(|port| Port::parse(port));
+    ReachRequest::new(ports.collect::<Result<_>>()?)
+}
+
+fn written(ports: &[Port]) -> Vec<String> {
+    ports.iter().map(ToString::to_string).collect()
 }
 
 fn refused(error: &Error) -> Response {
@@ -342,6 +342,12 @@ fn offered(catalog: &Catalog, offer: Offer) -> api::Offer {
                 }
             })
             .collect(),
+        reach: offer.reach.enabled.then(|| ReachOffer {
+            ports: match &offer.reach.ports {
+                AllowedPorts::Any => None,
+                AllowedPorts::Only(ports) => Some(written(ports)),
+            },
+        }),
     }
 }
 
@@ -371,6 +377,9 @@ fn made_of(made: Made) -> api::Made {
         repository: sandbox.repository.map(|repository| RepositorySpec {
             url: repository.url().to_owned(),
             branch: repository.branch().map(str::to_owned),
+        }),
+        reach: sandbox.reach.map(|reach| ReachSpec {
+            ports: written(reach.ports()),
         }),
     }
 }

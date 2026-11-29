@@ -31,9 +31,9 @@ The T2 recipes, one per CI job:
 
 T3 adds `nightly-vault` (the secret store against HashiCorp Vault), `nightly-web` (the other two
 views of each page, dark at desktop and light at phone width), `nightly-compose` (the whole compose
-e2e: Herdr, the installer on a terminal, the `corral` command inside a sandbox, a slow wake, idle
-sleep and keep-awake), `nightly-kind` (the chart's upgrade, uninstall and reinstall) and
-`nightly-opkssh` (opkssh logins with VoidAuth as the issuer).
+e2e: Herdr, the installer on a terminal, the `corral` command inside a sandbox, a gate restart that
+leaves every sandbox as it was, and a slow wake), `nightly-kind` (the chart's upgrade, uninstall
+and reinstall) and `nightly-opkssh` (opkssh logins with VoidAuth as the issuer).
 
 `tests/affected.sh jobs` prints the T2 jobs the changes reach; the table at its top maps paths to
 jobs. Markdown and `docs/` reach none, `crates/` and `Cargo.lock` reach every job downstream.

@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const AUTHENTICATE: &str = "/gate/authenticate";
 pub(crate) const ARRIVE: &str = "/gate/arrive";
-pub(crate) const WORKED: &str = "/gate/worked";
 pub(crate) const CLIENT_STATE: &str = "/gate/client-state";
 pub(crate) const LOBBY: &str = "/gate/lobby";
 pub(crate) const CHECK_IMAGE: &str = "/gate/check-image";
@@ -66,13 +65,6 @@ pub enum Arrived {
     Refused { reason: String },
 }
 
-/// Sandboxes a person or a client worked in through the gate since its last report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Worked {
-    pub sandboxes: Vec<String>,
-}
-
 /// What a client adapter keeps for a sandbox, in place of what it kept before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +108,16 @@ pub struct Offer {
     pub default_image: String,
     pub default_size: String,
     pub entries: Vec<OfferedEntry>,
+    /// Absent when this Corral offers no reach.
+    pub reach: Option<ReachOffer>,
+}
+
+/// The reach a new sandbox may ask for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReachOffer {
+    /// The only ports it may ask for, as `8080/tcp`; absent when it may ask for any.
+    pub ports: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +213,7 @@ pub struct Create {
 
 /// How a new sandbox is made, as `corral-new` reads it. Without an image or a size, the owner's
 /// default; without `setup`, the entries that apply to new sandboxes; without `repository`,
-/// nothing is cloned.
+/// nothing is cloned; without `reach`, the home network does not reach it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Spec {
@@ -221,6 +223,14 @@ pub struct Spec {
     /// Entries by id, or by the variable or file they set.
     pub setup: Option<Vec<String>>,
     pub repository: Option<RepositorySpec>,
+    pub reach: Option<ReachSpec>,
+}
+
+/// The ports to reach the sandbox on from the home network, each as `8080/tcp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReachSpec {
+    pub ports: Vec<String>,
 }
 
 /// A git repository the sandbox's first start clones, and the branch to check out, else its
@@ -250,6 +260,7 @@ pub struct Made {
     pub size: String,
     pub setup: Vec<MadeEntry>,
     pub repository: Option<RepositorySpec>,
+    pub reach: Option<ReachSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

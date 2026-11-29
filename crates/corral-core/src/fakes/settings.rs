@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use super::lock;
 use crate::Result;
 use crate::app::{
-    Allowance, CatalogChange, ImageOption, LimitsChange, Registry, SizePreset, Source,
+    Allowance, CatalogChange, ImageOption, LimitsChange, ReachChange, Registry, SizePreset, Source,
 };
 use crate::domain::UserId;
 use crate::ports::SettingsRepo;
@@ -15,6 +15,7 @@ use crate::ports::SettingsRepo;
 pub struct MemorySettingsRepo {
     catalog: Mutex<Option<CatalogChange>>,
     limits: Mutex<LimitsChange>,
+    reach: Mutex<Option<ReachChange>>,
     registries: Mutex<Vec<Registry>>,
     allowances: Mutex<BTreeMap<UserId, Allowance>>,
 }
@@ -70,6 +71,15 @@ impl SettingsRepo for MemorySettingsRepo {
 
     async fn set_limits(&self, limits: &LimitsChange) -> Result<()> {
         *lock(&self.limits) = *limits;
+        Ok(())
+    }
+
+    async fn reach(&self) -> Result<Option<ReachChange>> {
+        Ok(lock(&self.reach).clone())
+    }
+
+    async fn set_reach(&self, reach: &ReachChange) -> Result<()> {
+        *lock(&self.reach) = Some(reach.clone());
         Ok(())
     }
 

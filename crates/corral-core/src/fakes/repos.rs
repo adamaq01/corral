@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -8,10 +7,10 @@ use uuid::Uuid;
 
 use super::lock;
 use crate::domain::{
-    Handle, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey, TokenHash,
-    User, UserId,
+    Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
+    TokenHash, User, UserId,
 };
-use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
+use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo, past_reach_allowance};
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -250,9 +249,11 @@ impl SandboxRepo for MemorySandboxRepo {
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
+        reach: Option<&ReachRequest>,
     ) -> Result<()> {
         if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
             sandbox.started_at = Some(at);
+            sandbox.reach_applied = reach.cloned();
             lock(&self.tokens).insert(id.clone(), token.clone());
         }
         Ok(())
@@ -299,21 +300,33 @@ impl SandboxRepo for MemorySandboxRepo {
         ))
     }
 
-    async fn set_idle_timeout(&self, id: &SandboxId, timeout: Option<Duration>) -> Result<()> {
-        if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
-            sandbox.idle_timeout = timeout;
-        }
-        Ok(())
-    }
-
-    async fn set_keep_awake_until(
+    async fn set_reach(
         &self,
         id: &SandboxId,
-        until: Option<DateTime<Utc>>,
+        reach: Option<&ReachRequest>,
+        at: DateTime<Utc>,
+        max_per_member: Option<usize>,
     ) -> Result<()> {
-        if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
-            sandbox.keep_awake_until = until;
+        let mut sandboxes = lock(&self.sandboxes);
+        let Some(index) = sandboxes.iter().position(|s| s.id == *id) else {
+            return Ok(());
+        };
+        let holds_reach = |s: &Sandbox| s.reach.is_some() || s.reach_applied.is_some();
+        if let (Some(_), Some(max)) = (reach, max_per_member)
+            && !holds_reach(&sandboxes[index])
+        {
+            let owner = sandboxes[index].owner;
+            let with_reach = sandboxes
+                .iter()
+                .filter(|s| s.owner == owner && holds_reach(s))
+                .count();
+            if with_reach >= max {
+                return Err(past_reach_allowance(max));
+            }
         }
+        let sandbox = &mut sandboxes[index];
+        sandbox.reach = reach.cloned();
+        sandbox.reach_changed_at = Some(at);
         Ok(())
     }
 

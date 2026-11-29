@@ -3,10 +3,10 @@ use std::num::NonZeroU64;
 use async_trait::async_trait;
 use chrono::Utc;
 use corral_core::app::{
-    Allowance, CatalogChange, CatalogDefaults, ImageOption, LimitsChange, NamedImages, Registry,
-    SizePreset, Source,
+    Allowance, AllowedPorts, CatalogChange, CatalogDefaults, ImageOption, LimitsChange,
+    NamedImages, ReachChange, Registry, SizePreset, Source,
 };
-use corral_core::domain::{Allocation, ImageKey, Resources, SizeKey, UserId};
+use corral_core::domain::{Allocation, ImageKey, Port, Resources, SizeKey, UserId};
 use corral_core::ports::SettingsRepo;
 use corral_core::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -60,6 +60,20 @@ struct NamedDoc {
 struct LimitsDoc {
     max_sandboxes_per_member: Option<u64>,
     max_running: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReachDoc {
+    enabled: Option<bool>,
+    max_per_member: Option<u64>,
+    ports: Option<PortsDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PortsDoc {
+    Any,
+    Only(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,6 +215,48 @@ impl TryFrom<LimitsDoc> for LimitsChange {
     }
 }
 
+impl From<&ReachChange> for ReachDoc {
+    fn from(reach: &ReachChange) -> Self {
+        Self {
+            enabled: reach.enabled,
+            max_per_member: reach
+                .max_per_member
+                .map(|count| u64::try_from(count).unwrap_or(u64::MAX)),
+            ports: reach.ports.as_ref().map(|ports| match ports {
+                AllowedPorts::Any => PortsDoc::Any,
+                AllowedPorts::Only(ports) => {
+                    PortsDoc::Only(ports.iter().map(ToString::to_string).collect())
+                }
+            }),
+        }
+    }
+}
+
+impl TryFrom<ReachDoc> for ReachChange {
+    type Error = Error;
+
+    fn try_from(doc: ReachDoc) -> Result<Self> {
+        let ports = match doc.ports {
+            None => None,
+            Some(PortsDoc::Any) => Some(AllowedPorts::Any),
+            Some(PortsDoc::Only(ports)) => Some(AllowedPorts::Only(
+                ports
+                    .iter()
+                    .map(|port| parsed("reach", Port::parse(port)))
+                    .collect::<Result<_>>()?,
+            )),
+        };
+        Ok(Self {
+            enabled: doc.enabled,
+            max_per_member: doc
+                .max_per_member
+                .map(|count| parsed("reach", usize::try_from(count)))
+                .transpose()?,
+            ports,
+        })
+    }
+}
+
 impl From<&Registry> for RegistryDoc {
     fn from(row: &Registry) -> Self {
         Self {
@@ -277,6 +333,17 @@ impl SettingsRepo for Store {
 
     async fn set_limits(&self, limits: &LimitsChange) -> Result<()> {
         set_document(&self.pool, "limits", &LimitsDoc::from(limits)).await
+    }
+
+    async fn reach(&self) -> Result<Option<ReachChange>> {
+        document::<ReachDoc>(&self.pool, "reach")
+            .await?
+            .map(ReachChange::try_from)
+            .transpose()
+    }
+
+    async fn set_reach(&self, reach: &ReachChange) -> Result<()> {
+        set_document(&self.pool, "reach", &ReachDoc::from(reach)).await
     }
 
     async fn registries(&self) -> Result<Vec<Registry>> {

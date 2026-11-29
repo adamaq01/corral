@@ -4,19 +4,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use corral_activity::{ActivityLock, Busy, Settings, Signals, Sweepable};
 use corral_core::domain::{
-    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Resources, SandboxId, SandboxName,
-    SandboxStatus, UserId, VariableName,
+    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Port, ReachRequest, Reached,
+    Resources, SandboxId, SandboxName, SandboxStatus, UserId, VariableName,
 };
 use corral_core::ports::labels::SANDBOX_ID;
 use corral_core::ports::{
-    ActivitySignals, Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine,
-    SandboxSpec, SandboxStreams, Usage, VariableMap,
+    Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec,
+    SandboxStreams, VariableMap,
 };
 use corral_core::{Error, Result};
-use corral_engine_agent_sandbox::{AgentSandboxConfig, AgentSandboxEngine, PodStreams};
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret};
+use corral_engine_agent_sandbox::{
+    AgentSandboxConfig, AgentSandboxEngine, PodStreams, ReachConfig,
+};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::{
     ApiResource, AttachParams, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch,
     PatchParams,
@@ -30,13 +32,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Barrier, Mutex};
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tokio_util::sync::CancellationToken;
 
 const READY_WITHIN: Duration = Duration::from_secs(180);
 const GONE_WITHIN: Duration = Duration::from_secs(120);
-const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
-const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(10);
-const ASLEEP_WITHIN: Duration = Duration::from_secs(120);
 
 struct Fixed(usize);
 
@@ -47,7 +45,7 @@ impl RunningLimit for Fixed {
     }
 }
 
-// The tests share one namespace, and capacity checks and the idle reaper span all of it.
+// The tests share one namespace, and capacity checks span all of it.
 static NAMESPACE: Mutex<()> = Mutex::const_new(());
 
 struct Cluster {
@@ -58,6 +56,8 @@ struct Cluster {
     pods: Api<Pod>,
     secrets: Api<Secret>,
     claims: Api<PersistentVolumeClaim>,
+    services: Api<Service>,
+    endpoints: Api<EndpointSlice>,
 }
 
 impl Cluster {
@@ -80,6 +80,7 @@ impl Cluster {
             storage_class: None,
             overlay_image: checkout_image("CORRAL_OVERLAY_IMAGE"),
             image_pull_secrets: Vec::new(),
+            reach: ReachConfig::default(),
         };
         let sandbox = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("agents.x-k8s.io", "v1beta1", "Sandbox"),
@@ -95,7 +96,9 @@ impl Cluster {
             sandboxes: Api::namespaced_with(client.clone(), &namespace, &sandbox),
             pods: Api::namespaced(client.clone(), &namespace),
             secrets: Api::namespaced(client.clone(), &namespace),
-            claims: Api::namespaced(client, &namespace),
+            claims: Api::namespaced(client.clone(), &namespace),
+            services: Api::namespaced(client.clone(), &namespace),
+            endpoints: Api::namespaced(client, &namespace),
             namespace,
         })
     }
@@ -626,6 +629,106 @@ async fn outdated(cluster: Arc<Cluster>, id: SandboxId) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reach_makes_a_service_whose_address_is_pending_without_a_pool() {
+    let _namespace = NAMESPACE.lock().await;
+    let Some(cluster) = Cluster::connect(1).await else {
+        return;
+    };
+    let cluster = Arc::new(cluster);
+    let id = cluster.create("reached").await;
+    let scenario = tokio::spawn(reach(cluster.clone(), id.clone())).await;
+    cluster.engine.delete(&id).await.unwrap();
+    if let Err(failure) = scenario {
+        std::panic::resume_unwind(failure.into_panic());
+    }
+    let service = format!("{}-reach", id.0);
+    wait_until(
+        "the reached sandbox and its Service removed",
+        GONE_WITHIN,
+        || async {
+            cluster.sandboxes.get_opt(&id.0).await.unwrap().is_none()
+                && cluster.services.get_opt(&service).await.unwrap().is_none()
+        },
+    )
+    .await;
+}
+
+// The kind harness has no load balancer, so the address stays pending.
+async fn reach(cluster: Arc<Cluster>, id: SandboxId) {
+    let service = format!("{}-reach", id.0);
+    let ports = vec![
+        Port::parse("8080/tcp").unwrap(),
+        Port::parse("8080/udp").unwrap(),
+    ];
+    let reaching = SandboxSpec {
+        reach: Some(ReachRequest::new(ports.clone()).unwrap()),
+        ..spec("reached")
+    };
+    let pending = Some(Reached {
+        address: None,
+        ports,
+    });
+    assert_eq!(cluster.engine.reach(&id).await.unwrap(), None);
+
+    let started = cluster
+        .engine
+        .start(&id, Some(&reaching), boot(&[]), READY_WITHIN)
+        .await
+        .unwrap();
+    assert_eq!(started.readiness, Readiness::Ready);
+    assert_eq!(cluster.engine.reach(&id).await.unwrap(), pending);
+    let made = cluster.services.get(&service).await.unwrap();
+    assert_eq!(
+        made.spec.and_then(|spec| spec.type_).as_deref(),
+        Some("LoadBalancer")
+    );
+    let sandbox = cluster.sandboxes.get(&id.0).await.unwrap();
+    let owner = made.metadata.owner_references.unwrap_or_default();
+    assert_eq!(
+        owner
+            .iter()
+            .map(|owner| (owner.kind.as_str(), owner.uid.as_str()))
+            .collect::<Vec<_>>(),
+        [("Sandbox", sandbox.metadata.uid.as_deref().unwrap())],
+        "the Service goes with its Sandbox"
+    );
+    let selected = ListParams::default().labels(&format!("kubernetes.io/service-name={service}"));
+    wait_until(
+        "the Service to select the sandbox's pod",
+        READY_WITHIN,
+        || async {
+            let slices = cluster.endpoints.list(&selected).await.unwrap();
+            slices
+                .items
+                .iter()
+                .flat_map(|slice| slice.endpoints.iter().flatten())
+                .filter_map(|endpoint| endpoint.target_ref.as_ref()?.name.as_deref())
+                .any(|pod| pod == id.0)
+        },
+    )
+    .await;
+
+    cluster.engine.stop(&id).await.unwrap();
+    assert_eq!(
+        cluster.engine.reach(&id).await.unwrap(),
+        pending,
+        "asleep, a sandbox keeps its Service"
+    );
+
+    let started = cluster
+        .engine
+        .start(&id, Some(&spec("reached")), boot(&[]), READY_WITHIN)
+        .await
+        .unwrap();
+    assert_eq!(started.readiness, Readiness::Ready);
+    assert_eq!(cluster.engine.reach(&id).await.unwrap(), None);
+    assert!(
+        cluster.services.get_opt(&service).await.unwrap().is_none(),
+        "a start without reach removes the Service"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn inspection_shows_what_runs_a_sandbox() {
     let _namespace = NAMESPACE.lock().await;
     let Some(cluster) = Cluster::connect(1).await else {
@@ -723,97 +826,6 @@ fn fact<'a>(inspection: &'a Inspection, label: &str) -> Option<&'a str> {
         .and_then(|fact| fact.value.as_deref())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn idle_sandboxes_sleep_and_ones_at_work_stay_awake() {
-    let _namespace = NAMESPACE.lock().await;
-    let Some(cluster) = Cluster::connect(3).await else {
-        return;
-    };
-    let cluster = Arc::new(cluster);
-    let mut ids = Vec::new();
-    for name in ["worked", "busy", "idle"] {
-        ids.push(cluster.create(name).await);
-    }
-    let scenario = tokio::spawn(idle_lifecycle(cluster.clone(), ids.clone())).await;
-    for id in &ids {
-        cluster.engine.delete(id).await.unwrap();
-    }
-    if let Err(failure) = scenario {
-        std::panic::resume_unwind(failure.into_panic());
-    }
-}
-
-/// Signals as the gate and each sandbox's reporter send them: work through the front door for
-/// one, a busy report for another, idle reports for the last.
-async fn idle_lifecycle(cluster: Arc<Cluster>, ids: Vec<SandboxId>) {
-    let [worked, busy, idle] = <[SandboxId; 3]>::try_from(ids).unwrap();
-    for id in [&worked, &busy, &idle] {
-        cluster.wake(id, &[]).await;
-    }
-    let settings = Settings {
-        limits: corral_core::domain::IdleLimits {
-            default_timeout: IDLE_TIMEOUT,
-            max_timeout: IDLE_TIMEOUT,
-            max_keep_awake: IDLE_TIMEOUT,
-        },
-        check_every: LIFECYCLE_INTERVAL,
-        report_every: LIFECYCLE_INTERVAL,
-    };
-    let lock: ActivityLock = cluster.engine.activity().clone();
-    let busy_above = Busy {
-        cpu_percent: 5.0,
-        network_bytes_per_sec: 4096,
-    };
-    let signals = Signals::new(lock, busy_above, LIFECYCLE_INTERVAL);
-    let shutdown = CancellationToken::new();
-    let feeding = {
-        let (worked, busy, idle) = (worked.clone(), busy.clone(), idle.clone());
-        shutdown.clone().run_until_cancelled_owned(async move {
-            loop {
-                let usage = |cpu_secs| Usage {
-                    interval: LIFECYCLE_INTERVAL,
-                    cpu: Duration::from_secs(cpu_secs),
-                    network_bytes: 0,
-                };
-                signals.worked(std::slice::from_ref(&worked));
-                for id in [&worked, &idle] {
-                    signals.measured(id, usage(0));
-                }
-                signals.measured(&busy, usage(5));
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        })
-    };
-    let feeding = tokio::spawn(feeding);
-    let lifecycle = corral_activity::spawn(
-        cluster.engine.clone(),
-        Arc::new(corral_core::fakes::MemorySandboxRepo::default()),
-        settings,
-        shutdown.clone(),
-    );
-    let started = tokio::time::Instant::now();
-    let at_work = [&worked, &busy];
-    wait_until("the idle sandbox to sleep", ASLEEP_WITHIN, || async {
-        for id in at_work {
-            assert_eq!(cluster.state(id).await, SandboxStatus::Running, "{}", id.0);
-        }
-        cluster.state(&idle).await == SandboxStatus::Sleeping
-    })
-    .await;
-    eprintln!("idle sandbox asleep after {:?}", started.elapsed());
-    tokio::time::sleep(2 * LIFECYCLE_INTERVAL).await;
-    for id in at_work {
-        assert_eq!(cluster.state(id).await, SandboxStatus::Running, "{}", id.0);
-    }
-
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), lifecycle)
-        .await
-        .expect("the lifecycle stops on shutdown")
-        .unwrap();
-    feeding.await.unwrap();
-}
-
 async fn wait_until<F, Fut>(what: &str, within: Duration, mut done: F)
 where
     F: FnMut() -> Fut,
@@ -851,6 +863,7 @@ fn spec(name: &str) -> SandboxSpec {
             memory_bytes: Allocation::new(128 << 20, 1 << 30).unwrap(),
             home_bytes: NonZeroU64::new(1 << 30).unwrap(),
         },
+        reach: None,
     }
 }
 

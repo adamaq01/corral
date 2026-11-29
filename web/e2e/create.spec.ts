@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import type { CreateSandbox, SetupEntry } from '../src/lib/api/generated/index.js';
+import type { CreateSandbox, ReachOffer, SetupEntry } from '../src/lib/api/generated/index.js';
 import { expect, test } from './fixtures';
 
 test.use({ role: 'member' });
@@ -27,10 +27,21 @@ function entry(id: string, target: string, extra: Partial<SetupEntry> = {}): Set
 	};
 }
 
-/** Opens the New sandbox dialog over `entries`, keeping each body sent and sending nothing on. */
-async function openDialog(page: Page, entries: SetupEntry[]) {
+/**
+ * Opens the New sandbox dialog over `entries` with Corral offering `reach`, keeping each body sent
+ * and sending nothing on.
+ */
+async function openDialog(
+	page: Page,
+	entries: SetupEntry[],
+	reach: ReachOffer = { offered: false, ports: 'any' }
+) {
 	const sent: CreateSandbox[] = [];
 	await page.route('**/api/setup', (route) => route.fulfill({ json: entries }));
+	await page.route('**/api/catalog', async (route) => {
+		const response = await route.fetch();
+		await route.fulfill({ response, json: { ...(await response.json()), reach } });
+	});
 	await page.route('**/api/sandboxes', (route) => {
 		if (route.request().method() === 'GET') {
 			return route.fulfill({ json: [] });
@@ -216,4 +227,78 @@ test('an offered entry stays available until the member checks their own in its 
 	await expect(sharedToken).toBeEnabled();
 	await expect(sharedToken).toBeChecked();
 	await expect(note).toHaveCount(0);
+});
+
+test('the Reach section shows only where Corral offers reach', async ({ page }) => {
+	const { dialog } = await openDialog(page, []);
+	await expect(dialog.getByRole('group', { name: 'Repository' })).toBeVisible();
+	await expect(dialog.getByRole('group', { name: 'Reach' })).toHaveCount(0);
+	await expect(dialog.getByRole('switch')).toHaveCount(0);
+});
+
+test('a reach on any port is typed to the rule and sent with the creation', async ({ page }) => {
+	const { dialog, sent, create } = await openDialog(page, [], { offered: true, ports: 'any' });
+	const reach = dialog.getByRole('group', { name: 'Reach' });
+	const ask = reach.getByRole('switch', { name: 'Give it an address on the home network' });
+	const rule = 'Up to 16 ports, each as number/tcp or number/udp, not 22.';
+	await expect(ask).not.toBeChecked();
+	await expect(reach.getByLabel('Ports')).toHaveCount(0);
+	await dialog.getByLabel('Name').fill('web');
+
+	await ask.click();
+	const ports = reach.getByLabel('Ports');
+	await expect(ports).toHaveAttribute('placeholder', '8080/tcp 9000/udp');
+	await expect(reach.getByText(rule)).toBeVisible();
+	await expect(dialog.getByRole('alert')).toHaveCount(0);
+	await expect(create).toBeDisabled();
+	for (const bad of ['8080', '22/tcp', '8080/sctp', '70000/udp']) {
+		await ports.fill(bad);
+		await expect(dialog.getByRole('alert')).toHaveText(rule);
+		await expect(ports).toHaveAttribute('aria-invalid', 'true');
+		await expect(create).toBeDisabled();
+	}
+	await ports.fill(Array.from({ length: 17 }, (_, n) => `${8001 + n}/tcp`).join(' '));
+	await expect(dialog.getByRole('alert')).toHaveText(rule);
+
+	await ports.fill('8080/tcp, 9000/udp 8080/tcp');
+	await expect(dialog.getByRole('alert')).toHaveCount(0);
+	await create.click();
+	await expect.poll(() => sent).toHaveLength(1);
+	expect(sent[0]).toMatchObject({
+		name: 'web',
+		reach: {
+			ports: [
+				{ number: 8080, protocol: 'tcp' },
+				{ number: 9000, protocol: 'udp' }
+			]
+		}
+	});
+
+	await ask.click();
+	await create.click();
+	await expect.poll(() => sent).toHaveLength(2);
+	expect(sent[1].reach).toBeUndefined();
+});
+
+test('where the admin allows only some ports, the member checks them off', async ({ page }) => {
+	const { dialog, sent, create } = await openDialog(page, [], {
+		offered: true,
+		ports: [
+			{ number: 8080, protocol: 'tcp' },
+			{ number: 53, protocol: 'udp' }
+		]
+	});
+	const reach = dialog.getByRole('group', { name: 'Reach' });
+	await dialog.getByLabel('Name').fill('dns');
+	await reach.getByRole('switch', { name: 'Give it an address on the home network' }).click();
+	const allowed = reach.getByRole('list', { name: 'Ports' });
+	await expect(allowed.getByRole('checkbox')).toHaveCount(2);
+	await expect(allowed.getByRole('checkbox', { name: '8080/tcp' })).not.toBeChecked();
+	await expect(reach.getByRole('textbox')).toHaveCount(0);
+	await expect(create).toBeDisabled();
+
+	await allowed.getByRole('checkbox', { name: '53/udp' }).click();
+	await create.click();
+	await expect.poll(() => sent).toHaveLength(1);
+	expect(sent[0].reach).toEqual({ ports: [{ number: 53, protocol: 'udp' }] });
 });

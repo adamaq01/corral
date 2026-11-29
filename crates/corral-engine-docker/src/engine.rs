@@ -9,13 +9,13 @@ use bollard::query_parameters::{
     RemoveVolumeOptions, RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{Docker, body_full};
-use corral_activity::ActivityLock;
-use corral_core::domain::{SandboxId, SandboxStatus};
+use corral_core::domain::{Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RegistryLogins, RunningLimit, SandboxEngine, SandboxSpec, Started,
 };
 use corral_core::{Error, Result};
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
 use crate::container;
@@ -30,14 +30,17 @@ const MARKED_READY: [&str; 4] = ["/opt/corral/bin/busybox", "test", "-e", "/run/
 const IMAGE_MOUNTS: (u32, u32) = (1, 48);
 
 pub struct DockerEngine {
-    pub(crate) docker: Docker,
+    docker: Docker,
     config: DockerConfig,
     /// The image ID of the overlay, pinned when the engine connected.
     overlay: String,
     /// The credentials pulls use, for the registries that need them.
     logins: Arc<dyn RegistryLogins>,
     running: Arc<dyn RunningLimit>,
-    pub(crate) activity: ActivityLock,
+    /// Held by a start from its capacity check until its container started, and by a create from
+    /// its check of the ports it publishes until its container holds them, so concurrent starts
+    /// cannot pass the running limit together, nor two sandboxes take one port.
+    wakes: Mutex<()>,
 }
 
 impl DockerEngine {
@@ -88,11 +91,11 @@ impl DockerEngine {
             overlay,
             logins,
             running,
-            activity: ActivityLock::default(),
+            wakes: Mutex::default(),
         })
     }
 
-    pub(crate) async fn running_ids(&self) -> Result<Vec<SandboxId>> {
+    async fn running_ids(&self) -> Result<Vec<SandboxId>> {
         let filters = HashMap::from([
             ("label", vec![format!("{MANAGED_BY}={MANAGER}")]),
             ("network", vec![self.config.network.clone()]),
@@ -115,6 +118,41 @@ impl DockerEngine {
 
     async fn inspect(&self, id: &SandboxId) -> Result<Option<ContainerInspectResponse>> {
         self.inspect_named(&container::name(id)).await
+    }
+
+    /// Refuses a port of the definition's reach that another sandbox's container publishes,
+    /// asleep or not, since the host has each port once.
+    async fn refuse_taken(&self, id: &SandboxId, definition: &container::Definition) -> Result<()> {
+        let Some(reach) = &definition.reach else {
+            return Ok(());
+        };
+        let filters = HashMap::from([("label", vec![format!("{MANAGED_BY}={MANAGER}")])]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|err| Error::internal("list sandboxes", err))?;
+        for summary in containers {
+            let labels = summary.labels.unwrap_or_default();
+            let Some(other) = summary.id.filter(|_| labels.get(SANDBOX_ID) != Some(&id.0)) else {
+                continue;
+            };
+            let Some(other) = self.inspect_named(&other).await? else {
+                continue;
+            };
+            let held = container::published(&other);
+            if let Some(port) = reach.ports().iter().find(|port| held.contains(port)) {
+                let holder = container::sandbox_named(&labels);
+                return Err(Error::Conflict(format!(
+                    "port {port} is taken by sandbox {holder}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn inspect_named(&self, name: &str) -> Result<Option<ContainerInspectResponse>> {
@@ -153,6 +191,7 @@ impl DockerEngine {
             Some(spec) => container::Definition::new(id, spec)?,
             None => recorded,
         };
+        self.refuse_taken(id, &definition).await?;
         let registries = self.logins.registries().await?;
         let image_id = image::ensure_present(&self.docker, &definition.image, &registries).await?;
         let body = container::body(id, &definition, &self.wiring());
@@ -172,6 +211,7 @@ impl DockerEngine {
         container::Wiring {
             network: &self.config.network,
             overlay: &self.overlay,
+            host_address: self.config.host_address,
         }
     }
 
@@ -203,7 +243,7 @@ impl DockerEngine {
             .map_err(|err| Error::internal(format!("rename {from} to {to}"), err))
     }
 
-    // Runs under a wake, which holds other wakes off until the container has started.
+    // Runs under `wakes`, which holds other starts off until the container has started.
     async fn boot(
         &self,
         id: &SandboxId,
@@ -254,6 +294,18 @@ fn api_version(version: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
+/// Holds `wakes` for a start of `id`, logging how long it waited when another start held it.
+async fn waking<'a>(wakes: &'a Mutex<()>, id: &SandboxId) -> MutexGuard<'a, ()> {
+    if let Ok(held) = wakes.try_lock() {
+        return held;
+    }
+    let began = Instant::now();
+    let held = wakes.lock().await;
+    let ms = began.elapsed().as_millis();
+    info!(sandbox = %id.0, ms, "a wake waited on the running limit");
+    held
+}
+
 fn missing(id: &SandboxId) -> Error {
     Error::NotFound(format!("sandbox {}", id.0))
 }
@@ -282,6 +334,8 @@ impl SandboxEngine for DockerEngine {
             let definition = container::Definition::new(id, spec)?;
             let registries = self.logins.registries().await?;
             image::ensure_present(&self.docker, &spec.image, &registries).await?;
+            let _publishing = self.wakes.lock().await;
+            self.refuse_taken(id, &definition).await?;
             self.docker
                 .create_volume(container::volume(id, spec))
                 .await
@@ -302,12 +356,11 @@ impl SandboxEngine for DockerEngine {
         let started = async {
             let called = Instant::now();
             let (current, booted) = {
-                let waking = self.activity.wake(id).await;
+                let _waking = waking(&self.wakes, id).await;
                 let mut current = self.settled(id).await?.ok_or_else(|| missing(id))?;
                 let booted = !status::is_running(&current);
                 if booted {
                     current = Box::pin(self.boot(id, spec, current, &boot)).await?;
-                    waking.booted();
                 }
                 (current, booted)
             };
@@ -370,5 +423,46 @@ impl SandboxEngine for DockerEngine {
         inspection::observe(&self.docker, id)
             .await
             .map(inspection::describe)
+    }
+
+    async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>> {
+        Ok(self
+            .inspect(id)
+            .await?
+            .as_ref()
+            .and_then(container::reached))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use corral_core::domain::SandboxId;
+    use corral_core::fakes::Logs;
+    use tokio::sync::Mutex;
+
+    use super::waking;
+
+    #[tokio::test]
+    async fn a_wake_that_waits_for_another_is_logged_with_its_wait() {
+        let wakes = Mutex::default();
+        let logs = Logs::capture();
+        let first = waking(&wakes, &SandboxId("adam-main-1a2b3c".to_owned())).await;
+        assert!(logs.lines().is_empty(), "{:#?}", logs.lines());
+        let second = async {
+            drop(waking(&wakes, &SandboxId("eve-main-4d5e6f".to_owned())).await);
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(first);
+        };
+        tokio::join!(second, release);
+
+        let waited = logs.one("a wake waited on the running limit");
+        assert!(waited.starts_with(" INFO"), "{waited}");
+        let ms: u64 = waited.split(" ms=").nth(1).unwrap().parse().unwrap();
+        assert!(waited.contains(" sandbox=eve-main-4d5e6f "), "{waited}");
+        assert!(ms >= 50, "{waited}");
     }
 }

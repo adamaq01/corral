@@ -3,20 +3,23 @@
 	import LockIcon from '@lucide/svelte/icons/lock';
 	import VariableIcon from '@lucide/svelte/icons/variable';
 	import { untrack } from 'svelte';
-	import type { Catalog, Sandbox, SetupEntry } from '#lib/api/generated/index.js';
+	import type { Catalog, Port, Sandbox, SetupEntry } from '#lib/api/generated/index.js';
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import { bytesLabel } from '#lib/catalog.js';
 	import FormDialog from '#lib/components/form-dialog.svelte';
+	import ReachPorts from '#lib/components/reach-ports.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as NativeSelect from '#lib/components/ui/native-select/index.js';
+	import { Switch } from '#lib/components/ui/switch/index.js';
 	import {
 		BRANCH_PATTERN,
 		BRANCH_RULE,
 		REPOSITORY_PATTERN,
 		REPOSITORY_RULE,
+		chosenPorts,
 		cloneDirectory
 	} from '#lib/sandbox.js';
 	import { SHARING, chosenSetup, newSandboxSetup, replacement, where } from '#lib/setup.js';
@@ -50,6 +53,9 @@
 	let comesWith = $state(newSandboxSetup([]));
 	let url = $state('');
 	let branch = $state('');
+	let reach = $state(false);
+	let ports = $state('');
+	let checkedPorts = $state<string[]>([]);
 
 	$effect(() => {
 		if (open) {
@@ -61,6 +67,9 @@
 				comesWith = newSandboxSetup(setup);
 				url = '';
 				branch = '';
+				reach = false;
+				ports = '';
+				checkedPorts = [];
 			});
 		}
 	});
@@ -85,6 +94,13 @@
 		repositoryUrl !== '' && branchName !== '' && !BRANCH_PATTERN.test(branchName)
 	);
 
+	const reachPorts = $derived<Port[]>(
+		catalog.reach.offered && reach
+			? (chosenPorts(catalog.reach.ports, ports, checkedPorts) ?? [])
+			: []
+	);
+	const reachMissing = $derived(catalog.reach.offered && reach && reachPorts.length === 0);
+
 	async function create() {
 		const choice = named ? { imageReference: reference.trim() } : { image };
 		await onCreated(
@@ -95,7 +111,8 @@
 				setup: chosenSetup(comesWith),
 				repository: repositoryUrl
 					? { url: repositoryUrl, branch: branchName || undefined }
-					: undefined
+					: undefined,
+				reach: reachPorts.length > 0 ? { ports: reachPorts } : undefined
 			})
 		);
 	}
@@ -109,7 +126,7 @@
 		: `A sandbox with its own home directory. You have ${count} of ${catalog.maxSandboxes} sandboxes.`}
 	submit="Create sandbox"
 	pendingLabel={named ? 'Checking the image…' : 'Creating…'}
-	ready={!full && valid && !repositoryInvalid && !branchInvalid}
+	ready={!full && valid && !repositoryInvalid && !branchInvalid && !reachMissing}
 	onsubmit={create}
 >
 	<Field.Field data-invalid={invalid ? true : undefined}>
@@ -262,6 +279,34 @@
 			{/if}
 		</Field.Field>
 	</Field.Set>
+	{#if catalog.reach.offered}
+		<Field.Set class="gap-3">
+			<Field.Legend>Reach</Field.Legend>
+			<Field.Field orientation="horizontal">
+				<Switch
+					id="sandbox-reach"
+					bind:checked={reach}
+					aria-describedby="sandbox-reach-hint"
+					disabled={full}
+				/>
+				<Field.Content>
+					<Field.Label for="sandbox-reach">Give it an address on the home network</Field.Label>
+					<Field.Description id="sandbox-reach-hint">
+						Corral gives it the address, and the home network reaches it there on the ports you
+						choose.
+					</Field.Description>
+				</Field.Content>
+			</Field.Field>
+			{#if reach}
+				<ReachPorts
+					offered={catalog.reach.ports}
+					bind:text={ports}
+					bind:checked={checkedPorts}
+					disabled={full}
+				/>
+			{/if}
+		</Field.Set>
+	{/if}
 </FormDialog>
 
 {#snippet described(entry: SetupEntry)}

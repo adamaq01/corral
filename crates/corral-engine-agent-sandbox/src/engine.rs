@@ -2,19 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use corral_activity::ActivityLock;
-use corral_core::domain::{SandboxId, SandboxStatus};
+use corral_core::domain::{ReachRequest, Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec, Started,
 };
 use corral_core::{Error, Result};
-use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, Secret};
+use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, Secret, Service};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
 use serde_json::json;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Instant, sleep};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::AgentSandboxConfig;
 use crate::crd::{OperatingMode, Sandbox};
@@ -27,14 +27,17 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STOP_PATIENCE: Duration = Duration::from_mins(2);
 
 pub struct AgentSandboxEngine {
-    pub(crate) sandboxes: Api<Sandbox>,
+    sandboxes: Api<Sandbox>,
     secrets: Api<Secret>,
     claims: Api<PersistentVolumeClaim>,
-    pub(crate) pods: Api<Pod>,
+    pods: Api<Pod>,
+    services: Api<Service>,
     events: Api<Event>,
-    pub(crate) config: AgentSandboxConfig,
+    config: AgentSandboxConfig,
     running: Arc<dyn RunningLimit>,
-    pub(crate) activity: ActivityLock,
+    /// Held by a resume from its capacity check until it patched the sandbox running, so
+    /// concurrent starts cannot pass the running limit together.
+    wakes: Mutex<()>,
 }
 
 impl AgentSandboxEngine {
@@ -46,10 +49,11 @@ impl AgentSandboxEngine {
             secrets: Api::namespaced(client.clone(), namespace),
             claims: Api::namespaced(client.clone(), namespace),
             pods: Api::namespaced(client.clone(), namespace),
+            services: Api::namespaced(client.clone(), namespace),
             events: Api::namespaced(client, namespace),
             config,
             running,
-            activity: ActivityLock::default(),
+            wakes: Mutex::default(),
         }
     }
 
@@ -87,6 +91,39 @@ impl AgentSandboxEngine {
         Ok(())
     }
 
+    async fn converge_reach(
+        &self,
+        id: &SandboxId,
+        reach: Option<&ReachRequest>,
+        workload: &Workload,
+        sandbox: &Sandbox,
+    ) -> Result<()> {
+        let name = manifest::reach_service_name(id);
+        if let Some(service) =
+            manifest::reach_service(id, reach, &self.config.reach, workload, sandbox)
+        {
+            self.services
+                .patch(
+                    &name,
+                    &PatchParams::apply(MANAGER).force(),
+                    &Patch::Apply(&service),
+                )
+                .await
+                .map_err(kube_error)?;
+            debug!(sandbox = %id.0, kind = %"Service", %name, "applied a resource");
+        } else {
+            let deleted = self
+                .services
+                .delete_opt(&name, &DeleteParams::default())
+                .await
+                .map_err(kube_error)?;
+            if deleted.is_some() {
+                debug!(sandbox = %id.0, kind = %"Service", %name, "deleted a resource");
+            }
+        }
+        Ok(())
+    }
+
     async fn running_count(&self) -> Result<usize> {
         let managed = ListParams::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
         let sandboxes = self.sandboxes.list(&managed).await.map_err(kube_error)?;
@@ -108,7 +145,7 @@ impl AgentSandboxEngine {
         spec: Option<&SandboxSpec>,
         boot: &Boot,
     ) -> Result<bool> {
-        let waking = self.activity.wake(id).await;
+        let _waking = waking(&self.wakes, id).await;
         let sandbox = self.sandbox(id).await?;
         if sandbox.spec.operating_mode == OperatingMode::Running {
             return Ok(false);
@@ -124,6 +161,10 @@ impl AgentSandboxEngine {
             None => Workload::recorded(&sandbox)?,
         };
         self.write_boot(id, boot, &workload).await?;
+        if let Some(spec) = spec {
+            self.converge_reach(id, spec.reach.as_ref(), &workload, &sandbox)
+                .await?;
+        }
         let template = manifest::pod_template(id, &workload, &self.config);
         // A replace drops what the template no longer has, which a merge patch would keep; one
         // patch for both means a resume never starts a pod from the old template.
@@ -137,11 +178,10 @@ impl AgentSandboxEngine {
             .await
             .map_err(kube_error)?;
         debug!(sandbox = %id.0, kind = %"Sandbox", name = %id.0, "patched a resource");
-        waking.booted();
         Ok(true)
     }
 
-    pub(crate) async fn merge_patch(&self, id: &SandboxId, patch: serde_json::Value) -> Result<()> {
+    async fn merge_patch(&self, id: &SandboxId, patch: serde_json::Value) -> Result<()> {
         self.sandboxes
             .patch(&id.0, &PatchParams::default(), &Patch::Merge(patch))
             .await
@@ -149,6 +189,18 @@ impl AgentSandboxEngine {
         debug!(sandbox = %id.0, kind = %"Sandbox", name = %id.0, "patched a resource");
         Ok(())
     }
+}
+
+/// Holds `wakes` for a start of `id`, logging how long it waited when another start held it.
+async fn waking<'a>(wakes: &'a Mutex<()>, id: &SandboxId) -> MutexGuard<'a, ()> {
+    if let Ok(held) = wakes.try_lock() {
+        return held;
+    }
+    let began = Instant::now();
+    let held = wakes.lock().await;
+    let ms = began.elapsed().as_millis();
+    info!(sandbox = %id.0, ms, "a wake waited on the running limit");
+    held
 }
 
 /// Logs `operation` on the sandbox: done at debug, failed at warn with the reason. A refusal,
@@ -243,6 +295,10 @@ impl SandboxEngine for AgentSandboxEngine {
                     .await
                     .map_err(kube_error)?;
             }
+            self.services
+                .delete_opt(&manifest::reach_service_name(id), &params)
+                .await
+                .map_err(kube_error)?;
             let claims = ListParams::default().labels(&format!("{SANDBOX_ID}={}", id.0));
             self.claims
                 .delete_collection(&params, &claims)
@@ -276,5 +332,44 @@ impl SandboxEngine for AgentSandboxEngine {
             claim: self.claims.get_opt(&claim).await.map_err(kube_error)?,
             events,
         }))
+    }
+
+    async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>> {
+        let name = manifest::reach_service_name(id);
+        let service = self.services.get_opt(&name).await.map_err(kube_error)?;
+        Ok(service.as_ref().map(manifest::reached))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use corral_core::domain::SandboxId;
+    use corral_core::fakes::Logs;
+    use tokio::sync::Mutex;
+
+    use super::waking;
+
+    #[tokio::test]
+    async fn a_wake_that_waits_for_another_is_logged_with_its_wait() {
+        let wakes = Mutex::default();
+        let logs = Logs::capture();
+        let first = waking(&wakes, &SandboxId("adam-main-1a2b3c".to_owned())).await;
+        assert!(logs.lines().is_empty(), "{:#?}", logs.lines());
+        let second = async {
+            drop(waking(&wakes, &SandboxId("eve-main-4d5e6f".to_owned())).await);
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(first);
+        };
+        tokio::join!(second, release);
+
+        let waited = logs.one("a wake waited on the running limit");
+        assert!(waited.starts_with(" INFO"), "{waited}");
+        let ms: u64 = waited.split(" ms=").nth(1).unwrap().parse().unwrap();
+        assert!(waited.contains(" sandbox=eve-main-4d5e6f "), "{waited}");
+        assert!(ms >= 50, "{waited}");
     }
 }

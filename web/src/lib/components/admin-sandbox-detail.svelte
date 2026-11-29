@@ -10,6 +10,7 @@
 	import EngineEvents from '#lib/components/engine-events.svelte';
 	import EngineFacts from '#lib/components/engine-facts.svelte';
 	import LoadFailed from '#lib/components/load-failed.svelte';
+	import ReachFacts from '#lib/components/reach-facts.svelte';
 	import RefreshStatus from '#lib/components/refresh-status.svelte';
 	import SandboxStateBadge from '#lib/components/sandbox-state-badge.svelte';
 	import Timestamp from '#lib/components/timestamp.svelte';
@@ -64,7 +65,7 @@
 					{#if details.value.sandbox.deleteAt}
 						<Badge variant="destructive">Deletion scheduled</Badge>
 					{/if}
-					{#if details.value.sandbox.staleSetup}
+					{#if details.value.sandbox.staleSetup || details.value.sandbox.reach?.stale}
 						<Badge variant="outline">Restart pending</Badge>
 					{/if}
 				{/if}
@@ -87,16 +88,16 @@
 			{#if details.value}
 				{@const { sandbox } = details.value}
 				<p class="text-sm text-muted-foreground">
-					{choiceLabel(catalog.value?.images, sandbox.image)} · {choiceLabel(
-						catalog.value?.sizes,
-						sandbox.size
-					)} · Created <Timestamp value={sandbox.createdAt} />
-				</p>
-				<p class="text-sm text-muted-foreground">
 					SSH username
 					<code class="font-mono text-xs wrap-anywhere text-foreground">
 						{sandbox.ssh.username}
 					</code>
+				</p>
+				<p class="text-sm text-muted-foreground">
+					{choiceLabel(catalog.value?.images, sandbox.image)} · {choiceLabel(
+						catalog.value?.sizes,
+						sandbox.size
+					)} · Created <Timestamp value={sandbox.createdAt} />
 				</p>
 			{/if}
 		</div>
@@ -148,6 +149,20 @@
 					{sandbox.detail}
 				</Alert.Description>
 			</Alert.Root>
+		{/if}
+
+		{#if sandbox.reach}
+			<Card.Root>
+				<Card.Header>
+					<Card.Title><h2>Reach</h2></Card.Title>
+					<Card.Description>
+						Its address on the home network, and the ports it answers on there.
+					</Card.Description>
+				</Card.Header>
+				<Card.Content class="grid grid-cols-1 gap-4">
+					<ReachFacts reach={sandbox.reach} state={sandbox.state} />
+				</Card.Content>
+			</Card.Root>
 		{/if}
 
 		<Card.Root>

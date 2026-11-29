@@ -161,6 +161,14 @@ fn body_of(installer: &Installer, frame: &mut Frame, body: Rect) {
         }
         Step::Setup => setup(installer, frame, body),
         Step::Repository(field) => repository(installer, frame, body, *field),
+        Step::Reach => {
+            let mut above = vec![Line::from(words::REACH), Line::from(words::PORTS_RULE)];
+            if let Some(allowed) = words::allowed_ports(installer) {
+                above.push(Line::from(allowed));
+            }
+            above.extend([Line::from(""), Line::from(words::PORTS), Line::from("")]);
+            text_field(installer, frame, body, above, &installer.ports);
+        }
         Step::Summary => paragraph(frame, body, summary(installer, "Create it?")),
         Step::Making(phase) => paragraph(
             frame,
@@ -274,7 +282,7 @@ fn hint(step: &Step) -> &'static str {
     match step {
         Step::Name => "Enter: next  Esc: leave",
         Step::Reference => "Enter: check it and go on  Up: back  Esc: leave",
-        Step::Repository(_) => "Enter: next  Up: back  Esc: leave",
+        Step::Repository(_) | Step::Reach => "Enter: next  Up: back  Esc: leave",
         Step::Image | Step::Size => "Up/Down: choose  Enter: next  Left: back  Esc or q: leave",
         Step::Setup => "Up/Down: move  Space: check  Enter: next  Left: back  Esc or q: leave",
         Step::Summary => "Enter: create  Left: back  Esc or q: leave",
@@ -284,7 +292,7 @@ fn hint(step: &Step) -> &'static str {
 }
 
 pub(crate) fn summary(installer: &Installer, question: &'static str) -> Vec<Line<'static>> {
-    vec![
+    let mut lines = vec![
         Line::from(format!("Sandbox      {}", installer.login())),
         Line::from(format!("Image        {}", words::chosen_image(installer))),
         Line::from(format!("Size         {}", words::chosen_size(installer))),
@@ -293,9 +301,15 @@ pub(crate) fn summary(installer: &Installer, question: &'static str) -> Vec<Line
             "Repository   {}",
             words::chosen_repository(installer)
         )),
-        Line::from(""),
-        Line::from(question),
-    ]
+    ];
+    if installer.offer.reach.is_some() {
+        lines.push(Line::from(format!(
+            "Reach        {}",
+            words::chosen_reach(installer)
+        )));
+    }
+    lines.extend([Line::from(""), Line::from(question)]);
+    lines
 }
 
 fn paragraph(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
@@ -344,7 +358,7 @@ pub(crate) mod tests {
     use ratatui::backend::TestBackend;
 
     use super::render;
-    use crate::lobby::installer::tests::offer;
+    use crate::lobby::installer::tests::{offer, reaching};
     use crate::lobby::installer::{Event, Field, Installer, Phase, Step};
     use crate::lobby::keys::Key;
 
@@ -428,10 +442,9 @@ pub(crate) mod tests {
         ] {
             assert!(screen.contains(wanted), "no {wanted:?} in\n{screen}");
         }
-        assert!(
-            drawn(&at(Step::Summary)).contains("Repository   none"),
-            "{screen}"
-        );
+        let screen = drawn(&at(Step::Summary));
+        assert!(screen.contains("Repository   none"), "{screen}");
+        assert!(!screen.contains("Reach"), "{screen}");
         let mut making = at(Step::Making(Phase::Starting));
         making.handle(Event::Seconds(12));
         assert!(drawn(&making).contains("Starting new.adam... 12 s"));
@@ -473,6 +486,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_reach_step_shows_its_rule_the_ports_allowed_and_a_problem() {
+        let mut installer = Installer::new(reaching(Some(&["8080/tcp", "53/udp"])));
+        for answer in ["", "", "", "", "22/tcp"] {
+            installer.handle(Event::Answer(answer.to_owned()));
+        }
+        let screen = drawn(&installer);
+        for wanted in [
+            "Image > Size > Setup > Repository > Reach > Summary",
+            "Give it an address on the home network, on the ports you list.",
+            "Up to 16 ports, each as number/tcp or number/udp, not 22.",
+            "The admin allows 8080/tcp, 53/udp.",
+            "Ports to reach it on, or empty for none:",
+            "> 22/tcp",
+            "Problem: port 22 is the sandbox's SSH port",
+            "Enter: next  Up: back  Esc: leave",
+        ] {
+            assert!(screen.contains(wanted), "no {wanted:?} in\n{screen}");
+        }
+        installer.handle(Event::Answer("8080/tcp 53/udp".to_owned()));
+        let screen = drawn(&installer);
+        assert!(screen.contains("Reach        8080/tcp, 53/udp"), "{screen}");
+
+        let mut any = Installer::new(reaching(None));
+        any.step = Step::Reach;
+        let screen = drawn(&any);
+        assert!(screen.contains("not 22."), "{screen}");
+        assert!(!screen.contains("The admin allows"), "{screen}");
+    }
+
+    #[test]
     #[ignore = "prints each screen, for a person to look at"]
     fn print_every_screen() {
         let mut bare = Installer::new(offer(None));
@@ -493,9 +536,15 @@ pub(crate) mod tests {
         branch.url = "https://github.com/adamaq01/corral.git".to_owned();
         branch.branch = "-x".to_owned();
         branch.problem = Some("branch \"-x\" is not a git branch name".into());
-        let mut summary = at(Step::Summary);
+        let mut reach = Installer::new(reaching(Some(&["8080/tcp", "53/udp"])));
+        reach.step = Step::Reach;
+        reach.ports = "22/tcp".to_owned();
+        reach.problem = Some("port 22 is the sandbox's SSH port".into());
+        let mut summary = Installer::new(reaching(None));
+        summary.step = Step::Summary;
         summary.url = "https://github.com/adamaq01/corral.git".to_owned();
         summary.branch = "main".to_owned();
+        summary.ports = "8080/tcp 9000/udp".to_owned();
         let mut making = at(Step::Making(Phase::Creating));
         making.seconds = 3;
         for installer in [
@@ -506,6 +555,7 @@ pub(crate) mod tests {
             at(Step::Setup),
             url,
             branch,
+            reach,
             summary,
             making,
             at(Step::Failed(

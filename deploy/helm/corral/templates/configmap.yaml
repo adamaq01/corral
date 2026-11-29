@@ -35,6 +35,11 @@
 {{- range . }}{{ $pullSecrets = append $pullSecrets .name }}{{ end }}
 {{- $_ := set $engine "image_pull_secrets" $pullSecrets }}
 {{- end }}
+{{- $engineReach := dict }}
+{{- with .Values.reach.addressPool }}{{ $_ := set $engineReach "address_pool" . }}{{ end }}
+{{- with .Values.reach.loadBalancerClass }}{{ $_ := set $engineReach "load_balancer_class" . }}{{ end }}
+{{- with .Values.reach.annotations }}{{ $_ := set $engineReach "annotations" . }}{{ end }}
+{{- with $engineReach }}{{ $_ := set $engine "reach" . }}{{ end }}
 {{- $registries := list }}
 {{- range $index, $registry := .Values.registries }}
 {{- $entry := dict "registry" $registry.registry "plain_http" (default false $registry.plainHttp) }}
@@ -85,16 +90,20 @@
 {{- $limits := dict }}
 {{- with .Values.limits.maxSandboxesPerMember }}{{ $_ := set $limits "max_sandboxes_per_member" (int .) }}{{ end }}
 {{- with .Values.limits.maxRunning }}{{ $_ := set $limits "max_running" (int .) }}{{ end }}
+{{- $reach := dict }}
+{{- if kindIs "bool" .Values.reach.enabled }}{{ $_ := set $reach "enabled" .Values.reach.enabled }}{{ end }}
+{{- with .Values.reach.maxPerMember }}{{ $_ := set $reach "max_per_member" (int .) }}{{ end }}
+{{- with .Values.reach.ports }}{{ $_ := set $reach "ports" . }}{{ end }}
 {{- $sandboxBaseUrl := printf "http://%s.%s.svc:%d" (include "corral.fullname" .) .Release.Namespace (int .Values.service.port) }}
 {{- $config := dict
   "http" (dict "base_url" .Values.baseUrl "sandbox_base_url" $sandboxBaseUrl "trust_forwarded_for" .Values.trustForwardedFor)
   "identity" $identity
   "secrets" $secrets
   "engine" $engine
-  "idle" (dict "timeout_secs" (int .Values.idle.timeoutSecs) "max_timeout_secs" (int .Values.idle.maxTimeoutSecs) "max_keep_awake_secs" (int .Values.idle.maxKeepAwakeSecs) "check_interval_secs" (int .Values.idle.checkIntervalSecs) "report_interval_secs" (int .Values.idle.reportIntervalSecs) "busy_cpu_percent" (float64 .Values.idle.busyCpuPercent) "busy_network_bytes_per_sec" (int .Values.idle.busyNetworkBytesPerSec))
   "frontdoor" $frontdoor
   "ssh" (dict "public_host" .Values.ssh.publicHost "public_port" (int .Values.ssh.publicPort) "wake_deadline_secs" (int .Values.ssh.wakeDeadlineSecs)) }}
 {{- with $limits }}{{ $_ := set $config "limits" . }}{{ end }}
+{{- with $reach }}{{ $_ := set $config "reach" . }}{{ end }}
 {{- with $catalog }}{{ $_ := set $config "catalog" . }}{{ end }}
 {{- with $registries }}{{ $_ := set $config "registries" . }}{{ end }}
 apiVersion: v1

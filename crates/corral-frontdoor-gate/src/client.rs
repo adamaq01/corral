@@ -7,8 +7,7 @@ use serde::de::DeserializeOwned;
 use crate::GateSecret;
 use crate::api::{
     ARRIVE, AUTHENTICATE, Arrive, Arrived, Authenticate, Authenticated, CHECK_IMAGE, CLIENT_STATE,
-    CREATE, CheckImage, ClientState, Create, Created, Enter, Entered, ImageChecked, LOBBY, WORKED,
-    Worked,
+    CREATE, CheckImage, ClientState, Create, Created, Enter, Entered, ImageChecked, LOBBY,
 };
 
 // `opkssh verify` takes up to 5 seconds; the server waits up to its wake deadline to arrive.
@@ -61,11 +60,6 @@ impl ServerClient {
             .json()
             .await
             .map_err(|err| Error::internal(format!("read Corral's answer at {ARRIVE}"), err))
-    }
-
-    pub(crate) async fn worked(&self, sandboxes: Vec<String>) -> Result<()> {
-        let request = Worked { sandboxes };
-        self.post(WORKED, &request, QUICK).await.map(drop)
     }
 
     pub(crate) async fn keep_client_state(&self, kept: &ClientState) -> Result<()> {

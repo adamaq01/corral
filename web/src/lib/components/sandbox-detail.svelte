@@ -11,18 +11,18 @@
 	import SearchXIcon from '@lucide/svelte/icons/search-x';
 	import StarIcon from '@lucide/svelte/icons/star';
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
-	import VariableIcon from '@lucide/svelte/icons/variable';
 	import { toast } from 'svelte-sonner';
 	import { goto } from '$app/navigation';
 	import { opksshLogin } from '#lib/api/auth.js';
 	import { failureMessage } from '#lib/api/client.js';
+	import type { Sandbox } from '#lib/api/generated/index.js';
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import ConfirmDialog from '#lib/components/confirm-dialog.svelte';
 	import CopySnippet from '#lib/components/copy-snippet.svelte';
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import RefreshStatus from '#lib/components/refresh-status.svelte';
+	import SandboxReach from '#lib/components/sandbox-reach.svelte';
 	import SandboxSetup from '#lib/components/sandbox-setup.svelte';
-	import SandboxSleep from '#lib/components/sandbox-sleep.svelte';
 	import SandboxStateBadge from '#lib/components/sandbox-state-badge.svelte';
 	import StateAnnouncer from '#lib/components/state-announcer.svelte';
 	import Timestamp from '#lib/components/timestamp.svelte';
@@ -55,7 +55,7 @@
 
 	const powers: Record<Power, { label: string; pending: string; icon: typeof PowerIcon }> = {
 		wake: { label: 'Wake', pending: 'Waking…', icon: PowerIcon },
-		stop: { label: 'Sleep', pending: 'Going to sleep…', icon: MoonIcon },
+		sleep: { label: 'Sleep', pending: 'Going to sleep…', icon: MoonIcon },
 		restart: { label: 'Restart', pending: 'Restarting…', icon: RotateCwIcon }
 	};
 
@@ -84,8 +84,17 @@
 			stillStarting = !(await runPower(name, power));
 		} catch (error) {
 			failure = { action: powers[power].label, message: failureMessage(error) };
+			toast.error(`${failure.action} failed: ${failure.message}`);
 		}
 		await sandbox.reload();
+	}
+
+	function unapplied(current: Sandbox): string | null {
+		const reach = current.reach?.stale ?? false;
+		if (current.staleSetup) {
+			return reach ? 'Your setup and the reach' : 'Your setup';
+		}
+		return reach ? 'The reach' : null;
 	}
 
 	async function makeDefault() {
@@ -164,16 +173,16 @@
 		</div>
 		{#if sandbox.value}
 			<p class="text-sm text-muted-foreground">
-				{choiceLabel(catalog.value?.images, sandbox.value.image)} · {choiceLabel(
-					catalog.value?.sizes,
-					sandbox.value.size
-				)} · Created <Timestamp value={sandbox.value.createdAt} />
-			</p>
-			<p class="text-sm text-muted-foreground">
 				SSH username
 				<code class="font-mono text-xs wrap-anywhere text-foreground">
 					{sandbox.value.ssh.username}
 				</code>
+			</p>
+			<p class="text-sm text-muted-foreground">
+				{choiceLabel(catalog.value?.images, sandbox.value.image)} · {choiceLabel(
+					catalog.value?.sizes,
+					sandbox.value.size
+				)} · Created <Timestamp value={sandbox.value.createdAt} />
 			</p>
 		{/if}
 		<RefreshStatus remote={sandbox} />
@@ -244,19 +253,19 @@
 			</Alert.Root>
 		{/if}
 
-		{#if current.staleSetup}
+		{@const changed = unapplied(current)}
+		{#if changed}
 			<Alert.Root>
-				<VariableIcon />
-				<Alert.Title>Restart to apply your setup changes</Alert.Title>
+				<RotateCwIcon />
+				<Alert.Title>Restart to apply your changes</Alert.Title>
 				<Alert.Description>
-					Its setup changed after this sandbox started. Until it restarts, its SSH sessions and home
-					get what it started with.
+					{changed} changed after this sandbox started. Until it restarts, it keeps what it started with.
 				</Alert.Description>
 			</Alert.Root>
 		{/if}
 
 		{#if presentation.manageable && !current.deleteAt}
-			{@const available = current.staleSetup ? (['restart', 'stop'] as const) : presentation.powers}
+			{@const available = changed ? (['restart', 'sleep'] as const) : presentation.powers}
 			<div class="grid gap-3">
 				<div class="flex flex-wrap gap-2">
 					{#each available as action, index (action)}
@@ -306,7 +315,7 @@
 					</a>.
 					{current.deleteAt
 						? 'Connections are refused until you cancel the deletion.'
-						: 'Connecting wakes a sleeping sandbox.'}
+						: 'A sandbox runs until you put it to sleep or delete it; connecting wakes a sleeping one.'}
 				</Card.Description>
 			</Card.Header>
 			<Card.Content class="grid grid-cols-1 gap-4">
@@ -318,8 +327,8 @@
 					<code class="font-mono text-xs">ssh {hostAlias(current)}</code> is enough.
 					<a class="underline underline-offset-4" href="https://herdr.dev/">Herdr</a>, the app for
 					coding agents, shows the agents running in this sandbox once you add it with the Herdr
-					command. Herdr staying connected does not keep the sandbox awake, and opening a terminal
-					in it wakes it. Connecting on a terminal to a name you have no sandbox by opens an
+					command. Herdr reconnecting does not wake a sandbox you put to sleep, and opening a
+					terminal in it does. Connecting on a terminal to a name you have no sandbox by opens an
 					installer that makes it.
 				</p>
 			</Card.Content>
@@ -362,8 +371,12 @@
 			</p>
 		{/if}
 
-		{#if presentation.manageable && !current.deleteAt}
-			<SandboxSleep sandbox={current} onchanged={() => sandbox.reload()} />
+		{#if catalog.value}
+			<SandboxReach
+				sandbox={current}
+				offer={catalog.value.reach}
+				onchanged={() => sandbox.reload()}
+			/>
 		{/if}
 
 		<SandboxSetup sandbox={name} onchanged={() => sandbox.reload()} />

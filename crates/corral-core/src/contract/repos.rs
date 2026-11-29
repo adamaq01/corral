@@ -7,8 +7,9 @@ use uuid::Uuid;
 use super::{at, new_user, seed_user, unique};
 use crate::Error;
 use crate::domain::{
-    Handle, ImageKey, ImageReference, Repository, Role, Sandbox, SandboxDefaults, SandboxId,
-    SandboxImage, SandboxName, SizeKey, SshKey, SshPublicKey, TokenHash, User, UserId, UserStatus,
+    Handle, ImageKey, ImageReference, Port, ReachRequest, Repository, Role, Sandbox,
+    SandboxDefaults, SandboxId, SandboxImage, SandboxName, SizeKey, SshKey, SshPublicKey,
+    TokenHash, User, UserId, UserStatus,
 };
 use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
 
@@ -18,12 +19,14 @@ pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dy
     key_repo(users, keys).await;
     sandbox_repo(users, sandboxes).await;
     a_repository_round_trips(users, sandboxes).await;
+    a_reach_round_trips(users, sandboxes).await;
     sandbox_tokens(users, sandboxes).await;
     scheduled_deletions(users, sandboxes).await;
-    idle_settings(users, sandboxes).await;
     client_states(users, sandboxes).await;
     setup_change_times(users, sandboxes).await;
     sandbox_limit_holds_under_concurrent_inserts(users, sandboxes).await;
+    reach_allowance_holds_under_concurrent_requests(users, sandboxes).await;
+    a_removed_reach_counts_until_the_next_start(users, sandboxes).await;
     deleting_a_user_leaves_nothing_of_them(users, keys, sandboxes).await;
 }
 
@@ -296,7 +299,7 @@ async fn sandbox_repo(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
 
     let (token, nothing) = (TokenHash::of(&unique("token")), SandboxId(unique("sbx")));
     for (id, second) in [(&main.id, 7), (&main.id, 8), (&nothing, 8)] {
-        let started = sandboxes.record_start(id, at(second), &token).await;
+        let started = sandboxes.record_start(id, at(second), &token, None).await;
         started.expect("record a start, of nothing too");
     }
     let main = Sandbox {
@@ -350,6 +353,62 @@ async fn a_repository_round_trips(users: &dyn UserRepo, sandboxes: &dyn SandboxR
             Some(sandbox)
         );
     }
+}
+
+async fn a_reach_round_trips(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
+    let adam = seed_user(users, "adam").await;
+    let web = reach(&["8080/tcp", "53/udp", "8080/udp"]);
+    let made_with_reach = Sandbox {
+        reach: Some(web.clone()),
+        reach_changed_at: Some(at(1)),
+        ..new_sandbox(adam.id, "web", 1)
+    };
+    let main = new_sandbox(adam.id, "main", 2);
+    for sandbox in [&made_with_reach, &main] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    assert_eq!(
+        sandboxes
+            .by_name(adam.id, &made_with_reach.name)
+            .await
+            .unwrap(),
+        Some(made_with_reach.clone())
+    );
+
+    let game = reach(&["25565/tcp"]);
+    sandboxes
+        .set_reach(&main.id, Some(&game), at(5), None)
+        .await
+        .unwrap();
+    sandboxes
+        .set_reach(&SandboxId(unique("sbx")), Some(&web), at(7), Some(1))
+        .await
+        .expect("reach nothing");
+    let main = Sandbox {
+        reach: Some(game),
+        reach_changed_at: Some(at(5)),
+        ..main
+    };
+    assert_eq!(
+        sandboxes.list(adam.id).await.unwrap(),
+        vec![made_with_reach.clone(), main]
+    );
+
+    sandboxes
+        .set_reach(&made_with_reach.id, None, at(8), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        sandboxes
+            .by_name(adam.id, &made_with_reach.name)
+            .await
+            .unwrap(),
+        Some(Sandbox {
+            reach: None,
+            reach_changed_at: Some(at(8)),
+            ..made_with_reach
+        })
+    );
 }
 
 async fn setup_change_times(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
@@ -419,15 +478,15 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     let token = |label: &str| TokenHash::of(&unique(label));
     let (first, second, theirs) = (token("first"), token("second"), token("theirs"));
     sandboxes
-        .record_start(&main.id, at(7), &first)
+        .record_start(&main.id, at(7), &first, None)
         .await
         .unwrap();
     sandboxes
-        .record_start(&eves.id, at(7), &theirs)
+        .record_start(&eves.id, at(7), &theirs, None)
         .await
         .unwrap();
     sandboxes
-        .record_start(&main.id, at(8), &second)
+        .record_start(&main.id, at(8), &second, None)
         .await
         .unwrap();
     let holder = async |token: &TokenHash| {
@@ -449,7 +508,7 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     assert_eq!(holder(&theirs).await, Some((eves.id.clone(), Some(at(7)))));
 
     sandboxes
-        .record_start(&dev.id, at(9), &first)
+        .record_start(&dev.id, at(9), &first, None)
         .await
         .unwrap();
     assert_eq!(holder(&first).await, Some((dev.id.clone(), Some(at(9)))));
@@ -459,56 +518,6 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
         None,
         "a deleted sandbox's token goes too"
     );
-}
-
-async fn idle_settings(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
-    let adam = seed_user(users, "adam").await;
-    let (main, other) = (
-        new_sandbox(adam.id, "main", 1),
-        new_sandbox(adam.id, "other", 2),
-    );
-    for sandbox in [&main, &other] {
-        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
-    }
-    let read = async |sandbox: &Sandbox| {
-        let found = sandboxes.by_name(adam.id, &sandbox.name).await.unwrap();
-        let found = found.expect("the sandbox");
-        (found.idle_timeout, found.keep_awake_until)
-    };
-    assert_eq!(read(&main).await, (None, None));
-
-    let timeout = std::time::Duration::from_mins(90);
-    sandboxes
-        .set_idle_timeout(&main.id, Some(timeout))
-        .await
-        .unwrap();
-    sandboxes
-        .set_keep_awake_until(&main.id, Some(at(30)))
-        .await
-        .unwrap();
-    assert_eq!(read(&main).await, (Some(timeout), Some(at(30))));
-    assert_eq!(read(&other).await, (None, None), "only main changed");
-    assert_eq!(
-        sandboxes.list(adam.id).await.unwrap()[0].idle_timeout,
-        Some(timeout),
-        "a listing reads it too"
-    );
-
-    sandboxes.set_idle_timeout(&main.id, None).await.unwrap();
-    sandboxes
-        .set_keep_awake_until(&main.id, None)
-        .await
-        .unwrap();
-    assert_eq!(read(&main).await, (None, None));
-    let nobody = SandboxId(unique("sbx"));
-    sandboxes
-        .set_idle_timeout(&nobody, Some(timeout))
-        .await
-        .expect("set nothing");
-    sandboxes
-        .set_keep_awake_until(&nobody, Some(at(1)))
-        .await
-        .expect("set nothing");
 }
 
 async fn client_states(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
@@ -661,6 +670,154 @@ async fn sandbox_limit_holds_under_concurrent_inserts(
     assert_eq!(sandboxes.list(adam.id).await.unwrap().len(), MAX);
 }
 
+async fn reach_allowance_holds_under_concurrent_requests(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    const MAX: usize = 2;
+    let adam = seed_user(users, "adam").await;
+    let eve = seed_user(users, "eve").await;
+    let web = reach(&["8080/tcp"]);
+    let eves = new_sandbox(eve.id, "main", 1);
+    sandboxes.insert(&eves, 1).await.expect("insert sandbox");
+    sandboxes
+        .set_reach(&eves.id, Some(&web), at(1), Some(1))
+        .await
+        .expect("eve's reach");
+    let candidates: Vec<Sandbox> = (0..4 * MAX)
+        .map(|n| new_sandbox(adam.id, &format!("box-{n}"), 1))
+        .collect();
+    for sandbox in &candidates {
+        sandboxes
+            .insert(sandbox, 4 * MAX)
+            .await
+            .expect("insert sandbox");
+    }
+    let outcomes = join_all(
+        candidates
+            .iter()
+            .map(|sandbox| sandboxes.set_reach(&sandbox.id, Some(&web), at(2), Some(MAX))),
+    )
+    .await;
+    let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+    for (sandbox, outcome) in candidates.iter().zip(outcomes) {
+        match outcome {
+            Ok(()) => admitted.push(sandbox),
+            Err(Error::LimitReached(message)) => {
+                assert_eq!(
+                    message,
+                    "you already have 2 sandboxes with reach, the most this Corral allows"
+                );
+                refused.push(sandbox);
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((admitted.len(), refused.len()), (MAX, 3 * MAX));
+    let with_reach = async || {
+        let theirs = sandboxes.list(adam.id).await.unwrap();
+        let mut names: Vec<String> = theirs
+            .into_iter()
+            .filter(|sandbox| sandbox.reach.is_some())
+            .map(|sandbox| sandbox.name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let names = |picked: &[&Sandbox]| {
+        let mut names: Vec<String> = picked.iter().map(|s| s.name.to_string()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(with_reach().await, names(&admitted));
+
+    let game = reach(&["25565/tcp"]);
+    sandboxes
+        .set_reach(&admitted[0].id, Some(&game), at(3), Some(MAX))
+        .await
+        .expect("one with reach changes its ports at the allowance");
+    sandboxes
+        .set_reach(&admitted[1].id, Some(&game), at(3), Some(1))
+        .await
+        .expect("one with reach keeps it past a lowered allowance");
+    assert!(matches!(
+        sandboxes
+            .set_reach(&refused[0].id, Some(&web), at(4), Some(MAX))
+            .await,
+        Err(Error::LimitReached(_))
+    ));
+    sandboxes
+        .set_reach(&admitted[0].id, None, at(5), Some(MAX))
+        .await
+        .expect("clear a reach");
+    sandboxes
+        .set_reach(&refused[0].id, Some(&web), at(6), Some(MAX))
+        .await
+        .expect("the place it left");
+    sandboxes
+        .set_reach(&refused[1].id, Some(&web), at(7), None)
+        .await
+        .expect("no allowance counts nothing");
+    assert_eq!(
+        with_reach().await,
+        names(&[admitted[1], refused[0], refused[1]])
+    );
+}
+
+async fn a_removed_reach_counts_until_the_next_start(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let (a, b) = (new_sandbox(adam.id, "a", 1), new_sandbox(adam.id, "b", 2));
+    for sandbox in [&a, &b] {
+        sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
+    }
+    let web = reach(&["8080/tcp"]);
+    let token = TokenHash::of(&unique("token"));
+    sandboxes
+        .set_reach(&a.id, Some(&web), at(1), Some(1))
+        .await
+        .unwrap();
+    sandboxes
+        .record_start(&a.id, at(2), &token, Some(&web))
+        .await
+        .unwrap();
+    let applied = async || {
+        let a = sandboxes.by_name(adam.id, &a.name).await.unwrap();
+        a.and_then(|a| a.reach_applied)
+    };
+    assert_eq!(applied().await, Some(web.clone()));
+
+    sandboxes
+        .set_reach(&a.id, None, at(3), Some(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        sandboxes.set_reach(&b.id, Some(&web), at(4), Some(1)).await,
+        Err(Error::LimitReached(message))
+            if message == "you already have 1 sandbox with reach, the most this Corral allows"
+    ));
+    sandboxes
+        .set_reach(&a.id, Some(&web), at(5), Some(1))
+        .await
+        .expect("the one holding the reach asks for it back");
+    sandboxes
+        .set_reach(&a.id, None, at(6), Some(1))
+        .await
+        .unwrap();
+
+    sandboxes
+        .record_start(&a.id, at(7), &token, None)
+        .await
+        .unwrap();
+    assert_eq!(applied().await, None);
+    sandboxes
+        .set_reach(&b.id, Some(&web), at(8), Some(1))
+        .await
+        .expect("the place a start without reach left");
+}
+
 /// Deletes the way `Accounts` does, sandboxes and keys before the user, and returns the user.
 pub async fn deleting_a_user_leaves_nothing_of_them(
     users: &dyn UserRepo,
@@ -783,8 +940,17 @@ pub(super) fn new_sandbox(owner: UserId, name: &str, created: i64) -> Sandbox {
         started_at: None,
         setup_changed_at: None,
         delete_at: None,
-        idle_timeout: None,
-        keep_awake_until: None,
         repository: None,
+        reach: None,
+        reach_changed_at: None,
+        reach_applied: None,
     }
+}
+
+fn reach(ports: &[&str]) -> ReachRequest {
+    let ports = ports
+        .iter()
+        .map(|port| Port::parse(port).expect("valid port"))
+        .collect();
+    ReachRequest::new(ports).expect("valid reach")
 }

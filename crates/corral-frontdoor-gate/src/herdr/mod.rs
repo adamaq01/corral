@@ -1,11 +1,10 @@
 //! Herdr's client adapter. Herdr keeps a line open to each machine and redials at once when it
-//! drops, so a plain bridge would keep a sandbox awake, and wake it on every reconnect. On that
-//! line the gate reads what Herdr sends: only what a person does counts as work. While the
-//! sandbox sleeps, the gate answers as its core with no terminals; the first thing a person does
-//! wakes it, and the gate hands the line over to the real core, the call that woke it first. It
-//! answers only as a core it met: a hello on a line the gate has no identity for wakes it. When the
-//! sandbox goes to sleep under the line, the gate tells Herdr its terminals ended and answers as
-//! the empty core again. Whatever the gate cannot read, it relays as it is, as passive.
+//! drops, so a plain bridge would wake a sleeping sandbox on every reconnect. While the sandbox
+//! sleeps, the gate reads what Herdr sends and answers as its core with no terminals: only what a
+//! person does wakes it, and the gate then hands the line over to the real core, the call that
+//! woke it first. It answers only as a core it met: a hello on a line the gate has no identity for
+//! wakes it. When the sandbox goes to sleep under the line, the gate tells Herdr its terminals
+//! ended and answers as the empty core again. Whatever the gate cannot read, it relays as it is.
 
 mod classify;
 mod empty;
@@ -28,7 +27,6 @@ use crate::api::ClientState;
 use crate::link::{Link, Looked};
 use crate::relay::FromClient;
 use crate::session::{Carried, REFUSED};
-use crate::work::Work;
 
 const CLIENT: &str = "herdr";
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
@@ -92,7 +90,6 @@ struct Core {
     write: ChannelWriteHalf<client::Msg>,
     read: ChannelReadHalf,
     buffer: Vec<u8>,
-    work: Work,
     /// Until the core answers the client's `hello`, it speaks lines.
     greeted: bool,
 }
@@ -113,7 +110,7 @@ enum Mode {
         wake: JoinHandle<Result<Woken, String>>,
     },
     Bridged(Core),
-    /// A bridge the gate does not read, whose traffic is passive.
+    /// A bridge the gate does not read.
     Raw(Core),
     /// The line is ending.
     Gone,
@@ -180,18 +177,14 @@ pub(crate) async fn run(
     let Some(hello) = carried.hello(&mut from_client).await else {
         return carried.end(None).await;
     };
-    let bridge = match looked {
+    match looked {
         Looked::Refused(reason) => {
             return carried
                 .refuse(hello.ok().map(|hello| hello.id), &reason)
                 .await;
         }
-        Looked::Awake {
-            bridge,
-            client_state,
-        } => {
+        Looked::Awake { client_state, .. } => {
             carried.identity = client_state.as_deref().and_then(identity_of);
-            bridge
         }
         Looked::Asleep { client_state, .. } => {
             let Ok(hello) = &hello else {
@@ -216,14 +209,13 @@ pub(crate) async fn run(
                 username = carried.link.username,
                 "no Herdr identity is kept for the sandbox yet, so this connection wakes it"
             );
-            match carried.link.bridge().await {
-                Ok(bridge) => bridge,
-                Err(reason) => return carried.refuse(Some(hello.id.clone()), &reason).await,
+            if let Err(reason) = carried.link.bridge().await {
+                return carried.refuse(Some(hello.id.clone()), &reason).await;
             }
         }
-    };
+    }
     let mode = match hello {
-        Ok(hello) => match carried.open_core(&bridge.work).await {
+        Ok(hello) => match carried.open_core().await {
             Some(core) => {
                 carried.hello_params = hello.params.clone();
                 carried.hello_id = hello.id.clone();
@@ -243,7 +235,7 @@ pub(crate) async fn run(
                     .await;
             }
         },
-        Err(unread) => match carried.open_core(&bridge.work).await {
+        Err(unread) => match carried.open_core().await {
             Some(core) => {
                 let mut sent = unread;
                 sent.push(b'\n');
@@ -368,9 +360,6 @@ impl Line {
     async fn client_sent(&mut self, mode: &mut Mode, frame: Frame, sent: &Sent) -> bool {
         let handled = match mode {
             Mode::Bridged(core) => {
-                if sent.is_work() {
-                    core.work.note();
-                }
                 if let Sent::Call { id, method, .. } = sent {
                     self.pending
                         .insert(id.to_string(), (id.clone(), method.clone()));
@@ -617,13 +606,8 @@ impl Line {
             }
         }
         for frame in std::mem::take(&mut self.kept).into_iter().chain(held) {
-            if let Ok(sent) = Sent::read(&frame) {
-                if sent.is_work() {
-                    core.work.note();
-                }
-                if let Sent::Call { id, method, .. } = sent {
-                    self.pending.insert(id.to_string(), (id, method));
-                }
+            if let Ok(Sent::Call { id, method, .. }) = Sent::read(&frame) {
+                self.pending.insert(id.to_string(), (id, method));
             }
             if !core.send(frame.encode()).await {
                 return false;
@@ -633,8 +617,8 @@ impl Line {
         true
     }
 
-    /// Something the gate cannot read: a bridge goes on as it is, as passive; an empty core,
-    /// which has nothing to bridge to, ends the line.
+    /// Something the gate cannot read: a bridge goes on as it is; an empty core, which has
+    /// nothing to bridge to, ends the line.
     async fn unreadable(&mut self, mode: &mut Mode, frame: Vec<u8>) -> bool {
         let Mode::Bridged(core) = mode else {
             return false;
@@ -661,9 +645,9 @@ impl Line {
     }
 
     /// Opens a channel to the sandbox's core.
-    async fn open_core(&self, work: &Work) -> Option<Core> {
+    async fn open_core(&self) -> Option<Core> {
         let bridge = self.link.made()?;
-        open_core(&bridge.sandbox, &self.command, &self.env, work.clone()).await
+        open_core(&bridge.sshd, &self.command, &self.env).await
     }
 
     /// Keeps the core's identity for when the sandbox sleeps, once it changes.
@@ -676,7 +660,7 @@ impl Line {
             return;
         };
         let kept = ClientState {
-            sandbox: bridge.work.sandbox().0.clone(),
+            sandbox: bridge.sandbox.0.clone(),
             client: self.key.clone(),
             state: identity.to_json(),
         };
@@ -736,12 +720,11 @@ fn chrono_millis() -> u64 {
 
 /// Opens a session in the sandbox running Herdr's own line, as the client asked for it.
 async fn open_core(
-    sandbox: &client::Handle<crate::bridge::Sandbox>,
+    sshd: &client::Handle<crate::bridge::Sandbox>,
     command: &[u8],
     env: &[(String, String)],
-    work: Work,
 ) -> Option<Core> {
-    let channel = sandbox.channel_open_session().await.ok()?;
+    let channel = sshd.channel_open_session().await.ok()?;
     let (mut read, write) = channel.split();
     for (name, value) in env {
         let _ = write.set_env(false, name.clone(), value.clone()).await;
@@ -758,7 +741,6 @@ async fn open_core(
         write,
         read,
         buffer: Vec::new(),
-        work,
         greeted: false,
     })
 }
@@ -773,7 +755,7 @@ async fn wake(
 ) -> Result<Woken, String> {
     let bridge = link.bridge().await?;
     let unreachable = || format!("{}'s Herdr core cannot be reached", link.sandbox());
-    let mut core = open_core(&bridge.sandbox, &command, &env, bridge.work.clone())
+    let mut core = open_core(&bridge.sshd, &command, &env)
         .await
         .ok_or_else(unreachable)?;
     let handshake = async {

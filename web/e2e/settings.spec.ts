@@ -8,6 +8,8 @@ import type {
 	CatalogChange,
 	CatalogSettings,
 	OwnedSandbox,
+	ReachSettings,
+	ReachSettingsChange,
 	Sandbox,
 	SetupEntry,
 	SharedEntry,
@@ -242,6 +244,173 @@ test.describe('an admin', () => {
 		const deleted = await member.delete('/api/me');
 		expect(deleted.ok(), await deleted.text()).toBe(true);
 		await member.dispose();
+	});
+
+	test('offers reach on 8080/tcp only, which a member is held to, then stops offering it', async ({
+		page,
+		baseURL,
+		browser
+	}) => {
+		test.setTimeout(240_000);
+		const member = await newMember(page, baseURL!, 'kira');
+		const sent: ReachSettingsChange[] = [];
+		page.on('request', (sending) => {
+			if (sending.method() === 'PUT' && sending.url().endsWith('/api/admin/settings/reach')) {
+				sent.push(sending.postDataJSON());
+			}
+		});
+		const enabled = page.getByRole('switch', { name: 'Members may ask for an address' });
+		const perMember = page.getByLabel('Sandboxes with reach per member');
+		const ports = page.getByRole('group', { name: 'Ports', exact: true });
+		const allowed = page.getByLabel('Allowed ports');
+		const context = await browser.newContext({
+			baseURL,
+			storageState: await member.storageState()
+		});
+		const kira = await context.newPage();
+		const card = kira
+			.locator('[data-slot="card"]')
+			.filter({ has: kira.locator('[data-slot="card-title"]', { hasText: /^Reach$/ }) });
+		const asking = kira.getByRole('dialog', { name: 'Ask for reach' });
+
+		try {
+			const created = await member.post('/api/sandboxes', { data: { name: 'main' } });
+			expect(created.status(), await created.text()).toBe(201);
+			await expect
+				.poll(async () => (await (await member.get('/api/sandboxes/main')).json()).state, {
+					timeout: 90_000
+				})
+				.toBe('running');
+
+			await test.step('turn reach on for any port', async () => {
+				await page.goto('/admin/settings/reach');
+				await expect(enabled).not.toBeChecked();
+				await expect(perMember).toHaveValue('1');
+				await expect(ports.getByRole('radio', { name: 'Any port' })).toBeChecked();
+				await expect(allowed).toHaveCount(0);
+				await expect(page.getByText('Set in config')).toHaveCount(0);
+				await enabled.click();
+				await save(page);
+				await expect(page.getByText('Saved the reach settings')).toBeVisible();
+			});
+
+			await test.step('the member asks while any port goes', async () => {
+				// Chromium fails loads in flight for a moment after Docker adds the sandbox's host
+				// network interface, so the page loads again until it loads whole.
+				await expect(async () => {
+					await kira.goto('/sandboxes/main');
+					await card.getByRole('button', { name: 'Ask for reach' }).click({ timeout: 5_000 });
+				}).toPass({ timeout: 60_000 });
+				await expect(asking.getByLabel('Ports')).toBeEditable();
+			});
+
+			await test.step('allow only 8080/tcp, to two sandboxes each', async () => {
+				await ports.getByRole('radio', { name: 'Only these' }).click();
+				const rule = 'At least one port, each as number/tcp or number/udp, not 22.';
+				await expect(page.getByText(rule)).toBeVisible();
+				await allowed.fill('8080/tcp 22/tcp');
+				await expect(allowed).toHaveAccessibleDescription(rule);
+				await expect(allowed).toHaveAttribute('aria-invalid', 'true');
+				await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+				await allowed.fill('8080/tcp, 8080/tcp');
+				await perMember.fill('2');
+				await save(page);
+				await expect(page.getByText('Unsaved changes')).toBeHidden();
+				await expect(allowed).toHaveValue('8080/tcp');
+			});
+
+			await test.step('the member is refused another port, with the reason', async () => {
+				await asking.getByLabel('Ports').fill('9000/udp');
+				await asking.getByRole('button', { name: 'Save reach' }).click();
+				await expect(asking.getByRole('alert')).toContainText(
+					'port 9000/udp is not offered; the admin allows 8080/tcp'
+				);
+				await expect(asking).toBeVisible();
+				await asking.getByRole('button', { name: 'Cancel' }).click();
+				await kira.reload();
+				await card.getByRole('button', { name: 'Ask for reach' }).click();
+				await expect(asking.getByRole('list', { name: 'Ports' }).getByRole('listitem')).toHaveText([
+					'8080/tcp'
+				]);
+				await expect(asking.getByRole('textbox')).toHaveCount(0);
+				await asking.getByRole('button', { name: 'Cancel' }).click();
+			});
+
+			await test.step('turn reach off, and the member is told', async () => {
+				await enabled.click();
+				await save(page);
+				await expect(page.getByText('Unsaved changes')).toBeHidden();
+				await kira.reload();
+				await expect(kira.getByText('Reach is not offered on this Corral.')).toBeVisible();
+				await expect(kira.getByRole('button', { name: 'Ask for reach' })).toHaveCount(0);
+			});
+
+			expect(sent).toEqual([
+				{ enabled: true, maxPerMember: 1, ports: 'any' },
+				{ enabled: true, maxPerMember: 2, ports: ['8080/tcp'] },
+				{ enabled: false, maxPerMember: 2, ports: ['8080/tcp'] }
+			]);
+		} finally {
+			await context.close();
+			await page.request.put('/api/admin/settings/reach', { data: {} });
+			await member.delete('/api/me');
+			await member.dispose();
+			await expect
+				.poll(
+					async () => {
+						const all: OwnedSandbox[] = await (
+							await page.request.get('/api/admin/sandboxes')
+						).json();
+						return all.filter((sandbox) => sandbox.owner.handle === 'kira').length;
+					},
+					{ timeout: 60_000 }
+				)
+				.toBe(0);
+		}
+	});
+
+	test('shows each reach setting the config sets locked, and saves only the others', async ({
+		page
+	}) => {
+		const sent: ReachSettingsChange[] = [];
+		await page.route('**/api/admin/settings/reach', async (route) => {
+			if (route.request().method() === 'GET') {
+				await route.fulfill({ json: configuredReach });
+			} else {
+				sent.push(route.request().postDataJSON());
+				await route.fulfill({
+					status: 400,
+					json: { error: 'invalid: reach.enabled is set in config' }
+				});
+			}
+		});
+		await page.goto('/admin/settings/reach');
+		const enabled = page.getByRole('switch', { name: 'Members may ask for an address' });
+		const perMember = page.getByLabel('Sandboxes with reach per member');
+		const ports = page.getByRole('group', { name: 'Ports', exact: true });
+		const allowed = page.getByLabel('Allowed ports');
+
+		await expect(perMember).toHaveValue('2');
+		await expect(perMember).toBeDisabled();
+		await expect(perMember).toHaveAccessibleDescription(/^Set in config/);
+		await expect(ports).toHaveAccessibleDescription('Set in config');
+		await expect(ports.getByRole('radio', { name: 'Only these' })).toBeChecked();
+		for (const choice of ['Any port', 'Only these']) {
+			await expect(ports.getByRole('radio', { name: choice })).toBeDisabled();
+		}
+		await expect(allowed).toHaveValue('8080/tcp 53/udp');
+		await expect(allowed).toBeDisabled();
+		await expect(enabled).toBeEnabled();
+		await expect(enabled).not.toHaveAccessibleDescription(/Set in config/);
+		await expect(page.getByText('Set in config')).toHaveCount(2);
+
+		await enabled.click();
+		await save(page);
+		await expect(page.getByRole('alert')).toHaveText('invalid: reach.enabled is set in config');
+		expect(sent).toEqual([{ enabled: true, maxPerMember: null, ports: null }]);
+		await page.getByRole('button', { name: 'Reset' }).click();
+		await expect(enabled).not.toBeChecked();
+		await expect(page.getByRole('alert')).toHaveCount(0);
 	});
 
 	test('shares a required and an offered variable, which reach a member and their sandbox', async ({
@@ -534,6 +703,12 @@ const builtin: CatalogSettings = {
 	defaultsFellBack: false,
 	shadowedImages: [],
 	shadowedSizes: []
+};
+
+const configuredReach: ReachSettings = {
+	enabled: { value: false, source: 'database' },
+	maxPerMember: { value: 2, source: 'config' },
+	ports: { value: ['8080/tcp', '53/udp'], source: 'config' }
 };
 
 /** The row of `table` whose key, or registry, is exactly `key`. */

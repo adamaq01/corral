@@ -3,12 +3,15 @@ import type {
 	CatalogSettings,
 	LimitsChange,
 	LimitsSettings,
-	LockedNumber,
+	Port,
+	ReachSettings,
+	ReachSettingsChange,
 	RegistriesSettings,
 	RegistryChange,
 	SandboxDefaults,
 	Source
 } from '#lib/api/generated/index.js';
+import { parsePorts, portLabel } from '#lib/sandbox.js';
 
 export type ImageEntry = CatalogChange['images'][number];
 export type SizeEntry = CatalogChange['sizes'][number];
@@ -51,6 +54,18 @@ export type LimitsView = {
 	maxRunning: Locked<number | null>;
 };
 
+export type AllowedPortsForm = {
+	allow: 'any' | 'only';
+	/** Between spaces or commas. */
+	text: string;
+};
+
+export type ReachView = {
+	enabled: Locked<boolean>;
+	maxPerMember: Locked<number | null>;
+	ports: Locked<AllowedPortsForm>;
+};
+
 export type RegistriesView = { registries: Row<RegistryEntry>[] };
 
 /** Catalog keys, as an input's `pattern`. */
@@ -60,6 +75,14 @@ const NUMBER = '(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)';
 export const CPU_PATTERN = `${NUMBER}m?`;
 /** Byte quantities as Corral reads them, such as `4Gi`, `512Mi` or `1G`, as an input's `pattern`. */
 export const BYTES_PATTERN = `${NUMBER}(?:[KMGTPE]i|[kMGTPE])?`;
+
+export const ALLOWED_PORTS_RULE = 'At least one port, each as number/tcp or number/udp, not 22.';
+
+/** The ports `text` lists for members to choose from; null when it lists none or breaks the rule. */
+export function allowedPorts(text: string): Port[] | null {
+	const ports = parsePorts(text, Infinity);
+	return ports?.length ? ports : null;
+}
 
 export function catalogView(settings: CatalogSettings): CatalogView {
 	const named = settings.namedImages;
@@ -108,8 +131,8 @@ export function catalogChange(view: CatalogView): CatalogChange {
 
 export function limitsView(settings: LimitsSettings): LimitsView {
 	return {
-		maxSandboxesPerMember: lockedNumber(settings.maxSandboxesPerMember),
-		maxRunning: lockedNumber(settings.maxRunning)
+		maxSandboxesPerMember: locked(settings.maxSandboxesPerMember),
+		maxRunning: locked(settings.maxRunning)
 	};
 }
 
@@ -117,6 +140,27 @@ export function limitsChange(view: LimitsView): LimitsChange {
 	return {
 		maxSandboxesPerMember: unlocked(view.maxSandboxesPerMember),
 		maxRunning: unlocked(view.maxRunning)
+	};
+}
+
+export function reachView(settings: ReachSettings): ReachView {
+	const { value, source } = settings.ports;
+	const ports: AllowedPortsForm =
+		value === 'any' ? { allow: 'any', text: '' } : { allow: 'only', text: value.join(' ') };
+	return {
+		enabled: locked(settings.enabled),
+		maxPerMember: locked(settings.maxPerMember),
+		ports: locked({ value: ports, source })
+	};
+}
+
+export function reachChange(view: ReachView): ReachSettingsChange {
+	const ports = unlocked(view.ports);
+	return {
+		enabled: unlocked(view.enabled),
+		maxPerMember: unlocked(view.maxPerMember),
+		ports:
+			ports && (ports.allow === 'any' ? 'any' : (allowedPorts(ports.text) ?? []).map(portLabel))
 	};
 }
 
@@ -184,7 +228,7 @@ function kept<T>(rows: Row<T>[]): T[] {
 	return rows.flatMap((row) => (row.state === 'editable' ? [row.entry] : []));
 }
 
-function lockedNumber({ value, source }: LockedNumber): Locked<number | null> {
+function locked<T>({ value, source }: { value: T; source: Source }): Locked<T> {
 	return { value, locked: source === 'config' };
 }
 

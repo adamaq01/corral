@@ -1,11 +1,10 @@
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use corral_core::domain::{
-    Repository, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey, TokenHash, UserId,
+    Port, ReachRequest, Repository, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey,
+    TokenHash, UserId,
 };
-use corral_core::ports::{Changed, SandboxRepo};
+use corral_core::ports::{Changed, SandboxRepo, past_reach_allowance};
 use corral_core::{Error, Result};
 use uuid::Uuid;
 
@@ -17,8 +16,8 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "select id, owner, name, image, size, created_at, started_at, setup_changed_at, \
-             delete_at, idle_timeout_secs, keep_awake_until, repository_url, repository_branch \
-             from sandboxes ",
+             delete_at, repository_url, repository_branch, reach_ports, reach_changed_at, \
+             reach_applied from sandboxes ",
             $rest
         )
     };
@@ -35,10 +34,11 @@ struct SandboxRow {
     started_at: Option<DateTime<Utc>>,
     setup_changed_at: Option<DateTime<Utc>>,
     delete_at: Option<DateTime<Utc>>,
-    idle_timeout_secs: Option<i64>,
-    keep_awake_until: Option<DateTime<Utc>>,
     repository_url: Option<String>,
     repository_branch: Option<String>,
+    reach_ports: Option<String>,
+    reach_changed_at: Option<DateTime<Utc>>,
+    reach_applied: Option<String>,
 }
 
 impl TryFrom<SandboxRow> for Sandbox {
@@ -55,12 +55,6 @@ impl TryFrom<SandboxRow> for Sandbox {
             started_at: row.started_at,
             setup_changed_at: row.setup_changed_at,
             delete_at: row.delete_at,
-            idle_timeout: row
-                .idle_timeout_secs
-                .map(|secs| u64::try_from(secs).map(Duration::from_secs))
-                .transpose()
-                .map_err(|err| Error::internal("stored idle timeout", err))?,
-            keep_awake_until: row.keep_awake_until,
             repository: row
                 .repository_url
                 .map(|url| {
@@ -70,8 +64,26 @@ impl TryFrom<SandboxRow> for Sandbox {
                     )
                 })
                 .transpose()?,
+            reach: row.reach_ports.as_deref().map(stored_reach).transpose()?,
+            reach_changed_at: row.reach_changed_at,
+            reach_applied: row.reach_applied.as_deref().map(stored_reach).transpose()?,
         })
     }
+}
+
+/// The ports as a JSON list of their text, such as `["8080/tcp"]`.
+fn reach_ports(reach: &ReachRequest) -> String {
+    let ports: Vec<String> = reach.ports().iter().map(ToString::to_string).collect();
+    serde_json::Value::from(ports).to_string()
+}
+
+fn stored_reach(text: &str) -> Result<ReachRequest> {
+    let ports: Vec<String> = parsed("reach", serde_json::from_str(text))?;
+    let ports = ports
+        .iter()
+        .map(|port| parsed("reach", Port::parse(port)))
+        .collect::<Result<_>>()?;
+    parsed("reach", ReachRequest::new(ports))
 }
 
 #[async_trait]
@@ -121,7 +133,8 @@ impl SandboxRepo for Store {
                 .await?;
             sqlx::query(
                 "insert into sandboxes (id, owner, name, image, size, created_at, \
-                 repository_url, repository_branch) values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 repository_url, repository_branch, reach_ports, reach_changed_at) \
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&sandbox.id.0)
             .bind(sandbox.owner.0)
@@ -131,6 +144,8 @@ impl SandboxRepo for Store {
             .bind(sandbox.created_at)
             .bind(sandbox.repository.as_ref().map(Repository::url))
             .bind(sandbox.repository.as_ref().and_then(Repository::branch))
+            .bind(sandbox.reach.as_ref().map(reach_ports))
+            .bind(sandbox.reach_changed_at)
             .execute(&mut *tx)
             .await?;
             let count: i64 = sqlx::query_scalar("select count(*) from sandboxes where owner = $1")
@@ -201,15 +216,20 @@ impl SandboxRepo for Store {
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
+        reach: Option<&ReachRequest>,
     ) -> Result<()> {
         on_pool!(self.pool, |pool| {
-            sqlx::query("update sandboxes set started_at = $2, token_hash = $3 where id = $1")
-                .bind(&id.0)
-                .bind(at)
-                .bind(token.as_str())
-                .execute(pool)
-                .await
-                .map(drop)
+            sqlx::query(
+                "update sandboxes set started_at = $2, token_hash = $3, reach_applied = $4 \
+                 where id = $1",
+            )
+            .bind(&id.0)
+            .bind(at)
+            .bind(token.as_str())
+            .bind(reach.map(reach_ports))
+            .execute(pool)
+            .await
+            .map(drop)
         })
         .map_err(db_error)
     }
@@ -286,36 +306,65 @@ impl SandboxRepo for Store {
         rows.into_iter().map(Sandbox::try_from).collect()
     }
 
-    async fn set_idle_timeout(&self, id: &SandboxId, timeout: Option<Duration>) -> Result<()> {
-        let secs = timeout
-            .map(|timeout| i64::try_from(timeout.as_secs()))
-            .transpose()
-            .map_err(|err| Error::Invalid(format!("an idle timeout that long: {err}")))?;
-        on_pool!(self.pool, |pool| {
-            sqlx::query("update sandboxes set idle_timeout_secs = $2 where id = $1")
-                .bind(&id.0)
-                .bind(secs)
-                .execute(pool)
-                .await
-                .map(drop)
-        })
-        .map_err(db_error)
-    }
-
-    async fn set_keep_awake_until(
+    async fn set_reach(
         &self,
         id: &SandboxId,
-        until: Option<DateTime<Utc>>,
+        reach: Option<&ReachRequest>,
+        at: DateTime<Utc>,
+        max_per_member: Option<usize>,
     ) -> Result<()> {
-        on_pool!(self.pool, |pool| {
-            sqlx::query("update sandboxes set keep_awake_until = $2 where id = $1")
+        let max = reach
+            .and(max_per_member)
+            .map(|max| i64::try_from(max).unwrap_or(i64::MAX));
+        let admitted = on_pool!(self.pool, |pool| async {
+            let mut tx = pool.begin().await?;
+            // Writing the owner's row first serializes reach changes for one owner, so the count
+            // below sees every committed reach of theirs.
+            sqlx::query(
+                "update users set default_sandbox = default_sandbox \
+                 where id = (select owner from sandboxes where id = $1)",
+            )
+            .bind(&id.0)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(max) = max {
+                let had: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                    "select reach_ports, reach_applied from sandboxes where id = $1",
+                )
                 .bind(&id.0)
-                .bind(until)
-                .execute(pool)
-                .await
-                .map(drop)
-        })
-        .map_err(db_error)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if had == Some((None, None)) {
+                    let count: i64 = sqlx::query_scalar(
+                        "select count(*) from sandboxes \
+                         where (reach_ports is not null or reach_applied is not null) \
+                         and owner = (select owner from sandboxes where id = $1)",
+                    )
+                    .bind(&id.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if count >= max {
+                        return Ok(false);
+                    }
+                }
+            }
+            sqlx::query(
+                "update sandboxes set reach_ports = $2, reach_changed_at = $3 where id = $1",
+            )
+            .bind(&id.0)
+            .bind(reach.map(reach_ports))
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        }
+        .await)
+        .map_err(db_error)?;
+        match max_per_member {
+            Some(max) if !admitted => Err(past_reach_allowance(max)),
+            _ => Ok(()),
+        }
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

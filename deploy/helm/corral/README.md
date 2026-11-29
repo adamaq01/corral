@@ -48,12 +48,13 @@ In the release namespace:
 In the sandbox namespace (`<release>-sandboxes` by default, created by the chart unless
 `sandboxes.namespace.create` is false):
 
-- A Role for Corral: Sandboxes, Secrets and PersistentVolumeClaims, reading Pods and Events. A
-  Role for the gate: exec into Pods, nothing more.
+- A Role for Corral: Sandboxes, Secrets, PersistentVolumeClaims and Services, reading Pods and
+  Events. A Role for the gate: exec into Pods, nothing more.
 - The ServiceAccount sandboxes run as, with no token mounted.
 
 Corral then makes, for each sandbox, a `Sandbox`, its home claim `home-<id>` and the Secrets
-`<id>-env` and `<id>-home`. The id is `<handle>-<sandbox>-<6 hex>` (`sbx-<12 hex>` for an older
+`<id>-env` and `<id>-home`, and for a sandbox with reach a Service `<id>-reach` (see
+[Reach](#reach)). The id is `<handle>-<sandbox>-<6 hex>` (`sbx-<12 hex>` for an older
 sandbox), and each of these objects and the pod carry the labels and annotations
 `corral.adamaq01.fr/owner` (the handle), `corral.adamaq01.fr/user-id` and
 `corral.adamaq01.fr/sandbox` (the name), so a released volume tells whose it was. The pod runs
@@ -81,6 +82,8 @@ cluster access. The chart does not install agent-sandbox or the CloudNativePG op
   `networkPolicy.enabled: false` only where something else keeps them apart.
 - For `database.kind: cnpg`, the [CloudNativePG](https://cloudnative-pg.io) operator, 1.23 or
   later for `database.cnpg.enablePDB: false`.
+- For reach, a load balancer that gives LoadBalancer Services addresses on the home network, such
+  as MetalLB.
 
 ## Install
 
@@ -289,8 +292,8 @@ the gate's. At `info`, the default, they have:
   removed, and per sign-in, a failed one at `warn`
 
 `logLevel` sets both, and takes `tracing` directives: a level, then `target=level` pairs.
-`info,corral_api=debug,corral_frontdoor_gate=debug` adds the requests for the web UI's files,
-probes and sandboxes' activity reports, and the SSH connections that fail or never authenticate.
+`info,corral_api=debug,corral_frontdoor_gate=debug` adds the requests for the web UI's files and
+probes, and the SSH connections that fail or never authenticate.
 `corral_engine_agent_sandbox=debug` shows each Kubernetes resource the engine applies or patches.
 
 Nothing in the logs is a secret or a member's value: no password, token, setup value, query
@@ -298,21 +301,14 @@ string, request body, or anything an SSH session carries.
 
 ## Operating it
 
-- A sandbox sleeps after `idle.timeoutSecs` with no work, and wakes on the next SSH login. Work
-  is what a person does through SSH (typing, commands, file transfers, traffic through a forward)
-  or the sandbox's own processor and network use, which it reports to Corral every
-  `idle.reportIntervalSecs`; a report is work past `idle.busyCpuPercent` of one core or
-  `idle.busyNetworkBytesPerSec`. An open but untouched connection, a forward with no traffic, and
-  Herdr staying connected do not keep it awake. While it sleeps the gate answers Herdr for it,
-  with no terminals, and the first terminal opened there wakes it.
-- Each sandbox's page sets its own idle timeout, up to `idle.maxTimeoutSecs`, and keeps it awake
-  up to `idle.maxKeepAwakeSecs` ahead; `corral keep-awake 4h` inside does the same. A sandbox
-  that reports nothing, such as one started before an upgrade to this version, stays awake until
-  it is restarted, and Corral logs that it does.
+- A sandbox sleeps when its member puts it to sleep (Sleep on its page, or `corral sleep` inside
+  it) or when `corral delete` schedules its deletion, and wakes on the next SSH login. Corral never
+  puts a sandbox to sleep on its own. While it sleeps the gate answers Herdr for it, with no
+  terminals: Herdr reconnecting does not wake it, and the first terminal opened there does.
 - A sandbox pod's init container runs as root, only the overlay's static `corral-init`, which
   writes the sandbox user's account files; the sandbox container runs as uid 1000. The sandbox
   namespace enforces the `baseline` Pod Security level, which allows both.
-- The `corral` command in a sandbox (`corral status`, `restart`, `stop`, `delete --confirm`)
+- The `corral` command in a sandbox (`corral status`, `restart`, `sleep`, `delete --confirm`)
   reaches Corral's API at its Service, `http://<release>.<namespace>.svc`, which the
   NetworkPolicy leaves open on the HTTP port.
 - Users can also name an image of their own once the admin allows it in Settings or
@@ -335,6 +331,33 @@ string, request body, or anything an SSH session carries.
 - The gate faces the internet. A connection has a minute to authenticate and 6 attempts, at most
   64 connections wait to authenticate at once per gate pod, and each connection holds at most 64
   channels and 16 remote forwards. Public keys and opkssh certificates are the only logins.
+
+## Reach
+
+A sandbox with reach answers at an address of its own on the home network, on the ports its
+member asked for, each TCP or UDP. Corral gives it a Service of type LoadBalancer, `<id>-reach` in
+the sandbox namespace, with those ports and a selector on its pod, and reads the address back
+from the Service once the load balancer assigns one; until then Corral reports the address as
+pending. The Service is owned by the sandbox's `Sandbox`, so it goes with it, and Corral makes
+and removes it with the Services rule of its Role in the sandbox namespace.
+
+With MetalLB, `reach.addressPool` names the address pool the Services take their address from,
+as their `metallb.io/address-pool` annotation:
+
+```yaml
+reach:
+  addressPool: default
+```
+
+`reach.loadBalancerClass` and `reach.annotations` go on each Service too, for another load
+balancer or more of its annotations. `reach.enabled`, `reach.maxPerMember` and `reach.ports`
+decide whether members may ask for reach, for how many sandboxes each, and on which ports, and
+lock those settings in Settings.
+
+A change to a sandbox's ports takes effect at its next start from sleep, which applies its
+Service, and a removed reach removes the Service at that start. The address stays as long as the
+Service does, through sleep and wake. Asleep, the sandbox does not answer on it. The Services use
+`externalTrafficPolicy: Local`, so a sandbox sees each client's own address.
 
 ## Lockout behind a tunnel
 
@@ -397,7 +420,7 @@ the pod CIDR of the one node the client is pinned to, exempts less.
   manifests against the Kubernetes schemas, checks the rendered config with
   `corral-server config check`, and runs the unit tests in `tests/`.
 - `deploy/helm/e2e.sh` installs the chart into a kind cluster with agent-sandbox and walks
-  through sign-in, SSH, port forwarding, idle sleep and wake; `deploy/helm/e2e.sh all` adds
+  through sign-in, SSH, port forwarding, sleep and wake; `deploy/helm/e2e.sh all` adds
   upgrade, uninstall and reinstall.
 
 `just chart` and `just e2e-kind` run them; [docs/testing.md](../../../docs/testing.md) has the

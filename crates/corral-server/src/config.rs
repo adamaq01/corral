@@ -4,19 +4,18 @@ mod quantity;
 pub use catalog::ConfiguredCatalog;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use corral_core::app::{Configured, Registry, Source};
-use corral_core::domain::IdleLimits;
+use corral_core::app::{AllowedPorts, Configured, Registry, Source};
+use corral_core::domain::Port;
 use corral_engine_agent_sandbox::AgentSandboxConfig;
 use corral_engine_docker::DockerConfig;
 use corral_frontdoor_gate::GateConfig;
 use corral_identity_oidc::OidcConfig;
 use corral_secrets_vault::VaultConfig;
 use serde::Deserialize;
+use serde::de::{self, Deserializer};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,12 +28,12 @@ pub struct Config {
     #[serde(default)]
     pub engine: Engine,
     #[serde(default)]
-    pub idle: Idle,
-    #[serde(default)]
     pub frontdoor: FrontDoor,
     pub ssh: Ssh,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub reach: Reach,
     #[serde(default)]
     pub catalog: ConfiguredCatalog,
     #[serde(default)]
@@ -157,50 +156,6 @@ impl Default for Engine {
     }
 }
 
-/// When a sandbox with no work is put to sleep, for every engine.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Idle {
-    /// How long a sandbox whose owner chose no timeout stays awake without work.
-    pub timeout_secs: u64,
-    /// The longest timeout an owner may choose.
-    pub max_timeout_secs: u64,
-    /// How far ahead an owner may keep a sandbox awake.
-    pub max_keep_awake_secs: u64,
-    /// How often running sandboxes are checked.
-    pub check_interval_secs: NonZeroU64,
-    /// How often each sandbox reports what it used.
-    pub report_interval_secs: NonZeroU64,
-    /// A report interval is work when the sandbox used this much of one core on average.
-    pub busy_cpu_percent: f64,
-    /// Or when its network traffic, in and out, averaged this many bytes a second.
-    pub busy_network_bytes_per_sec: u64,
-}
-
-impl Default for Idle {
-    fn default() -> Self {
-        Self {
-            timeout_secs: 1800,
-            max_timeout_secs: 24 * 3600,
-            max_keep_awake_secs: 7 * 24 * 3600,
-            check_interval_secs: const { NonZeroU64::new(60).unwrap() },
-            report_interval_secs: const { NonZeroU64::new(60).unwrap() },
-            busy_cpu_percent: 2.0,
-            busy_network_bytes_per_sec: 4096,
-        }
-    }
-}
-
-impl Idle {
-    pub fn limits(&self) -> IdleLimits {
-        IdleLimits {
-            default_timeout: Duration::from_secs(self.timeout_secs),
-            max_timeout: Duration::from_secs(self.max_timeout_secs),
-            max_keep_awake: Duration::from_secs(self.max_keep_awake_secs),
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum FrontDoor {
@@ -240,6 +195,45 @@ pub struct Limits {
     pub max_running: Option<usize>,
 }
 
+/// A reach setting the config leaves out is the admin's to set in the web UI.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reach {
+    pub enabled: Option<bool>,
+    pub max_per_member: Option<usize>,
+    /// `"any"`, or a list such as `["8080/tcp", "53/udp"]`.
+    #[serde(deserialize_with = "allowed_ports")]
+    pub ports: Option<AllowedPorts>,
+}
+
+fn allowed_ports<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AllowedPorts>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Word(String),
+        List(Vec<String>),
+    }
+    let allowed = match Written::deserialize(deserializer)? {
+        Written::Word(word) if word == "any" => AllowedPorts::Any,
+        Written::Word(word) => {
+            return Err(de::Error::custom(format!(
+                "ports is \"any\" or a list such as [\"8080/tcp\"], not {word:?}"
+            )));
+        }
+        Written::List(ports) => AllowedPorts::Only(
+            ports
+                .iter()
+                .map(|port| Port::parse(port))
+                .collect::<corral_core::Result<_>>()
+                .map_err(de::Error::custom)?,
+        ),
+    };
+    allowed.check().map_err(de::Error::custom)?;
+    Ok(Some(allowed))
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -249,21 +243,14 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)?;
-        let idle = &config.idle;
-        ensure!(
-            idle.timeout_secs <= idle.max_timeout_secs,
-            "[idle] timeout_secs ({}) is past max_timeout_secs ({})",
-            idle.timeout_secs,
-            idle.max_timeout_secs
-        );
-        ensure!(
-            idle.busy_cpu_percent.is_finite() && idle.busy_cpu_percent > 0.0,
-            "[idle] busy_cpu_percent must be above 0"
-        );
         let limits = &config.limits;
         ensure!(
             limits.max_sandboxes_per_member != Some(0) && limits.max_running != Some(0),
             "[limits] must be at least 1"
+        );
+        ensure!(
+            config.reach.max_per_member != Some(0),
+            "[reach] max_per_member must be at least 1"
         );
         ensure!(
             config.identity.local.is_some() || config.identity.oidc.is_some(),
@@ -286,7 +273,8 @@ impl Config {
         Ok(config)
     }
 
-    /// What the config sets of the catalog, limits and registries, which settings show locked.
+    /// What the config sets of the catalog, limits, reach and registries, which settings show
+    /// locked.
     #[must_use]
     pub fn configured(&self) -> Configured {
         let catalog = &self.catalog;
@@ -308,13 +296,20 @@ impl Config {
                     source: Source::Config,
                 })
                 .collect(),
+            reach_enabled: self.reach.enabled,
+            reach_max_per_member: self.reach.max_per_member,
+            reach_ports: self.reach.ports.clone(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use corral_core::app::{Registry, Source};
+    use std::collections::BTreeMap;
+
+    use corral_core::app::{AllowedPorts, Registry, Source};
+    use corral_core::domain::Port;
+    use corral_engine_agent_sandbox::ReachConfig;
     use corral_identity_oidc::ExpiryPolicy;
     use corral_secrets_vault::VaultAuth;
 
@@ -359,9 +354,6 @@ mod tests {
             Engine::Docker(docker) if docker.network == "corral-sandboxes"
         ));
         assert!(config.limits.max_running.is_none());
-        assert_eq!(config.idle.check_interval_secs.get(), 60);
-        assert_eq!(config.idle.report_interval_secs.get(), 60);
-        assert_eq!(config.idle.timeout_secs, 1800);
         assert_eq!(config.ssh.public_port, 48291);
         assert!(config.limits.max_sandboxes_per_member.is_none());
         assert_eq!(config.ssh.wake_deadline_secs, 20);
@@ -395,6 +387,7 @@ mod tests {
         };
         assert_eq!(agent.namespace, "corral-sandboxes");
         assert_eq!(agent.storage_class.as_deref(), Some("tns-csi-nvmeof"));
+        assert_eq!(agent.reach.address_pool.as_deref(), Some("default"));
         assert!(matches!(config.secrets, Secrets::Database {}));
         let sizes: Vec<_> = configured
             .sizes
@@ -448,6 +441,57 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(config.engine, Engine::Docker(docker) if docker.network == "lan"));
+    }
+
+    #[test]
+    fn agent_sandbox_reach_names_its_pool_and_otherwise_leaves_it_to_the_load_balancer() {
+        let agent = |reach: &str| {
+            let text = format!(
+                "{MINIMAL}\n[engine]\nkind = \"agent-sandbox\"\nnamespace = \"n\"\n\
+                 service_account = \"s\"\n{reach}"
+            );
+            match Config::parse(&text).unwrap().engine {
+                Engine::AgentSandbox(agent) => agent.reach,
+                Engine::Docker(_) => panic!("{text}"),
+            }
+        };
+        assert_eq!(agent(""), ReachConfig::default());
+        assert_eq!(
+            agent(
+                "[engine.reach]\naddress_pool = \"default\"\n\
+                 load_balancer_class = \"metallb.io/metallb\"\n\
+                 annotations = { \"lan.example/team\" = \"home\" }"
+            ),
+            ReachConfig {
+                address_pool: Some("default".to_owned()),
+                load_balancer_class: Some("metallb.io/metallb".to_owned()),
+                annotations: BTreeMap::from([("lan.example/team".to_owned(), "home".to_owned())]),
+            }
+        );
+        let message = rejection(&format!(
+            "{MINIMAL}\n[engine]\nkind = \"agent-sandbox\"\nnamespace = \"n\"\n\
+             service_account = \"s\"\n[engine.reach]\npool = \"default\""
+        ));
+        assert!(message.contains("unknown field `pool`"), "{message}");
+    }
+
+    #[test]
+    fn the_docker_host_address_is_read_and_defaults_to_every_address() {
+        let docker = |text: &str| match Config::parse(text).unwrap().engine {
+            Engine::Docker(docker) => docker.host_address.to_string(),
+            Engine::AgentSandbox(_) => panic!("{text}"),
+        };
+        assert_eq!(docker(MINIMAL), "0.0.0.0");
+        assert_eq!(
+            docker(&format!(
+                "{MINIMAL}\n[engine]\nkind = \"docker\"\nhost_address = \"192.168.1.10\""
+            )),
+            "192.168.1.10"
+        );
+        let message = rejection(&format!(
+            "{MINIMAL}\n[engine]\nkind = \"docker\"\nhost_address = \"corral.lan\""
+        ));
+        assert!(message.contains("invalid IP address syntax"), "{message}");
     }
 
     #[test]
@@ -728,29 +772,80 @@ mod tests {
     }
 
     #[test]
-    fn idle_settings_are_checked() {
-        for (setting, expected) in [
-            ("check_interval_secs = 0", "check_interval_secs"),
-            ("report_interval_secs = 0", "report_interval_secs"),
+    fn reach_is_read_into_configured() {
+        let reach = |text: &str| {
+            let configured = Config::parse(text).unwrap().configured();
             (
-                "timeout_secs = 7200\nmax_timeout_secs = 3600",
-                "past max_timeout_secs",
-            ),
-            ("busy_cpu_percent = 0.0", "busy_cpu_percent"),
+                configured.reach_enabled,
+                configured.reach_max_per_member,
+                configured.reach_ports,
+            )
+        };
+        let port = |text| Port::parse(text).unwrap();
+        assert_eq!(reach(MINIMAL), (None, None, None));
+        assert_eq!(
+            reach(&format!(
+                "{MINIMAL}\n[reach]\nenabled = true\nmax_per_member = 2\n\
+                 ports = [\"8080/tcp\", \"53/udp\"]"
+            )),
             (
-                "probe_interval_secs = 60",
-                "unknown field `probe_interval_secs`",
+                Some(true),
+                Some(2),
+                Some(AllowedPorts::Only(vec![port("8080/tcp"), port("53/udp")]))
+            )
+        );
+        assert_eq!(
+            reach(&format!("{MINIMAL}\n[reach]\nports = \"any\"")),
+            (None, None, Some(AllowedPorts::Any))
+        );
+        assert_eq!(
+            reach(&format!("{MINIMAL}\n[reach]\nenabled = false")),
+            (Some(false), None, None)
+        );
+    }
+
+    #[test]
+    fn a_bad_port_in_reach_is_refused() {
+        for (reach, expected) in [
+            (r#"ports = ["22/tcp"]"#, "port 22 is the sandbox's SSH port"),
+            (
+                r#"ports = ["8080/tcp", "http"]"#,
+                r#"port "http" must be a number and tcp or udp, such as 8080/tcp"#,
             ),
+            (
+                r#"ports = ["70000/udp"]"#,
+                "port 70000/udp must be from 1 to 65535",
+            ),
+            (
+                r#"ports = ["8080/tcp", "8080/tcp"]"#,
+                "port 8080/tcp is listed twice",
+            ),
+            ("ports = []", "reach.ports lists no port"),
+            (
+                r#"ports = "all""#,
+                r#"ports is "any" or a list such as ["8080/tcp"], not "all""#,
+            ),
+            (
+                "max_per_member = 0",
+                "[reach] max_per_member must be at least 1",
+            ),
+            (r#"address = "10.0.0.5""#, "unknown field `address`"),
         ] {
-            let message = rejection(&format!("{MINIMAL}\n[idle]\n{setting}"));
-            assert!(message.contains(expected), "{setting}: {message}");
+            let message = rejection(&format!("{MINIMAL}\n[reach]\n{reach}"));
+            assert!(message.contains(expected), "{reach}: {message}");
         }
     }
 
     #[test]
+    fn an_idle_section_is_refused() {
+        let message = rejection(&format!("{MINIMAL}\n[idle]\ntimeout_secs = 1800"));
+        assert!(message.contains("unknown field `idle`"), "{message}");
+    }
+
+    #[test]
     fn misspelled_fields_are_rejected() {
-        let message = rejection(&format!("{MINIMAL}\n[idle]\ntimeout = 3"));
-        assert!(message.contains("timeout"), "{message}");
+        let message = rejection(&format!("{MINIMAL}\n[limits]\nmax_runing = 3"));
+        assert!(message.contains("max_runing"), "{message}");
         let message = rejection(&format!("{MINIMAL}\n[access]\nmember_group = \"x\""));
         assert!(message.contains("access"), "{message}");
     }

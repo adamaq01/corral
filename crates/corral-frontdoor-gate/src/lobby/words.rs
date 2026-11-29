@@ -10,6 +10,12 @@ const MIB: u64 = 1 << 20;
 
 pub(crate) const ANOTHER_IMAGE: &str = "Another image";
 
+pub(crate) const REACH: &str = "Give it an address on the home network, on the ports you list.";
+
+pub(crate) const PORTS_RULE: &str = "Up to 16 ports, each as number/tcp or number/udp, not 22.";
+
+pub(crate) const PORTS: &str = "Ports to reach it on, or empty for none:";
+
 pub(crate) fn image(image: &ImageChoice) -> String {
     format!("{} ({})", image.label, image.key)
 }
@@ -79,6 +85,7 @@ pub(crate) fn step(step: &Step) -> &'static str {
         Step::Size => "Size",
         Step::Setup => "Setup",
         Step::Repository(_) => "Repository",
+        Step::Reach => "Reach",
         Step::Summary | Step::Making(_) | Step::Failed(_) => "Summary",
     }
 }
@@ -119,6 +126,22 @@ pub(crate) fn chosen_repository(installer: &Installer) -> String {
         },
         None => "none".to_owned(),
     }
+}
+
+pub(crate) fn chosen_reach(installer: &Installer) -> String {
+    match installer.reach() {
+        Some(reach) => {
+            let ports: Vec<String> = reach.ports().iter().map(ToString::to_string).collect();
+            ports.join(", ")
+        }
+        None => "none".to_owned(),
+    }
+}
+
+/// The only ports the sandbox may ask for, when the admin limits them.
+pub(crate) fn allowed_ports(installer: &Installer) -> Option<String> {
+    let allowed = installer.offer.reach.as_ref()?.ports.as_ref()?;
+    Some(format!("The admin allows {}.", allowed.join(", ")))
 }
 
 pub(crate) fn progress(installer: &Installer, phase: Phase) -> String {

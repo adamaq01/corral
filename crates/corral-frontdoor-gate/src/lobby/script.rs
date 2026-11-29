@@ -79,7 +79,7 @@ async fn spec(from_client: &mut FromClient) -> Result<Spec, String> {
 #[cfg(test)]
 mod tests {
     use super::is_script;
-    use crate::api::{RepositorySpec, Spec};
+    use crate::api::{ReachSpec, RepositorySpec, Spec};
 
     #[test]
     fn only_corral_new_itself_is_the_script() {
@@ -93,9 +93,16 @@ mod tests {
     fn a_spec_takes_every_field_or_none_and_refuses_others() {
         let full: Spec = serde_json::from_str(
             r#"{"image": "dev", "size": "roomy", "setup": ["GH_TOKEN", ".gitconfig"],
-                "repository": {"url": "git@github.com:me/x.git", "branch": "main"}}"#,
+                "repository": {"url": "git@github.com:me/x.git", "branch": "main"},
+                "reach": {"ports": ["8080/tcp", "9000/udp"]}}"#,
         )
         .unwrap();
+        assert_eq!(
+            full.reach,
+            Some(ReachSpec {
+                ports: vec!["8080/tcp".to_owned(), "9000/udp".to_owned()],
+            })
+        );
         assert_eq!(
             (full.image.as_deref(), full.size.as_deref()),
             (Some("dev"), Some("roomy"))
@@ -112,6 +119,10 @@ mod tests {
         for (spec, unknown) in [
             (r#"{"sizes": "roomy"}"#, "sizes"),
             (r#"{"repository": {"url": "x", "ref": "main"}}"#, "ref"),
+            (
+                r#"{"reach": {"ports": ["8080/tcp"], "address": "10.0.0.9"}}"#,
+                "address",
+            ),
         ] {
             let error = serde_json::from_str::<Spec>(spec).unwrap_err();
             assert!(

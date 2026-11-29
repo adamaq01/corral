@@ -507,10 +507,13 @@ const API_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/sandboxes/main"),
     ("DELETE", "/api/sandboxes/main"),
     ("POST", "/api/sandboxes/main/wake"),
+    ("POST", "/api/sandboxes/main/sleep"),
     ("POST", "/api/sandboxes/main/stop"),
     ("POST", "/api/sandboxes/main/restart"),
     ("POST", "/api/sandboxes/main/default"),
     ("DELETE", "/api/sandboxes/main/deletion"),
+    ("PUT", "/api/sandboxes/main/reach"),
+    ("DELETE", "/api/sandboxes/main/reach"),
     ("GET", "/api/keys"),
     ("POST", "/api/keys"),
     ("DELETE", "/api/keys/00000000-0000-0000-0000-000000000000"),
@@ -567,6 +570,7 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
     ("GET", "/api/admin/sandboxes", None),
     ("GET", "/api/admin/sandboxes/adam/main", None),
     ("DELETE", "/api/admin/sandboxes/adam/main", None),
+    ("POST", "/api/admin/sandboxes/adam/main/sleep", None),
     ("POST", "/api/admin/sandboxes/adam/main/stop", None),
     ("POST", "/api/admin/sandboxes/adam/main/restart", None),
     ("POST", "/api/admin/sandboxes/adam/main/wake", None),
@@ -581,6 +585,12 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
         "PUT",
         "/api/admin/settings/limits",
         Some(r#"{"maxRunning": 9}"#),
+    ),
+    ("GET", "/api/admin/settings/reach", None),
+    (
+        "PUT",
+        "/api/admin/settings/reach",
+        Some(r#"{"enabled": true}"#),
     ),
     ("GET", "/api/admin/settings/registries", None),
     ("PUT", "/api/admin/settings/registries", Some("[]")),
@@ -675,16 +685,8 @@ async fn create_then_list_shows_the_ssh_username() {
         "createdAt": created["createdAt"],
         "staleSetup": false,
         "deleteAt": null,
-        "idle": {
-            "timeoutSecs": 1800,
-            "chosen": false,
-            "defaultTimeoutSecs": 1800,
-            "minTimeoutSecs": 60,
-            "maxTimeoutSecs": 4 * 3600,
-            "keepAwakeUntil": null,
-            "maxKeepAwakeSecs": 24 * 3600,
-        },
         "repository": null,
+        "reach": null,
     });
     assert_eq!(created, expected);
     assert_eq!(adam.get("/api/sandboxes").await.json(), json!([expected]));
@@ -700,8 +702,44 @@ async fn create_then_list_shows_the_ssh_username() {
             "defaultsWithdrawn": false,
             "maxSandboxes": MAX_SANDBOXES,
             "ssh": { "host": "corral.example.com", "port": 48291 },
+            "reach": { "offered": false, "ports": "any" },
         })
     );
+}
+
+#[tokio::test]
+async fn the_catalog_says_whether_reach_is_offered_and_on_which_ports() {
+    let corral = Corral::new();
+    let mut root = corral.signed_in("root", Role::Admin).await;
+    let mut adam = corral.signed_in("adam", Role::Member).await;
+    let only = json!([
+        { "number": 8080, "protocol": "tcp" },
+        { "number": 53, "protocol": "udp" },
+    ]);
+    for (settings, offer) in [
+        (
+            json!({ "enabled": true }),
+            json!({ "offered": true, "ports": "any" }),
+        ),
+        (
+            json!({ "enabled": true, "ports": ["8080/tcp", "53/udp"] }),
+            json!({ "offered": true, "ports": only }),
+        ),
+        (
+            json!({ "enabled": false, "ports": ["8080/tcp", "53/udp"] }),
+            json!({ "offered": false, "ports": only }),
+        ),
+    ] {
+        let set = root
+            .call("PUT", "/api/admin/settings/reach", Some(settings.clone()))
+            .await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "{}", set.text());
+        assert_eq!(
+            adam.get("/api/catalog").await.json()["reach"],
+            offer,
+            "{settings}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -887,12 +925,16 @@ async fn sandbox_actions_reach_the_engine() {
     for name in ["main", "spare"] {
         adam.post("/api/sandboxes", json!({ "name": name })).await;
     }
-    let stop = adam.call("POST", "/api/sandboxes/main/stop", None).await;
-    assert_eq!(stop.status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        adam.get("/api/sandboxes/main").await.json()["state"],
-        "sleeping"
-    );
+    for (name, action) in [("main", "sleep"), ("spare", "stop")] {
+        let path = format!("/api/sandboxes/{name}/{action}");
+        let sleep = adam.call("POST", &path, None).await;
+        assert_eq!(sleep.status, StatusCode::NO_CONTENT, "{path}");
+        assert_eq!(
+            adam.get(&format!("/api/sandboxes/{name}")).await.json()["state"],
+            "sleeping",
+            "{path}"
+        );
+    }
 
     corral.world.engine.set_waking(true);
     let waking = adam.call("POST", "/api/sandboxes/main/wake", None).await;
@@ -1550,7 +1592,7 @@ async fn admins_see_what_runs_any_sandbox() {
     let at = events[0]["at"].as_str().unwrap();
     assert!(DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
 
-    adam.post("/api/sandboxes/main/stop", json!({})).await;
+    adam.post("/api/sandboxes/main/sleep", json!({})).await;
     let asleep = root.get("/api/admin/sandboxes/adam/main").await.json();
     assert_eq!(asleep["sandbox"]["state"], "sleeping");
     assert_eq!(asleep["facts"][1], json!({ "label": "Pod", "value": null }));
@@ -1852,8 +1894,8 @@ async fn post_and_put_accept_only_json() {
     adam.post("/api/sandboxes", json!({ "name": "main" })).await;
 
     for (method, uri, content_type) in [
-        ("POST", "/api/sandboxes/main/stop", None),
-        ("POST", "/api/sandboxes/main/stop", Some("text/plain")),
+        ("POST", "/api/sandboxes/main/sleep", None),
+        ("POST", "/api/sandboxes/main/sleep", Some("text/plain")),
         (
             "POST",
             "/auth/logout",
@@ -1881,7 +1923,7 @@ async fn post_and_put_accept_only_json() {
     assert_eq!(adam.get("/api/me").await.status, StatusCode::OK);
     let charset = adam
         .send(
-            Request::post("/api/sandboxes/main/stop")
+            Request::post("/api/sandboxes/main/sleep")
                 .header(header::CONTENT_TYPE, "Application/JSON; charset=utf-8")
                 .body(Body::empty())
                 .unwrap(),

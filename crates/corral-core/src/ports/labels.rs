@@ -6,9 +6,9 @@ use crate::domain::SandboxId;
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "corral";
 pub const SANDBOX_ID: &str = "corral.adamaq01.fr/sandbox-id";
-const OWNER: &str = "corral.adamaq01.fr/owner";
+pub const OWNER: &str = "corral.adamaq01.fr/owner";
 const USER_ID: &str = "corral.adamaq01.fr/user-id";
-const SANDBOX: &str = "corral.adamaq01.fr/sandbox";
+pub const SANDBOX: &str = "corral.adamaq01.fr/sandbox";
 
 /// What every object an engine makes for a sandbox carries, so an operator can tell whose it is:
 /// the owner's handle and user id, and the sandbox's name and id.
@@ -60,6 +60,7 @@ mod tests {
                 memory_bytes: Allocation::new(1 << 30, 4 << 30).unwrap(),
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
+            reach: None,
         }
     }
 

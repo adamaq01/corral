@@ -33,9 +33,6 @@ pub async fn run(config: &Config) -> Result<()> {
         .with_graceful_shutdown(shutdown.clone().cancelled_owned());
     let served = tokio::try_join!(public.into_future(), internal.into_future());
     shutdown.cancel();
-    app.lifecycle
-        .await
-        .context("the engine lifecycle task failed")?;
     app.deletions
         .await
         .context("the scheduled deletions task failed")?;

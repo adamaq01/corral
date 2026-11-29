@@ -161,6 +161,8 @@ MANIFEST
   login=$(interactive_login)
   check "an interactive login prints the motd once" 1 "$(grep -c 'This is a Corral sandbox' <<<"$login" || true)"
   [[ "$login" == *"shell=/"*bash* ]] || fail "$base: an interactive login: $login"
+  check "a login that cannot ask Corral says nothing of the reach" 0 \
+    "$(grep -c -E '^Reach|No reach|^corral:' <<<"$login" || true)"
   check "a command prints only its output" "only this" "$(ssh_run 'echo only this')"
 
   echo "put $work/key.pub uploaded" >"$work/batch"
@@ -183,21 +185,6 @@ MANIFEST
   [[ "$(ssh_run 'cat ~/.config/corral/notices')" == *"~/notes.txt/blocked"* ]] ||
     fail "$base: the notice of an unwritten file"
   echo "ok - $base: corral status reads the notices corral-init writes"
-
-  check "the activity reporter runs as the sandbox user" sandbox \
-    "$(docker exec "$server" /opt/corral/bin/busybox ps -o user,args |
-      awk '$2 == "/opt/corral/bin/corral" && $3 == "report-activity" { print $1 }')"
-  check "the sandbox's own cgroup and network counters are readable as uid 1000" "1 yes" \
-    "$(docker exec --user 1000 "$server" /opt/corral/bin/sh -c \
-      'echo $(/opt/corral/bin/busybox grep -c ^usage_usec /sys/fs/cgroup/cpu.stat) $(/opt/corral/bin/busybox grep -q lo: /proc/net/dev && echo yes)')"
-  for _ in $(seq 25); do
-    docker logs "$server" 2>&1 | grep -q 'corral report-activity: ' && break
-    sleep 0.2
-  done
-  [[ "$(docker logs "$server" 2>&1)" == *"corral report-activity: "*"sandbox.json"* ]] ||
-    fail "$base: the reporter did not say it has no sandbox file to report with"
-  echo "ok - $base: with no sandbox file, the reporter says so and keeps trying"
-
 
   ssh_run 'echo kept > ~/kept && echo "edited inside" > ~/".config/corral test/secret"'
   stage_home_files second <<'MANIFEST'
@@ -428,9 +415,63 @@ openai_base_url = "https://mine.example/openai"'
   docker volume rm "$volume" >/dev/null
 }
 
+# Corral's API as the sandbox file names it, faked inside the sandbox: each request is answered
+# by ~/fake-corral, which reads the request's head and runs $1.
+fake_corral() {
+  ssh_run 'cat >~/fake-corral && chmod 0755 ~/fake-corral' <<EOF
+#!/opt/corral/bin/sh
+cr=\$(printf '\r')
+while IFS= read -r line && [ "\$line" != "\$cr" ]; do :; done
+$1
+EOF
+}
+
+# The sandbox's JSON answer to GET /api/sandbox, with the reach $1.
+answer_with_reach() {
+  local body="{\"ssh\": {\"username\": \"main.adam\"}, \"state\": \"running\", \"image\": \"alpine\",
+    \"size\": \"small\", \"reach\": $1}"
+  fake_corral "printf 'HTTP/1.1 200 OK\r\ncontent-length: ${#body}\r\nconnection: close\r\n\r\n%s' '$body'"
+}
+
+# An interactive login says the sandbox's reach when Corral answers within 2 seconds.
+check_reach() {
+  base=alpine:3.24
+  stage_home_files '{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid",
+    "sandbox": "main", "token": "corral_sbx_test", "repository": null}' \
+    <<<'0 0600 .config/corral/sandbox.json'
+  start_server "$base"
+  docker exec -d -u 1000 "$server" /opt/corral/bin/busybox nc -lk -s 127.0.0.1 -p 8080 \
+    -e /home/sandbox/fake-corral
+
+  answer_with_reach '{"requested": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
+    "protocol": "udp"}], "ports": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
+    "protocol": "udp"}], "address": "192.168.2.241", "pending": false, "stale": false}'
+  local login
+  login=$(interactive_login)
+  check "an interactive login prints the reach after the motd" \
+    "settings in your home directory.
+
+Reach       192.168.2.241, ports 8080/tcp, 9000/udp" \
+    "$(grep -A2 '^settings in your home directory.$' <<<"$login")"
+
+  answer_with_reach null
+  check "a login of a sandbox without reach says nothing of it" 0 \
+    "$(interactive_login | grep -c -E '^Reach|No reach' || true)"
+
+  fake_corral 'sleep 30'
+  SECONDS=0
+  login=$(interactive_login)
+  ((SECONDS < 10)) || fail "$base: a login waited ${SECONDS}s for a Corral that does not answer"
+  check "a login waits at most 2 seconds for Corral, then says nothing of the reach" 0 \
+    "$(grep -c -E '^Reach|No reach' <<<"$login" || true)"
+  docker rm --force "$server" >/dev/null
+  docker volume rm "$volume" >/dev/null
+}
+
 for each in "${bases[@]}"; do
   check_base "$each"
 done
+check_reach
 docker build --quiet --tag "$with_git" - >/dev/null <<'EOF2'
 FROM alpine:3.24
 RUN apk add --no-cache git

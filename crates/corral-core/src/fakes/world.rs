@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use super::{
     FakeEngine, FakeProvider, FakeRegistry, MemoryKeyRepo, MemorySandboxRepo, MemorySecretStore,
-    MemorySettingsRepo, MemorySetupRepo, MemoryUserRepo, RecordedSignals,
+    MemorySettingsRepo, MemorySetupRepo, MemoryUserRepo,
 };
 use crate::app::{
     Accounts, Catalog, CatalogChange, CatalogDefaults, Configured, CreateSandbox, EntryChange,
@@ -14,22 +14,16 @@ use crate::app::{
     Settings, Setup, SizePreset, Source, SshAccess, Timeouts,
 };
 use crate::domain::{
-    Admin, Allocation, Entry, HomePath, IdleLimits, ImageKey, Resources, Role, Sandbox,
-    SandboxDefaults, SandboxName, SizeKey, Target, User, VariableName,
+    Admin, Allocation, Entry, HomePath, ImageKey, Resources, Role, Sandbox, SandboxDefaults,
+    SandboxName, SizeKey, Target, User, VariableName,
 };
 use crate::ports::{Identity, IdentityProvider, SettingsRepo, VariableMap};
 
 pub const MAX_SANDBOXES: usize = 3;
 pub const PROVIDER: &str = "test";
 pub const WAKE_DEADLINE: Duration = Duration::from_secs(7);
-pub const IDLE: IdleLimits = IdleLimits {
-    default_timeout: Duration::from_mins(30),
-    max_timeout: Duration::from_hours(4),
-    max_keep_awake: Duration::from_hours(24),
-};
 const TIMEOUTS: Timeouts = Timeouts {
     wake_deadline: WAKE_DEADLINE,
-    idle: IDLE,
 };
 
 pub const ADAM_KEY: &str = include_str!("../../tests/fixtures/adam_ed25519.pub");
@@ -120,6 +114,7 @@ pub fn request(name: &str, image: Option<&str>, size: Option<&str>) -> CreateSan
         size: size.map(|key| SizeKey::parse(key).unwrap()),
         setup: None,
         repository: None,
+        reach: None,
     }
 }
 
@@ -233,7 +228,6 @@ pub struct World {
     pub sandboxes: Sandboxes,
     pub access: Arc<SshAccess>,
     pub lobby: Arc<Lobby>,
-    pub signals: Arc<RecordedSignals>,
 }
 
 impl World {
@@ -324,7 +318,6 @@ impl World {
             provider,
             access,
             lobby,
-            signals: Arc::default(),
         }
     }
 

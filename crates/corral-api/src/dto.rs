@@ -1,13 +1,14 @@
 use chrono::{DateTime, Utc};
 use corral_core::app::{
-    self, Allowance, Catalog, CatalogChange, CatalogDefaults, CatalogView, ImageOption,
-    LimitsChange, LimitsView, Locked, RegistriesView, Registry, SandboxDetails, SandboxView,
-    SizePreset, Source, UserDefaults,
+    self, Allowance, AllowedPorts, Catalog, CatalogChange, CatalogDefaults, CatalogView,
+    ImageOption, LimitsChange, LimitsView, Locked, ReachChange, ReachSettings, ReachView,
+    RegistriesView, Registry, SandboxDetails, SandboxReach, SandboxView, SizePreset, Source,
+    UserDefaults,
 };
 use corral_core::domain::{
-    Allocation, Handle, IdleLimits, ImageKey, MIN_IDLE_TIMEOUT, PictureUrl, Repository, Resources,
-    Role, Sandbox, SandboxName, SandboxStatus, SizeKey, SshKey, SshUsername, User, UserStatus,
-    bytes, cpu_millis, format_bytes, format_cpu,
+    Allocation, Handle, ImageKey, PictureUrl, Port, Repository, Resources, Role, SandboxName,
+    SandboxStatus, SizeKey, SshKey, SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes,
+    format_cpu,
 };
 use corral_core::ports::{EngineEvent, EventKind, Fact};
 use corral_core::{Error, Result};
@@ -82,6 +83,35 @@ pub(crate) struct CatalogDto {
     defaults_withdrawn: bool,
     max_sandboxes: usize,
     ssh: SshEndpoint,
+    reach: ReachOfferDto,
+}
+
+/// Whether members may ask for reach, and on which ports.
+#[derive(Serialize, TS)]
+#[ts(rename = "ReachOffer")]
+pub(crate) struct ReachOfferDto {
+    offered: bool,
+    ports: OfferedPorts,
+}
+
+/// `"any"`, or the only ports the admin allows.
+#[derive(Serialize, TS)]
+#[serde(untagged)]
+pub(crate) enum OfferedPorts {
+    Any(#[ts(type = "\"any\"")] String),
+    Only(Vec<Port>),
+}
+
+impl From<&ReachSettings> for ReachOfferDto {
+    fn from(settings: &ReachSettings) -> Self {
+        Self {
+            offered: settings.enabled,
+            ports: match &settings.ports {
+                AllowedPorts::Any => OfferedPorts::Any(ANY_PORT.to_owned()),
+                AllowedPorts::Only(ports) => OfferedPorts::Only(ports.clone()),
+            },
+        }
+    }
 }
 
 impl CatalogDto {
@@ -90,6 +120,7 @@ impl CatalogDto {
         defaults: UserDefaults,
         max_sandboxes: usize,
         ssh: &SshEndpoint,
+        reach: &ReachSettings,
     ) -> Self {
         let choice = |key: &str, label: &str| Choice {
             key: key.to_owned(),
@@ -115,6 +146,7 @@ impl CatalogDto {
             }),
             max_sandboxes,
             ssh: ssh.clone(),
+            reach: reach.into(),
         }
     }
 }
@@ -143,9 +175,10 @@ pub(crate) struct SandboxDto {
     stale_setup: bool,
     /// When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
     delete_at: Option<DateTime<Utc>>,
-    idle: Idle,
     /// What its first start clones into its home.
     repository: Option<Repository>,
+    /// Where the home network reaches it, when it asks to be.
+    reach: Option<ReachDto>,
 }
 
 impl SandboxDto {
@@ -156,9 +189,8 @@ impl SandboxDto {
             is_default,
             status,
             stale_setup,
-            idle,
+            reach,
         } = view;
-        let idle = Idle::of(&sandbox, &idle);
         Self {
             ssh: SandboxSsh {
                 username: SshUsername {
@@ -175,8 +207,40 @@ impl SandboxDto {
             created_at: sandbox.created_at,
             stale_setup,
             delete_at: sandbox.delete_at,
-            idle,
             repository: sandbox.repository,
+            reach: reach.map(ReachDto::from),
+        }
+    }
+}
+
+/// The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
+#[derive(Serialize, TS)]
+#[ts(rename = "Reach")]
+pub(crate) struct ReachDto {
+    /// What its next start applies; `null` once removed, while the reach in force lasts until then.
+    requested: Option<Vec<Port>>,
+    /// The ports the home network reaches it on now.
+    ports: Vec<Port>,
+    address: Option<String>,
+    /// Asked for, with no address yet.
+    pending: bool,
+    /// Runs without the latest change to its reach, which a restart applies.
+    stale: bool,
+}
+
+impl From<SandboxReach> for ReachDto {
+    fn from(reach: SandboxReach) -> Self {
+        let requested = reach.requested.map(|request| request.ports().to_vec());
+        let (address, ports) = match reach.reached {
+            Some(reached) => (reached.address.map(|a| a.to_string()), reached.ports),
+            None => (None, Vec::new()),
+        };
+        Self {
+            pending: requested.is_some() && address.is_none(),
+            requested,
+            ports,
+            address,
+            stale: reach.stale,
         }
     }
 }
@@ -285,81 +349,6 @@ impl From<EngineEvent> for EngineEventDto {
 #[derive(Serialize, TS)]
 pub(crate) struct Wake {
     pub ready: bool,
-}
-
-/// How long a sandbox stays awake without work, and within what its owner may choose.
-#[derive(Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Idle {
-    /// Its idle timeout: its owner's choice within the maximum, or the default.
-    #[ts(type = "number")]
-    timeout_secs: u64,
-    /// Whether its owner chose the timeout.
-    chosen: bool,
-    #[ts(type = "number")]
-    default_timeout_secs: u64,
-    #[ts(type = "number")]
-    min_timeout_secs: u64,
-    #[ts(type = "number")]
-    max_timeout_secs: u64,
-    /// Until when it stays awake with or without work, if its owner asked.
-    keep_awake_until: Option<DateTime<Utc>>,
-    #[ts(type = "number")]
-    max_keep_awake_secs: u64,
-}
-
-impl Idle {
-    fn of(sandbox: &Sandbox, limits: &IdleLimits) -> Self {
-        Self {
-            timeout_secs: limits.timeout_of(sandbox).as_secs(),
-            chosen: sandbox.idle_timeout.is_some(),
-            default_timeout_secs: limits.default_timeout.as_secs(),
-            min_timeout_secs: MIN_IDLE_TIMEOUT.as_secs(),
-            max_timeout_secs: limits.max_timeout.as_secs(),
-            keep_awake_until: sandbox.keep_awake_until,
-            max_keep_awake_secs: limits.max_keep_awake.as_secs(),
-        }
-    }
-}
-
-/// An owner's idle timeout, or `null` for the default.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct IdleTimeoutChange {
-    #[ts(type = "number | null")]
-    pub timeout_secs: Option<u64>,
-}
-
-/// Keeps a sandbox awake until a time, or with `null` no longer.
-#[derive(Deserialize, TS)]
-pub(crate) struct KeepAwake {
-    pub until: Option<DateTime<Utc>>,
-}
-
-/// `corral keep-awake` inside a sandbox: for so many seconds from now, or with `null` no longer.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct KeepAwakeFor {
-    #[ts(type = "number | null")]
-    pub for_secs: Option<u64>,
-}
-
-/// What a sandbox used since its last report, as its reporter measures it. The first report of
-/// a boot covers no time.
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct UsageReport {
-    pub interval_ms: u64,
-    /// Processor time across its processes, in microseconds.
-    pub cpu_us: u64,
-    /// Bytes in and out over its network interfaces, loopback left out.
-    pub network_bytes: u64,
-}
-
-#[derive(Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ReportAgain {
-    pub after_secs: u64,
 }
 
 /// What `corral delete` sends: the sandbox's name, typed to confirm.
@@ -765,6 +754,108 @@ impl From<LimitsChangeDto> for LimitsChange {
             max_sandboxes_per_member: change.max_sandboxes_per_member,
             max_running: change.max_running,
         }
+    }
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "ReachSettings")]
+pub(crate) struct ReachSettingsDto {
+    enabled: LockedBool,
+    max_per_member: LockedNumber,
+    ports: LockedPorts,
+}
+
+impl From<ReachView> for ReachSettingsDto {
+    fn from(view: ReachView) -> Self {
+        Self {
+            enabled: LockedBool {
+                value: view.enabled.value,
+                source: view.enabled.source,
+            },
+            max_per_member: view.max_per_member.into(),
+            ports: LockedPorts {
+                value: AllowedPortsDto::from(view.ports.value),
+                source: view.ports.source,
+            },
+        }
+    }
+}
+
+/// A value and who owns it: the admin changes only what the database owns.
+#[derive(Serialize, TS)]
+pub(crate) struct LockedBool {
+    value: bool,
+    source: Source,
+}
+
+/// Ports and who owns them: the admin changes only what the database owns.
+#[derive(Serialize, TS)]
+pub(crate) struct LockedPorts {
+    value: AllowedPortsDto,
+    source: Source,
+}
+
+/// `"any"`, or the ports allowed as the config writes them, such as `["8080/tcp", "53/udp"]`.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(rename = "AllowedPorts")]
+pub(crate) enum AllowedPortsDto {
+    Word(#[ts(type = "\"any\"")] String),
+    List(Vec<String>),
+}
+
+const ANY_PORT: &str = "any";
+
+impl From<AllowedPorts> for AllowedPortsDto {
+    fn from(ports: AllowedPorts) -> Self {
+        match ports {
+            AllowedPorts::Any => Self::Word(ANY_PORT.to_owned()),
+            AllowedPorts::Only(ports) => {
+                Self::List(ports.iter().map(ToString::to_string).collect())
+            }
+        }
+    }
+}
+
+impl TryFrom<AllowedPortsDto> for AllowedPorts {
+    type Error = Error;
+
+    fn try_from(written: AllowedPortsDto) -> Result<Self> {
+        match written {
+            AllowedPortsDto::Word(word) if word == ANY_PORT => Ok(Self::Any),
+            AllowedPortsDto::Word(word) => Err(Error::Invalid(format!(
+                "ports is \"any\" or a list such as [\"8080/tcp\"], not {word:?}"
+            ))),
+            AllowedPortsDto::List(ports) => Ok(Self::Only(
+                ports
+                    .iter()
+                    .map(|port| Port::parse(port))
+                    .collect::<Result<_>>()?,
+            )),
+        }
+    }
+}
+
+/// The database part of the reach settings; `null` leaves the built-in default.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "ReachSettingsChange")]
+pub(crate) struct ReachSettingsChangeDto {
+    enabled: Option<bool>,
+    max_per_member: Option<usize>,
+    ports: Option<AllowedPortsDto>,
+}
+
+impl TryFrom<ReachSettingsChangeDto> for ReachChange {
+    type Error = Error;
+
+    fn try_from(change: ReachSettingsChangeDto) -> Result<Self> {
+        Ok(Self {
+            enabled: change.enabled,
+            max_per_member: change.max_per_member,
+            ports: change.ports.map(AllowedPorts::try_from).transpose()?,
+        })
     }
 }
 

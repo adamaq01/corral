@@ -3,7 +3,6 @@ mod container;
 mod docker_error;
 mod docker_exec;
 mod engine;
-mod idle;
 mod image;
 mod inspection;
 mod session_files;

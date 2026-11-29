@@ -5,6 +5,8 @@ import type {
 	LimitsChange,
 	LimitsSettings,
 	NewSharedEntry,
+	ReachSettings,
+	ReachSettingsChange,
 	RegistriesSettings,
 	RegistryChange,
 	SharedEntry,
@@ -26,6 +28,14 @@ export function limits(): Promise<LimitsSettings> {
 
 export function setLimits(change: LimitsChange): Promise<void> {
 	return api.put('/api/admin/settings/limits', change);
+}
+
+export function reach(): Promise<ReachSettings> {
+	return api.get<ReachSettings>('/api/admin/settings/reach');
+}
+
+export function setReach(change: ReachSettingsChange): Promise<void> {
+	return api.put('/api/admin/settings/reach', change);
 }
 
 export function registries(): Promise<RegistriesSettings> {

@@ -1,19 +1,20 @@
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, TcpStream, UdpSocket};
 use std::num::NonZeroU64;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use corral_activity::{Busy, Settings, Signals, Sweepable};
 use corral_core::domain::{
-    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, IdleLimits, Resources, SandboxId,
-    SandboxName, SandboxStatus, UserId, VariableName,
+    Allocation, FileMode, Handle, HomeFile, HomeFiles, HomePath, Port, Protocol, ReachRequest,
+    Reached, Resources, SandboxId, SandboxName, SandboxStatus, UserId, VariableName,
 };
-use corral_core::fakes::{FakeRegistry, Logs, MemorySandboxRepo};
+use corral_core::fakes::{FakeRegistry, Logs};
 use corral_core::ports::{
-    ActivitySignals, Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine,
-    SandboxSpec, SandboxStreams, Usage, VariableMap,
+    Boot, EventKind, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec,
+    SandboxStreams, VariableMap,
 };
 use corral_core::{Error, Result};
 use corral_engine_docker::{DockerConfig, DockerEngine, DockerStreams};
@@ -21,9 +22,10 @@ use secrecy::{SecretSlice, SecretString};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tokio_util::sync::CancellationToken;
 
 const WAKE: Duration = Duration::from_secs(60);
+/// The address the host answers on for the home network, in the engine the tests connect.
+const HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 struct Fixed(usize);
 
@@ -104,6 +106,7 @@ fn spec(name: &str) -> SandboxSpec {
             memory_bytes: Allocation::new(256 << 20, 1 << 30).unwrap(),
             home_bytes: NonZeroU64::new(1 << 30).unwrap(),
         },
+        reach: None,
     }
 }
 
@@ -183,6 +186,7 @@ impl Lab {
             DockerConfig {
                 network: self.network.clone(),
                 overlay_image: overlay.to_owned(),
+                host_address: HOST,
             },
             Arc::new(Fixed(max_running)),
             Arc::new(FakeRegistry::default()),
@@ -197,13 +201,24 @@ impl Lab {
     }
 
     async fn create_from(&self, engine: &DockerEngine, spec: &SandboxSpec) -> SandboxId {
+        let (id, created) = self.try_create(engine, spec).await;
+        created.unwrap();
+        id
+    }
+
+    /// The sandbox's id, recorded for removal whether or not the engine made it, and the outcome.
+    async fn try_create(
+        &self,
+        engine: &DockerEngine,
+        spec: &SandboxSpec,
+    ) -> (SandboxId, Result<()>) {
         let id = SandboxId::generate(&spec.owner, &spec.name);
-        engine.create(&id, spec).await.unwrap();
         self.sandboxes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(id.clone());
-        id
+        let created = engine.create(&id, spec).await;
+        (id, created)
     }
 
     /// An SSH session the way the gate opens one: OpenSSH to `corral-sshd`, run in the sandbox
@@ -944,88 +959,6 @@ async fn concurrent_starts_never_exceed_max_running() {
     assert_eq!(state(&engine, asleep).await, SandboxStatus::Running);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_sandboxes_sleep_and_ones_at_work_stay_awake() {
-    let Some(lab) = Lab::open("reaper") else {
-        return;
-    };
-    let timeout = Duration::from_secs(3);
-    let engine = lab.engine(10).await;
-    let idle = lab.create(&engine, "idle").await;
-    let worked = lab.create(&engine, "worked").await;
-    let busy = lab.create(&engine, "busy").await;
-    for id in [&idle, &worked, &busy] {
-        wake(&engine, id, VariableMap::new()).await;
-    }
-
-    let every = Duration::from_secs(1);
-    let busy_above = Busy {
-        cpu_percent: 5.0,
-        network_bytes_per_sec: 4096,
-    };
-    let signals = Signals::new(engine.activity().clone(), busy_above, every);
-    let shutdown = CancellationToken::new();
-    let feeding = {
-        let (idle, worked, busy) = (idle.clone(), worked.clone(), busy.clone());
-        tokio::spawn(shutdown.clone().run_until_cancelled_owned(async move {
-            loop {
-                let usage = |cpu_millis| Usage {
-                    interval: every,
-                    cpu: Duration::from_millis(cpu_millis),
-                    network_bytes: 0,
-                };
-                signals.worked(std::slice::from_ref(&worked));
-                for id in [&idle, &worked] {
-                    signals.measured(id, usage(0));
-                }
-                signals.measured(&busy, usage(500));
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }))
-    };
-    let settings = Settings {
-        limits: IdleLimits {
-            default_timeout: timeout,
-            max_timeout: timeout,
-            max_keep_awake: timeout,
-        },
-        check_every: every,
-        report_every: every,
-    };
-    let lifecycle = corral_activity::spawn(
-        engine.clone(),
-        Arc::new(MemorySandboxRepo::default()),
-        settings,
-        shutdown.clone(),
-    );
-    let started = Instant::now();
-    while state(&engine, &idle).await != SandboxStatus::Sleeping {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the idle sandbox never slept"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    tokio::time::sleep(timeout + Duration::from_secs(3)).await;
-    assert_eq!(
-        state(&engine, &worked).await,
-        SandboxStatus::Running,
-        "work through the front door keeps it awake"
-    );
-    assert_eq!(
-        state(&engine, &busy).await,
-        SandboxStatus::Running,
-        "a busy report keeps it awake"
-    );
-
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), lifecycle)
-        .await
-        .expect("the lifecycle stops on shutdown")
-        .unwrap();
-    feeding.await.unwrap();
-}
-
 #[tokio::test]
 async fn connect_makes_a_missing_network() {
     if !docker_answers(&["image", "inspect", &overlay()]) {
@@ -1041,6 +974,7 @@ async fn connect_makes_a_missing_network() {
         DockerConfig {
             network: missing.clone(),
             overlay_image: overlay(),
+            host_address: HOST,
         },
         Arc::new(Fixed(1)),
         Arc::new(FakeRegistry::default()),
@@ -1129,4 +1063,240 @@ fn fact<'a>(inspection: &'a Inspection, label: &str) -> Option<&'a str> {
         .iter()
         .find(|fact| fact.label == label)
         .and_then(|fact| fact.value.as_deref())
+}
+
+/// A port no one on the host listens on now, which the system picked.
+fn free_port(protocol: Protocol) -> Port {
+    let number = match protocol {
+        Protocol::Tcp => std::net::TcpListener::bind((HOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(),
+        Protocol::Udp => UdpSocket::bind((HOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(),
+    };
+    Port::new(number, protocol).unwrap()
+}
+
+fn asking(spec: SandboxSpec, ports: &[Port]) -> SandboxSpec {
+    SandboxSpec {
+        reach: Some(ReachRequest::new(ports.to_vec()).unwrap()),
+        ..spec
+    }
+}
+
+fn owned_by(handle: &str, name: &str) -> SandboxSpec {
+    SandboxSpec {
+        owner: Handle::parse(handle).unwrap(),
+        ..spec(name)
+    }
+}
+
+/// Each port the container publishes, with the host address and port it is published on.
+fn published(container: &str) -> BTreeMap<String, Vec<String>> {
+    let bindings: BTreeMap<String, Option<Vec<BTreeMap<String, String>>>> =
+        serde_json::from_str(&inspect(container, "{{json .HostConfig.PortBindings}}")).unwrap();
+    bindings
+        .into_iter()
+        .map(|(port, bindings)| {
+            let at = bindings
+                .unwrap_or_default()
+                .iter()
+                .map(|binding| format!("{}:{}", binding["HostIp"], binding["HostPort"]))
+                .collect();
+            (port, at)
+        })
+        .collect()
+}
+
+fn published_at(ports: &[Port]) -> BTreeMap<String, Vec<String>> {
+    ports
+        .iter()
+        .map(|port| (port.to_string(), vec![format!("{HOST}:{}", port.number())]))
+        .collect()
+}
+
+/// The reach in force, its ports in order.
+async fn reach(engine: &DockerEngine, id: &SandboxId) -> Option<Reached> {
+    let mut reached = engine.reach(id).await.unwrap()?;
+    reached.ports.sort_unstable();
+    Some(reached)
+}
+
+fn reached_at_host(ports: &[Port]) -> Reached {
+    let mut ports = ports.to_vec();
+    ports.sort_unstable();
+    Reached {
+        address: Some(HOST),
+        ports,
+    }
+}
+
+async fn start_from(engine: &DockerEngine, id: &SandboxId, spec: &SandboxSpec) -> Result<bool> {
+    let started = engine.start(id, Some(spec), Boot::default(), WAKE).await?;
+    assert_eq!(started.readiness, Readiness::Ready, "{}", id.0);
+    Ok(started.booted)
+}
+
+fn taken(result: Result<impl std::fmt::Debug>) -> String {
+    match result {
+        Err(Error::Conflict(message)) => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What a listener on `port` in the sandbox answers on the host's address.
+async fn answer_on_the_host(port: Port) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut answer = String::new();
+        if let Ok(mut stream) = TcpStream::connect((HOST, port.number())) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _ = stream.read_to_string(&mut answer);
+        }
+        if !answer.is_empty() || Instant::now() > deadline {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reach_publishes_each_port_on_the_host_address_and_reads_them_back() {
+    let Some(lab) = Lab::open("reach") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let plain = lab.create(&engine, "plain").await;
+    wake(&engine, &plain, VariableMap::new()).await;
+    assert_eq!(
+        published(&container_name(&plain)),
+        BTreeMap::new(),
+        "a sandbox without reach publishes nothing"
+    );
+    assert_eq!(reach(&engine, &plain).await, None);
+
+    let ports = [free_port(Protocol::Tcp), free_port(Protocol::Udp)];
+    let id = lab.create_from(&engine, &asking(spec("web"), &ports)).await;
+    let name = container_name(&id);
+    wake(&engine, &id, VariableMap::new()).await;
+    assert_eq!(published(&name), published_at(&ports));
+    assert_eq!(reach(&engine, &id).await, Some(reached_at_host(&ports)));
+
+    let listener = format!(
+        "import socket\n\
+         server = socket.create_server(('', {}))\n\
+         while True:\n    \
+             client, _ = server.accept()\n    \
+             client.sendall(b'reached\\n')\n    \
+             client.close()",
+        ports[0].number()
+    );
+    docker_ok(&["exec", "--detach", &name, "python3", "-c", &listener]);
+    assert_eq!(answer_on_the_host(ports[0]).await, "reached\n");
+
+    engine.stop(&id).await.unwrap();
+    assert_eq!(
+        reach(&engine, &id).await,
+        Some(reached_at_host(&ports)),
+        "asleep, it keeps its address"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_another_sandbox_holds_is_refused_naming_it() {
+    let Some(lab) = Lab::open("taken") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let port = free_port(Protocol::Tcp);
+    let alices = asking(owned_by("alice", "main"), &[port]);
+    let holder = lab.create_from(&engine, &alices).await;
+    wake(&engine, &holder, VariableMap::new()).await;
+    engine.stop(&holder).await.unwrap();
+    let refusal = format!("port {port} is taken by sandbox main.alice");
+
+    let bobs = asking(owned_by("bob", "dev"), &[free_port(Protocol::Udp), port]);
+    let (refused, created) = lab.try_create(&engine, &bobs).await;
+    assert_eq!(taken(created), refusal, "asleep, alice's sandbox holds it");
+    assert!(!exists("container", &container_name(&refused)));
+    assert!(!exists("volume", &format!("corral-home-{}", refused.0)));
+
+    let dev = lab.create_from(&engine, &owned_by("bob", "dev")).await;
+    assert_eq!(taken(start_from(&engine, &dev, &bobs).await), refusal);
+    assert_eq!(state(&engine, &dev).await, SandboxStatus::Sleeping);
+    assert_eq!(reach(&engine, &dev).await, None);
+
+    let other_protocol = Port::new(port.number(), Protocol::Udp).unwrap();
+    let udp = asking(owned_by("bob", "dev"), &[other_protocol]);
+    assert!(start_from(&engine, &dev, &udp).await.unwrap());
+    assert_eq!(
+        reach(&engine, &dev).await,
+        Some(reached_at_host(&[other_protocol]))
+    );
+
+    assert!(
+        start_from(&engine, &holder, &owned_by("alice", "main"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(reach(&engine, &holder).await, None);
+    engine.stop(&dev).await.unwrap();
+    let both = asking(owned_by("bob", "dev"), &[port, other_protocol]);
+    assert!(start_from(&engine, &dev, &both).await.unwrap());
+    assert_eq!(
+        reach(&engine, &dev).await,
+        Some(reached_at_host(&[port, other_protocol])),
+        "the port is free once its holder's next start removed its reach"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_published_ports_follow_a_changed_request_at_the_next_start() {
+    let Some(lab) = Lab::open("reach-change") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let (first, second) = (free_port(Protocol::Tcp), free_port(Protocol::Tcp));
+    let id = lab
+        .create_from(&engine, &asking(spec("main"), &[first]))
+        .await;
+    let name = container_name(&id);
+    wake(&engine, &id, VariableMap::new()).await;
+    lab.ssh(&id, "echo kept > ~/kept").await;
+    let made = inspect(&name, "{{.Id}}");
+
+    engine.stop(&id).await.unwrap();
+    wake(&engine, &id, VariableMap::new()).await;
+    assert_eq!(
+        inspect(&name, "{{.Id}}"),
+        made,
+        "a start without a spec keeps the container it reads back"
+    );
+
+    let changed = asking(spec("main"), &[second]);
+    assert!(!start_from(&engine, &id, &changed).await.unwrap());
+    assert_eq!(
+        published(&name),
+        published_at(&[first]),
+        "a running sandbox is left as it is"
+    );
+
+    engine.stop(&id).await.unwrap();
+    assert!(start_from(&engine, &id, &changed).await.unwrap());
+    assert_eq!(published(&name), published_at(&[second]));
+    assert_eq!(reach(&engine, &id).await, Some(reached_at_host(&[second])));
+    assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
+
+    engine.stop(&id).await.unwrap();
+    assert!(start_from(&engine, &id, &spec("main")).await.unwrap());
+    assert_eq!(published(&name), BTreeMap::new());
+    assert_eq!(reach(&engine, &id).await, None);
+    assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
 }

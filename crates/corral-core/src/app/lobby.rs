@@ -3,10 +3,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::ssh_access::active_login;
-use super::{Catalog, CreateSandbox, EntryView, SandboxView, Sandboxes, Setup};
+use super::{Catalog, CreateSandbox, EntryView, ReachSettings, SandboxView, Sandboxes, Setup};
 use crate::domain::{
-    Entry, EntryId, Handle, HomePath, ImageKey, Repository, SandboxDefaults, SandboxName, SizeKey,
-    Target,
+    Entry, EntryId, Handle, HomePath, ImageKey, ReachRequest, Repository, SandboxDefaults,
+    SandboxName, SizeKey, Target,
 };
 use crate::ports::UserRepo;
 use crate::{Error, Result};
@@ -30,13 +30,15 @@ pub enum Entrance {
 }
 
 /// What the lobby starts from: the owner, the name the login gives the new sandbox if any, the
-/// owner's defaults and their setup entries, each saying whether one of theirs takes its place.
+/// owner's defaults, their setup entries, each saying whether one of theirs takes its place, and
+/// the reach a sandbox may ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub owner: Handle,
     pub name: Option<SandboxName>,
     pub defaults: SandboxDefaults,
     pub entries: Vec<EntryView>,
+    pub reach: ReachSettings,
 }
 
 /// How a new sandbox is made. Without an image or a size, the owner's default; without a list
@@ -49,6 +51,7 @@ pub struct Choice {
     /// Each entry by its id, or by the variable or file it sets.
     pub setup: Option<Vec<String>>,
     pub repository: Option<Repository>,
+    pub reach: Option<ReachRequest>,
 }
 
 /// A sandbox the lobby made, and the entries it gets: every required one, then those attached.
@@ -94,6 +97,7 @@ impl Lobby {
         Ok(Entrance::Lobby(Offer {
             entries: self.setup.list(&owner).await?,
             defaults: self.sandboxes.defaults(&owner).await?.defaults,
+            reach: self.sandboxes.settings.reach().await?,
             owner: owner.handle,
             name,
         }))
@@ -143,6 +147,7 @@ impl Lobby {
             size: choice.size.as_deref().map(SizeKey::parse).transpose()?,
             setup,
             repository: choice.repository,
+            reach: choice.reach,
         };
         let view = self
             .sandboxes
@@ -221,8 +226,8 @@ fn names(target: &Target, named: &str) -> bool {
 mod tests {
     use super::{Choice, Entrance, Offer};
     use crate::Error;
-    use crate::app::{EntryChange, NewEntry};
-    use crate::domain::{Entry, Owner, SandboxName, Shared, User};
+    use crate::app::{AllowedPorts, EntryChange, NewEntry, ReachChange};
+    use crate::domain::{Entry, Owner, Port, SandboxName, Shared, User};
     use crate::fakes::{
         MAX_SANDBOXES, World, admin_proof, defaults, entry, exposed, file, shared_variable,
         unchanged, variable,
@@ -270,6 +275,7 @@ mod tests {
             size: size.map(str::to_owned),
             setup: entries.map(|entries| entries.iter().map(|&e| e.to_owned()).collect()),
             repository: None,
+            reach: None,
         }
     }
 
@@ -306,6 +312,23 @@ mod tests {
         w.member("cain").await;
         let offer = offer(w.lobby.enter("cain").await.unwrap());
         assert_eq!((offer.owner.as_str(), offer.name), ("cain", None));
+    }
+
+    #[tokio::test]
+    async fn the_lobby_offers_the_reach_the_settings_allow() {
+        let w = World::new();
+        w.member("cain").await;
+        assert!(!offer(w.lobby.enter("cain").await.unwrap()).reach.enabled);
+        let root = admin_proof(&w.admin("root").await);
+        let only = AllowedPorts::Only(vec![Port::parse("8080/tcp").unwrap()]);
+        let change = ReachChange {
+            enabled: Some(true),
+            max_per_member: None,
+            ports: Some(only.clone()),
+        };
+        w.settings.set_reach(&root, change).await.unwrap();
+        let reach = offer(w.lobby.enter("cain").await.unwrap()).reach;
+        assert_eq!((reach.enabled, reach.ports), (true, only));
     }
 
     #[tokio::test]

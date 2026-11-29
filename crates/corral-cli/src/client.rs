@@ -145,12 +145,12 @@ mod tests {
     #[test]
     fn a_post_carries_the_token_and_json() {
         let (api, served) = serve_once("202 Accepted", "");
-        let reply = client(api).post("/api/sandbox/stop", &json!({})).unwrap();
+        let reply = client(api).post("/api/sandbox/sleep", &json!({})).unwrap();
         assert_eq!(reply.status, 202);
         let received = served.join().unwrap();
         let lower = received.to_ascii_lowercase();
         assert!(
-            received.starts_with("POST /api/sandbox/stop HTTP/1.1\r\n"),
+            received.starts_with("POST /api/sandbox/sleep HTTP/1.1\r\n"),
             "{received}"
         );
         assert!(

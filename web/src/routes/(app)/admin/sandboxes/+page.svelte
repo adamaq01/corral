@@ -16,6 +16,7 @@
 	import ConfirmDialog from '#lib/components/confirm-dialog.svelte';
 	import LoadFailed from '#lib/components/load-failed.svelte';
 	import PageHeader from '#lib/components/page-header.svelte';
+	import ReachAddress from '#lib/components/reach-address.svelte';
 	import RefreshStatus from '#lib/components/refresh-status.svelte';
 	import SandboxStateBadge from '#lib/components/sandbox-state-badge.svelte';
 	import StateAnnouncer from '#lib/components/state-announcer.svelte';
@@ -35,7 +36,7 @@
 	import { states, type Power } from '#lib/sandbox-status.js';
 
 	const wide = 'hidden sm:table-cell';
-	const columns = [wide, '', '', wide, wide, wide, ''];
+	const columns = [wide, '', '', wide, wide, wide, wide, ''];
 
 	const listing = new Remote(async () => {
 		const [sandboxes, catalog] = await Promise.all([admin.allSandboxes(), sandboxApi.catalog()]);
@@ -76,10 +77,10 @@
 			run: admin.wakeSandbox,
 			done: (fullName) => `Woke ${fullName}`
 		},
-		stop: {
+		sleep: {
 			label: 'Sleep',
 			pending: 'Going to sleep…',
-			run: admin.stopSandbox,
+			run: admin.sleepSandbox,
 			done: (fullName) => `Put ${fullName} to sleep`
 		},
 		restart: {
@@ -201,6 +202,7 @@
 						<Table.Head>Status</Table.Head>
 						<Table.Head class={wide}>Image</Table.Head>
 						<Table.Head class={wide}>Size</Table.Head>
+						<Table.Head class={wide}>Reach</Table.Head>
 						<Table.Head class={wide}>Created</Table.Head>
 						<Table.Head><span class="sr-only">Actions</span></Table.Head>
 					</Table.Row>
@@ -215,6 +217,7 @@
 							{@const image = choiceLabel(catalog.images, sandbox.image)}
 							{@const size = choiceLabel(catalog.sizes, sandbox.size)}
 							{@const inFlight = pending.get(row.fullName)}
+							{@const stale = sandbox.staleSetup || (sandbox.reach?.stale ?? false)}
 							<Table.Row>
 								<Table.Cell class={wide}>
 									<div class="flex items-center gap-2">
@@ -240,12 +243,12 @@
 												<Badge variant="secondary">Default</Badge>
 											{/if}
 										</span>
-										{#if sandbox.deleteAt || sandbox.staleSetup}
+										{#if sandbox.deleteAt || stale}
 											<span class="flex flex-wrap gap-1">
 												{#if sandbox.deleteAt}
 													<Badge variant="destructive">Deletion scheduled</Badge>
 												{/if}
-												{#if sandbox.staleSetup}
+												{#if stale}
 													<Badge variant="outline">Restart pending</Badge>
 												{/if}
 											</span>
@@ -254,6 +257,13 @@
 											{sandbox.owner.handle}
 										</span>
 										<span class="text-xs text-muted-foreground sm:hidden">{image} · {size}</span>
+										{#if sandbox.reach}
+											<ReachAddress
+												reach={sandbox.reach}
+												pendingText="Address pending"
+												class="text-xs text-muted-foreground sm:hidden"
+											/>
+										{/if}
 									</div>
 								</Table.Cell>
 								<Table.Cell>
@@ -268,6 +278,11 @@
 								</Table.Cell>
 								<Table.Cell class={wide}>{image}</Table.Cell>
 								<Table.Cell class={wide}>{size}</Table.Cell>
+								<Table.Cell class={wide}>
+									{#if sandbox.reach}
+										<ReachAddress reach={sandbox.reach} pendingText="pending" />
+									{/if}
+								</Table.Cell>
 								<Table.Cell class={wide}><Timestamp value={sandbox.createdAt} /></Table.Cell>
 								<Table.Cell class="w-0 text-right">
 									<DropdownMenu.Root>

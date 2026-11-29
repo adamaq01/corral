@@ -10,3 +10,10 @@ base_url = "http://corral.example.lan:8080"
 [ssh]
 # The host name people pass to ssh; port 48291 unless [ssh] public_port says otherwise.
 public_host = "corral.example.lan"
+
+# Reach publishes a sandbox's ports on the Docker host, at the address the host answers on for
+# the home network, which Corral gives as the sandbox's address. Unset, the ports are published
+# on every address of the host and Corral gives no address.
+# [engine]
+# kind = "docker"
+# host_address = "192.168.1.10"
