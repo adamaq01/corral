@@ -45,6 +45,13 @@ impl Exposure {
             Self::Hostname { port, .. } | Self::Private { port, .. } => *port,
         }
     }
+
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        match self {
+            Self::Hostname { pending, .. } | Self::Private { pending, .. } => *pending,
+        }
+    }
 }
 
 /// The tunnelling service's name for a tunnel.
@@ -83,8 +90,19 @@ pub struct Exposures {
 impl Exposures {
     /// Refuses a port already exposed, a 17th port, and a public hostname on a UDP port.
     pub fn expose(&mut self, exposure: Exposure) -> Result<()> {
-        let port = exposure.port();
-        if matches!(exposure, Exposure::Hostname { .. }) && port.protocol() != Protocol::Tcp {
+        let hostname = matches!(exposure, Exposure::Hostname { .. });
+        let place = self.place(exposure.port(), hostname)?;
+        self.ports.insert(place, exposure);
+        Ok(())
+    }
+
+    /// Refuses what `expose` would, before a public hostname is drawn for the port.
+    pub fn check(&self, port: Port, hostname: bool) -> Result<()> {
+        self.place(port, hostname).map(drop)
+    }
+
+    fn place(&self, port: Port, hostname: bool) -> Result<usize> {
+        if hostname && port.protocol() != Protocol::Tcp {
             return Err(Error::Invalid(
                 "a public hostname needs a tcp port".to_owned(),
             ));
@@ -97,8 +115,7 @@ impl Exposures {
                 "a sandbox exposes at most {MAX_PORTS} ports"
             )));
         }
-        self.ports.insert(place, exposure);
-        Ok(())
+        Ok(place)
     }
 }
 

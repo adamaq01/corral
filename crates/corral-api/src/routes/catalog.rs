@@ -21,5 +21,6 @@ async fn catalog(
         state.sandboxes.max_sandboxes_for(&user).await?,
         &state.ssh,
         &state.settings.reach().await?,
+        &state.settings.public().await?,
     )))
 }

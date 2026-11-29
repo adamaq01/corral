@@ -46,6 +46,7 @@ async fn app(databases: &Databases) -> Router {
         Arc::new(FakeRegistry::default()),
         setup.clone(),
         settings.clone(),
+        None,
         Timeouts {
             wake_deadline: Duration::from_secs(1),
         },
@@ -63,7 +64,6 @@ async fn app(databases: &Databases) -> Router {
         sandboxes,
         settings,
         password_present: Arc::new(|_: &str| false),
-        tunnels: None,
         ssh: SshEndpoint {
             host: "corral.example.com".to_owned(),
             port: 22,

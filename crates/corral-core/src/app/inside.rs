@@ -1,13 +1,15 @@
-use secrecy::SecretSlice;
+use std::net::Ipv4Addr;
+
+use secrecy::{ExposeSecret, SecretSlice};
 use serde_json::json;
 
 use super::Sandboxes;
-use crate::Result;
 use crate::domain::{
     FileMode, HomeFile, HomePath, Repository, Sandbox, SandboxId, SandboxName, SandboxStatus,
-    SandboxToken, TokenHash, User, UserStatus,
+    SandboxToken, TokenHash, TunnelPhase, User, UserStatus,
 };
-use crate::ports::SANDBOX_FILE;
+use crate::ports::{SANDBOX_FILE, TunnelToken};
+use crate::{Error, Result};
 
 /// Where a sandbox reaches Corral.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +69,43 @@ impl CallingSandbox {
     }
 }
 
+/// What the connector beside a sandbox runs: the sandbox's tunnel and private address, while its
+/// tunnel is not being deleted.
+#[derive(Debug)]
+pub struct ConnectorState {
+    pub token: Option<TunnelToken>,
+    pub private_address: Option<Ipv4Addr>,
+    /// Raised each time the tunnel's ingress changes.
+    pub version: u64,
+}
+
 impl Sandboxes {
+    pub async fn connector_state(&self, calling: &CallingSandbox) -> Result<ConnectorState> {
+        let exposures = &calling.sandbox.exposures;
+        let live = exposures
+            .tunnel
+            .as_ref()
+            .filter(|tunnel| tunnel.phase == TunnelPhase::Live);
+        let token = match live {
+            Some(tunnel) => {
+                let kept = self
+                    .setup
+                    .secret(calling.owner.id, tunnel.token)
+                    .await?
+                    .ok_or_else(|| Error::internal("tunnel", "a tunnel's token is missing"))?;
+                let token = String::from_utf8(kept.expose_secret().to_vec())
+                    .map_err(|_| Error::internal("tunnel", "a tunnel's token is not text"))?;
+                Some(TunnelToken::new(token))
+            }
+            None => None,
+        };
+        Ok(ConnectorState {
+            token,
+            private_address: live.and(exposures.private_address),
+            version: exposures.ingress_version,
+        })
+    }
+
     /// The sandbox `presented` is the current token of, while it runs and its owner is active.
     pub async fn authenticate(&self, presented: &str) -> Result<Option<CallingSandbox>> {
         let Some(sandbox) = self.repo.by_token(&TokenHash::of(presented)).await? else {
@@ -93,8 +131,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::SANDBOX_FILE;
-    use crate::domain::{HomePath, SandboxId, UserStatus};
-    use crate::fakes::{World, sandbox_name};
+    use crate::app::{ExposeHow, PublicChange};
+    use crate::domain::{Audience, HomePath, Origin, Port, SandboxId, UserStatus};
+    use crate::fakes::{World, admin_proof, sandbox_name};
     use crate::ports::{SandboxEngine, UserRepo};
 
     /// The token the sandbox's last boot wrote into its home, and the rest of that file.
@@ -205,5 +244,58 @@ mod tests {
             .unwrap();
         w.sandbox(&adam, "main").await;
         assert_eq!(holder(&w, &current).await, None, "a delete revokes it");
+    }
+
+    #[tokio::test]
+    async fn the_connector_gets_its_sandboxs_tunnel_while_the_tunnel_lives() {
+        let w = World::tunnelled();
+        let root = admin_proof(&w.admin("root").await);
+        let public = PublicChange {
+            enabled: Some(true),
+            private_pool: Some("100.64.0.0/24".parse().unwrap()),
+            ..PublicChange::default()
+        };
+        w.settings.set_public(&root, public).await.unwrap();
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let state = async || {
+            let (token, _) = issued(&w, &main.id);
+            let calling = w.sandboxes.authenticate(&token).await.unwrap().unwrap();
+            let state = w.sandboxes.connector_state(&calling).await.unwrap();
+            let token = state.token.as_ref().map(|token| token.expose().to_owned());
+            (
+                token,
+                state.private_address.map(|a| a.to_string()),
+                state.version,
+            )
+        };
+        assert_eq!(state().await, (None, None, 0));
+
+        let hostname = ExposeHow::Hostname {
+            origin: Origin::Http,
+            audience: Audience::OnlyMe,
+        };
+        for (port, how) in [("8080/tcp", hostname), ("5432/tcp", ExposeHow::Private)] {
+            let port = Port::parse(port).unwrap();
+            w.sandboxes
+                .expose(&adam, &main.name, port, how)
+                .await
+                .unwrap();
+        }
+        let live = (
+            Some("token-of-tunnel-1".to_owned()),
+            Some("100.64.0.1".to_owned()),
+            1,
+        );
+        assert_eq!(state().await, live);
+        w.sandboxes.restart(&adam, &main.name).await.unwrap();
+        assert_eq!(state().await, live, "a start keeps them");
+
+        for port in ["8080/tcp", "5432/tcp"] {
+            let port = Port::parse(port).unwrap();
+            w.sandboxes.unexpose(&adam, &main.name, port).await.unwrap();
+        }
+        let (token, address, _) = state().await;
+        assert_eq!((token, address), (None, None));
     }
 }

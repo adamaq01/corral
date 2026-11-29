@@ -604,7 +604,8 @@ function user(
 		createdAt: days(age),
 		provider,
 		subject: handle,
-		allowance: null
+		allowance: null,
+		hostnameTemplates: null
 	};
 }
 
@@ -647,6 +648,7 @@ function sandbox(
 		deleteAt: null,
 		repository: null,
 		reach: null,
+		exposures: { ports: [], privateAddress: null },
 		...status
 	};
 }

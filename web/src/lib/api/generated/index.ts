@@ -21,6 +21,11 @@ export type AllowedPorts = "any" | Array<string>;
  */
 export type AttachedEntry = { entry: SetupEntry, override: StoredValue | null, };
 
+/**
+ * Who may open a public hostname: its owner, by the email address of their account, or anyone.
+ */
+export type Audience = "only-me" | "anyone";
+
 export type Catalog = { images: Array<Choice>, sizes: Array<Choice>,
 /**
  * Absent when users run only the catalog's images.
@@ -38,7 +43,7 @@ defaultSize: SizeKey,
  * The signed-in user picked an image or a size the catalog no longer offers, and its first
  * stands in for it in their defaults.
  */
-defaultsWithdrawn: boolean, maxSandboxes: number, ssh: SshEndpoint, reach: ReachOffer, };
+defaultsWithdrawn: boolean, maxSandboxes: number, ssh: SshEndpoint, reach: ReachOffer, public: PublicOffer, };
 
 /**
  * The database part of the catalog, which replaces what the admin saved before.
@@ -127,6 +132,40 @@ export type ErrorBody = { error: string, };
 export type EventKind = "normal" | "warning";
 
 /**
+ * A port to expose: at a public hostname, over HTTP to "Only me" unless it says otherwise, or
+ * at the sandbox's private address.
+ */
+export type ExposeChange = { port: Port, kind: ExposureKind, origin?: Origin,
+/**
+ * For an HTTPS origin whose certificate is self-signed.
+ */
+insecure?: boolean, audience?: Audience, };
+
+export type ExposedPort = { port: Port, kind: ExposureKind, hostname: string | null, origin: Origin | null,
+/**
+ * An HTTPS origin whose certificate goes unchecked.
+ */
+insecure: boolean, audience: Audience | null,
+/**
+ * Not set up on the tunnel yet.
+ */
+pending: boolean, };
+
+/**
+ * At a public hostname, or at the sandbox's private address.
+ */
+export type ExposureKind = "hostname" | "private";
+
+/**
+ * The ports a sandbox exposes outside the home network.
+ */
+export type Exposures = { ports: Array<ExposedPort>,
+/**
+ * Where the private network reaches it, through WARP.
+ */
+privateAddress: string | null, };
+
+/**
  * The most bytes a setup file may hold.
  */
 export const FILE_LIMIT = 262144;
@@ -138,6 +177,11 @@ export type Fact = { label: string,
 value: string | null, };
 
 export type Handle = string;
+
+/**
+ * A member's own hostname templates, or `null` for the settings'.
+ */
+export type HostnameTemplatesChange = { templates: Array<string> | null, };
 
 export type ImageKey = string;
 
@@ -167,9 +211,19 @@ export type LockedBool = { value: boolean, source: Source, };
 export type LockedNumber = { value: number, source: Source, };
 
 /**
+ * A private address pool and who owns it: the admin changes only what the database owns.
+ */
+export type LockedPool = { value: string | null, source: Source, };
+
+/**
  * Ports and who owns them: the admin changes only what the database owns.
  */
 export type LockedPorts = { value: AllowedPorts, source: Source, };
+
+/**
+ * Hostname templates and who owns them: the admin changes only what the database owns.
+ */
+export type LockedTemplates = { value: Array<string>, source: Source, };
 
 export type LoginKind = "redirect" | "password";
 
@@ -248,6 +302,11 @@ export type OpksshLogin = { issuer: string, clientId: string,
  */
 lifetimeHours: number, };
 
+/**
+ * What a public hostname's port speaks.
+ */
+export type Origin = "http" | "https";
+
 export type OwnedSandbox = { owner: Owner, name: SandboxName,
 /**
  * A catalog image's key, or the image its owner named, written out in full.
@@ -268,7 +327,11 @@ repository: Repository | null,
 /**
  * Where the home network reaches it, when it asks to be.
  */
-reach: Reach | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
+reach: Reach | null,
+/**
+ * What it exposes outside the home network.
+ */
+exposures: Exposures, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
 
 export type Owner = { handle: Handle, picture: PictureUrl | null, };
 
@@ -299,6 +362,26 @@ accounts: string | null,
  * provider that vouches for opkssh certificates.
  */
 opkssh: string | null, };
+
+/**
+ * Whether members may expose ports outside the home network, and on the private network too.
+ */
+export type PublicOffer = { offered: boolean,
+/**
+ * The admin names a private address pool, which a private port needs.
+ */
+privateNetwork: boolean, };
+
+export type PublicSettings = { enabled: LockedBool, maxPerMember: LockedNumber, templates: LockedTemplates, privatePool: LockedPool, };
+
+/**
+ * The database part of the public settings; `null` leaves the built-in default.
+ */
+export type PublicSettingsChange = { enabled: boolean | null, maxPerMember: number | null, templates: Array<string> | null,
+/**
+ * A range such as `100.64.0.0/16`.
+ */
+privatePool: string | null, };
 
 /**
  * The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
@@ -399,7 +482,11 @@ repository: Repository | null,
 /**
  * Where the home network reaches it, when it asks to be.
  */
-reach: Reach | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
+reach: Reach | null,
+/**
+ * What it exposes outside the home network.
+ */
+exposures: Exposures, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
 
 /**
  * The image and size a user's new sandbox gets when its creation names none.
@@ -566,7 +653,11 @@ subject: string,
 /**
  * How many sandboxes they may have in place of the limit.
  */
-allowance: Allowance | null, };
+allowance: Allowance | null,
+/**
+ * What names their public hostnames in place of the settings' templates.
+ */
+hostnameTemplates: Array<string> | null, };
 
 /**
  * Logins, sessions and SSH need `Active`. A `Deleting` user is being deleted, which only that

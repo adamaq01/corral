@@ -565,6 +565,30 @@ impl Settings {
         Ok(user)
     }
 
+    /// The user they are set for. With `None`, the user's hostnames come from the settings'
+    /// templates.
+    pub async fn set_hostname_templates(
+        &self,
+        admin: &Admin,
+        user: UserId,
+        templates: Option<HostnameTemplates>,
+    ) -> Result<User> {
+        let user = self
+            .users
+            .get(user)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("user {}", user.0)))?;
+        self.users
+            .set_hostname_templates(user.id, templates.as_ref())
+            .await?;
+        let (admin, handle) = (admin.handle(), &user.handle);
+        info!(%admin, kind = %"hostname templates", user = %handle, "changed the settings");
+        Ok(User {
+            hostname_templates: templates,
+            ..user
+        })
+    }
+
     pub async fn max_sandboxes_for(&self, user: UserId) -> Result<usize> {
         match self.repo.allowance(user).await? {
             Some(allowance) => Ok(allowance.max_sandboxes),

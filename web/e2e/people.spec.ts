@@ -17,7 +17,8 @@ test.describe('an admin', () => {
 			createdAt: '2026-11-02T09:30:00Z',
 			provider: 'local',
 			subject: 'adam',
-			allowance: null
+			allowance: null,
+			hostnameTemplates: null
 		};
 		const account: LocalAccount = {
 			username: 'adam',

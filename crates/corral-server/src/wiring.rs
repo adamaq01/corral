@@ -37,6 +37,7 @@ pub struct App {
     pub public: Router,
     pub internal: Router,
     pub deletions: JoinHandle<()>,
+    pub sandboxes: Sandboxes,
 }
 
 pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> {
@@ -72,6 +73,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         Arc::new(OciRegistry::new(logins.clone())),
         setup.clone(),
         settings.clone(),
+        tunnels,
         Timeouts {
             wake_deadline: Duration::from_secs(config.ssh.wake_deadline_secs),
         },
@@ -85,6 +87,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
     );
     let lobby = Lobby::new(store.clone(), sandboxes.clone(), setup.clone());
     let internal = front_door(config, access, lobby, gate_secret);
+    let settling = sandboxes.clone();
     let api = Api {
         accounts: Accounts::new(
             store.clone(),
@@ -98,7 +101,6 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         sandboxes,
         settings,
         password_present: Arc::new(move |variable: &str| logins.password_present(variable)),
-        tunnels,
         ssh: SshEndpoint {
             host: config.ssh.public_host.clone(),
             port: config.ssh.public_port,
@@ -115,6 +117,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         public: public.layer(from_fn(corral_api::access_log)),
         internal: internal.route("/healthz", get(healthz)),
         deletions,
+        sandboxes: settling,
     })
 }
 

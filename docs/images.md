@@ -200,11 +200,13 @@ has the sandbox's own token file of that start, `~/.config/corral/sandbox.json`,
 
 `corral connector` asks Corral for the sandbox's tunnel with that token, every 15 seconds while
 there is none and every 60 seconds while there is one. While there is one, it runs
-`cloudflared tunnel --no-autoupdate run` with the tunnel's token, its output on the connector's
-standard error. When `cloudflared` ends, the connector runs it again 5 seconds later, and at once
-when the token or the tunnel's ingress changes. It puts the sandbox's private address on `lo` as a
-`/32` while Corral names one, and takes it off once Corral names none. An answer without a tunnel
-ends `cloudflared`, and the connector keeps asking. While Corral does not answer, what runs keeps
+`cloudflared tunnel --no-autoupdate run` with the tunnel's token in its `TUNNEL_TOKEN` variable,
+never on its command line, its output on the connector's standard error. `cloudflared` serves its
+metrics on `localhost:20241`, in the network the connector shares with the sandbox. When
+`cloudflared` ends, the connector runs it again 5 seconds later, and at once when the token or
+the tunnel's ingress changes. It puts the sandbox's private address on `lo` as a `/32` while
+Corral names one, and takes it off once Corral names none. An answer without a tunnel ends
+`cloudflared`, and the connector keeps asking. While Corral does not answer, what runs keeps
 running. The connector never prints a token.
 
 ## Baking the overlay in

@@ -43,6 +43,7 @@ const main: Sandbox = {
 	deleteAt: null,
 	repository: null,
 	reach: null,
+	exposures: { ports: [], privateAddress: null },
 	state: 'running'
 };
 

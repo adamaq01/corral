@@ -232,15 +232,17 @@ fn ask(corral: &impl Corral) -> Result<Answer, String> {
         .map_err(|error| format!("Corral's answer is not valid: {error}"))
 }
 
-/// `cloudflared` for `tunnel`, its output on the connector's standard error.
+/// `cloudflared` for `tunnel`, its output on the connector's standard error. The token goes in
+/// `TUNNEL_TOKEN`, since any process that sees `cloudflared` can read its command line.
 fn spawn(path: &OsStr, tunnel: &Tunnel, now: Instant, cadence: &Cadence) -> Run {
     let output = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
         .map_or_else(|_| Stdio::inherit(), Stdio::from);
     let spawned = Command::new("cloudflared")
-        .args(["tunnel", "--no-autoupdate", "run", "--token", &tunnel.token])
+        .args(["tunnel", "--no-autoupdate", "run"])
         .env("PATH", path)
+        .env("TUNNEL_TOKEN", &tunnel.token)
         .stdin(Stdio::null())
         .stdout(output)
         .spawn();
@@ -315,12 +317,12 @@ mod tests {
         }
     }
 
-    /// Records its pid and arguments in `cloudflared.runs` beside the link it was run by, then
-    /// runs until it is killed, or for 0.3 seconds when `crash` is there.
+    /// Records its pid, its `TUNNEL_TOKEN` and its arguments in `cloudflared.runs` beside the link
+    /// it was run by, then runs until it is killed, or for 0.3 seconds when `crash` is there.
     const FAKE_CLOUDFLARED: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 dir=${0%/*}
-echo "$$ $*" >>"$dir/cloudflared.runs"
+echo "$$ TUNNEL_TOKEN=$TUNNEL_TOKEN $*" >>"$dir/cloudflared.runs"
 [ -e "$dir/crash" ] && exec sleep 0.3
 exec sleep 300
 "#;
@@ -401,7 +403,7 @@ echo "$*" >>"${0%/*}/busybox.runs"
     }
 
     fn args(token: &str) -> String {
-        format!("tunnel --no-autoupdate run --token {token}")
+        format!("TUNNEL_TOKEN={token} tunnel --no-autoupdate run")
     }
 
     fn tunnel(token: &str, version: u64, address: Option<&str>) -> Value {

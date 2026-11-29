@@ -7,7 +7,7 @@ use corral_core::domain::{ReachRequest, SandboxName};
 use corral_core::ports::Readiness;
 
 use crate::auth::CurrentUser;
-use crate::dto::{SandboxDto, Wake};
+use crate::dto::{ExposeChange, PathPort, SandboxDto, Wake};
 use crate::error::ApiError;
 use crate::extract::{JsonBody, PathParam};
 use crate::state::AppState;
@@ -26,6 +26,8 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/sandboxes/{name}/reach",
             put(set_reach).delete(clear_reach),
         )
+        .route("/api/sandboxes/{name}/exposures", put(expose))
+        .route("/api/sandboxes/{name}/exposures/{port}", delete(unexpose))
 }
 
 async fn list(
@@ -134,5 +136,25 @@ async fn clear_reach(
     PathParam(name): PathParam<SandboxName>,
 ) -> Result<Json<SandboxDto>, ApiError> {
     let view = state.sandboxes.clear_reach(&user, &name).await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
+}
+
+async fn expose(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    PathParam(name): PathParam<SandboxName>,
+    JsonBody(change): JsonBody<ExposeChange>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let (port, how) = change.parse()?;
+    let view = state.sandboxes.expose(&user, &name, port, how).await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
+}
+
+async fn unexpose(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    PathParam((name, PathPort(port))): PathParam<(SandboxName, PathPort)>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let view = state.sandboxes.unexpose(&user, &name, port).await?;
     Ok(Json(SandboxDto::new(view, &state.ssh)))
 }

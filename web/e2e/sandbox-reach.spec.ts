@@ -39,6 +39,7 @@ function main(status: SandboxStatus, reached: Reach | null, staleSetup = false):
 		deleteAt: null,
 		repository: null,
 		reach: reached,
+		exposures: { ports: [], privateAddress: null },
 		...status
 	};
 }

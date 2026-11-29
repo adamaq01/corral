@@ -3,13 +3,14 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use corral_core::app::{Allowance, Registry};
-use corral_core::domain::{EntryId, Handle, SandboxName, User, UserId};
+use corral_core::domain::{EntryId, Handle, HostnameTemplates, SandboxName, User, UserId};
 use uuid::Uuid;
 
 use crate::auth::CurrentAdmin;
 use crate::dto::{
-    AllowanceChange, CatalogChangeDto, CatalogSettings, LimitsChangeDto, LimitsSettings,
-    OwnedSandbox, ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
+    AllowanceChange, CatalogChangeDto, CatalogSettings, HostnameTemplatesChange, LimitsChangeDto,
+    LimitsSettings, OwnedSandbox, PublicSettingsChangeDto, PublicSettingsDto,
+    ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
     SandboxDetailsDto, UserDto,
 };
 use crate::error::ApiError;
@@ -24,6 +25,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/admin/users/{id}/enable", post(enable))
         .route("/api/admin/users/{id}/disable", post(disable))
         .route("/api/admin/users/{id}/allowance", put(set_allowance))
+        .route(
+            "/api/admin/users/{id}/hostname-templates",
+            put(set_hostname_templates),
+        )
         .route("/api/admin/sandboxes", get(sandboxes))
         .route(
             "/api/admin/sandboxes/{handle}/{name}",
@@ -47,6 +52,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/admin/settings/reach",
             get(reach_settings).put(set_reach),
+        )
+        .route(
+            "/api/admin/settings/public",
+            get(public_settings).put(set_public),
         )
         .route(
             "/api/admin/settings/registries",
@@ -106,6 +115,20 @@ async fn set_allowance(
         .set_allowance(&admin, UserId(id), allowance)
         .await?;
     Ok(Json(UserDto::new(user, allowance)))
+}
+
+async fn set_hostname_templates(
+    CurrentAdmin(admin): CurrentAdmin,
+    State(state): State<AppState>,
+    PathParam(id): PathParam<Uuid>,
+    JsonBody(change): JsonBody<HostnameTemplatesChange>,
+) -> Result<Json<UserDto>, ApiError> {
+    let templates = Option::<HostnameTemplates>::try_from(change)?;
+    let user = state
+        .settings
+        .set_hostname_templates(&admin, UserId(id), templates)
+        .await?;
+    Ok(Json(with_allowance(&state, user).await?))
 }
 
 async fn with_allowance(state: &AppState, user: User) -> Result<UserDto, ApiError> {
@@ -236,6 +259,26 @@ async fn set_reach(
     JsonBody(change): JsonBody<ReachSettingsChangeDto>,
 ) -> Result<StatusCode, ApiError> {
     state.settings.set_reach(&admin, change.try_into()?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_settings(
+    CurrentAdmin(_): CurrentAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<PublicSettingsDto>, ApiError> {
+    let view = state.settings.public_view().await?;
+    Ok(Json(PublicSettingsDto::from(view)))
+}
+
+async fn set_public(
+    CurrentAdmin(admin): CurrentAdmin,
+    State(state): State<AppState>,
+    JsonBody(change): JsonBody<PublicSettingsChangeDto>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .settings
+        .set_public(&admin, change.try_into()?)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

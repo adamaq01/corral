@@ -165,6 +165,9 @@ async fn only_a_running_sandboxs_current_token_gets_in() {
             ("POST", "/api/sandbox/sleep"),
             ("POST", "/api/sandbox/stop"),
             ("POST", "/api/sandbox/delete"),
+            ("GET", "/api/sandbox/connector"),
+            ("POST", "/api/sandbox/expose"),
+            ("DELETE", "/api/sandbox/expose/8080-tcp"),
         ] {
             let reply = corral.inside(method, path, presented).await;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");

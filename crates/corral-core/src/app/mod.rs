@@ -1,6 +1,7 @@
 mod accounts;
 mod catalog;
 mod deletion;
+mod exposing;
 mod failure_window;
 mod inside;
 mod keys;
@@ -13,8 +14,9 @@ mod ssh_access;
 pub use accounts::Accounts;
 pub use catalog::{Catalog, CatalogDefaults, ImageOption, NamedImages, SizePreset, Source};
 pub use deletion::DELETION_GRACE;
+pub use exposing::ExposeHow;
 pub use failure_window::{Attempt, FailureWindow, Network};
-pub use inside::{CallingSandbox, SandboxLinks};
+pub use inside::{CallingSandbox, ConnectorState, SandboxLinks};
 pub use keys::Keys;
 pub use lobby::{Choice, Entrance, Lobby, Made, Offer};
 pub use sandboxes::{

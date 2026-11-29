@@ -15,7 +15,8 @@ use crate::domain::{
     SandboxToken, SizeKey, User, UserId,
 };
 use crate::ports::{
-    ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, UserRepo,
+    ImageRegistry, Inspection, Readiness, SandboxEngine, SandboxRepo, SandboxSpec, Tunnels,
+    UserRepo,
 };
 use crate::{Error, Result};
 
@@ -82,8 +83,10 @@ pub struct Sandboxes {
     pub(super) users: Arc<dyn UserRepo>,
     pub(super) engine: Arc<dyn SandboxEngine>,
     registry: Arc<dyn ImageRegistry>,
-    setup: Setup,
+    pub(super) setup: Setup,
     pub(super) settings: Settings,
+    /// What exposing goes through, when the config sets a tunnel.
+    pub(super) tunnels: Option<Arc<dyn Tunnels>>,
     timeouts: Timeouts,
 }
 
@@ -97,6 +100,7 @@ pub struct UserDefaults {
 
 impl Sandboxes {
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repo: Arc<dyn SandboxRepo>,
         users: Arc<dyn UserRepo>,
@@ -104,6 +108,7 @@ impl Sandboxes {
         registry: Arc<dyn ImageRegistry>,
         setup: Setup,
         settings: Settings,
+        tunnels: Option<Arc<dyn Tunnels>>,
         timeouts: Timeouts,
     ) -> Self {
         Self {
@@ -113,6 +118,7 @@ impl Sandboxes {
             registry,
             setup,
             settings,
+            tunnels,
             timeouts,
         }
     }
@@ -345,8 +351,10 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Deletes the sandbox from the engine, home included, then forgets it.
+    /// Takes its tunnel down, deletes the sandbox from the engine, home included, then forgets
+    /// it.
     pub(super) async fn remove(&self, sandbox: &Sandbox) -> Result<()> {
+        self.take_tunnel_down(sandbox).await?;
         self.engine.delete(&sandbox.id).await?;
         self.forget(sandbox).await?;
         info!(sandbox = %sandbox.id.0, "deleted a sandbox");

@@ -1,18 +1,19 @@
 use chrono::{DateTime, Utc};
 use corral_core::app::{
     self, Allowance, AllowedPorts, Catalog, CatalogChange, CatalogDefaults, CatalogView,
-    ImageOption, LimitsChange, LimitsView, Locked, ReachChange, ReachSettings, ReachView,
-    RegistriesView, Registry, SandboxDetails, SandboxReach, SandboxView, SizePreset, Source,
-    UserDefaults,
+    ConnectorState, ExposeHow, ImageOption, LimitsChange, LimitsView, Locked, PublicChange,
+    PublicSettings, PublicView, ReachChange, ReachSettings, ReachView, RegistriesView, Registry,
+    SandboxDetails, SandboxReach, SandboxView, SizePreset, Source, UserDefaults,
 };
 use corral_core::domain::{
-    Allocation, Handle, ImageKey, PictureUrl, Port, Repository, Resources, Role, SandboxName,
-    SandboxStatus, SizeKey, SshKey, SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes,
-    format_cpu,
+    Allocation, Audience, Exposure, Exposures, Handle, HostnameTemplates, ImageKey, Origin,
+    PictureUrl, Port, Repository, Resources, Role, SandboxName, SandboxStatus, SizeKey, SshKey,
+    SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes, format_cpu,
 };
 use corral_core::ports::{EngineEvent, EventKind, Fact};
 use corral_core::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -84,6 +85,7 @@ pub(crate) struct CatalogDto {
     max_sandboxes: usize,
     ssh: SshEndpoint,
     reach: ReachOfferDto,
+    public: PublicOfferDto,
 }
 
 /// Whether members may ask for reach, and on which ports.
@@ -114,6 +116,25 @@ impl From<&ReachSettings> for ReachOfferDto {
     }
 }
 
+/// Whether members may expose ports outside the home network, and on the private network too.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "PublicOffer")]
+pub(crate) struct PublicOfferDto {
+    offered: bool,
+    /// The admin names a private address pool, which a private port needs.
+    private_network: bool,
+}
+
+impl From<&PublicSettings> for PublicOfferDto {
+    fn from(settings: &PublicSettings) -> Self {
+        Self {
+            offered: settings.enabled,
+            private_network: settings.private_pool.is_some(),
+        }
+    }
+}
+
 impl CatalogDto {
     pub(crate) fn new(
         catalog: &Catalog,
@@ -121,6 +142,7 @@ impl CatalogDto {
         max_sandboxes: usize,
         ssh: &SshEndpoint,
         reach: &ReachSettings,
+        public: &PublicSettings,
     ) -> Self {
         let choice = |key: &str, label: &str| Choice {
             key: key.to_owned(),
@@ -147,6 +169,7 @@ impl CatalogDto {
             max_sandboxes,
             ssh: ssh.clone(),
             reach: reach.into(),
+            public: public.into(),
         }
     }
 }
@@ -179,6 +202,8 @@ pub(crate) struct SandboxDto {
     repository: Option<Repository>,
     /// Where the home network reaches it, when it asks to be.
     reach: Option<ReachDto>,
+    /// What it exposes outside the home network.
+    exposures: ExposuresDto,
 }
 
 impl SandboxDto {
@@ -209,6 +234,181 @@ impl SandboxDto {
             delete_at: sandbox.delete_at,
             repository: sandbox.repository,
             reach: reach.map(ReachDto::from),
+            exposures: ExposuresDto::from(&sandbox.exposures),
+        }
+    }
+}
+
+/// The ports a sandbox exposes outside the home network.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "Exposures")]
+pub(crate) struct ExposuresDto {
+    ports: Vec<ExposedPort>,
+    /// Where the private network reaches it, through WARP.
+    private_address: Option<String>,
+}
+
+impl From<&Exposures> for ExposuresDto {
+    fn from(exposures: &Exposures) -> Self {
+        Self {
+            ports: exposures.ports.iter().map(ExposedPort::from).collect(),
+            private_address: exposures.private_address.map(|address| address.to_string()),
+        }
+    }
+}
+
+#[derive(Serialize, TS)]
+pub(crate) struct ExposedPort {
+    port: Port,
+    kind: ExposureKind,
+    hostname: Option<String>,
+    origin: Option<OriginDto>,
+    /// An HTTPS origin whose certificate goes unchecked.
+    insecure: bool,
+    audience: Option<AudienceDto>,
+    /// Not set up on the tunnel yet.
+    pending: bool,
+}
+
+impl From<&Exposure> for ExposedPort {
+    fn from(exposure: &Exposure) -> Self {
+        match exposure {
+            Exposure::Hostname {
+                port,
+                origin,
+                audience,
+                hostname,
+                pending,
+            } => Self {
+                port: *port,
+                kind: ExposureKind::Hostname,
+                hostname: Some(hostname.to_string()),
+                origin: Some(match origin {
+                    Origin::Http => OriginDto::Http,
+                    Origin::Https { .. } => OriginDto::Https,
+                }),
+                insecure: matches!(origin, Origin::Https { insecure: true }),
+                audience: Some(match audience {
+                    Audience::OnlyMe => AudienceDto::OnlyMe,
+                    Audience::Anyone => AudienceDto::Anyone,
+                }),
+                pending: *pending,
+            },
+            Exposure::Private { port, pending } => Self {
+                port: *port,
+                kind: ExposureKind::Private,
+                hostname: None,
+                origin: None,
+                insecure: false,
+                audience: None,
+                pending: *pending,
+            },
+        }
+    }
+}
+
+/// At a public hostname, or at the sandbox's private address.
+#[derive(Clone, Copy, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ExposureKind {
+    Hostname,
+    Private,
+}
+
+/// What a public hostname's port speaks.
+#[derive(Clone, Copy, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename = "Origin")]
+pub(crate) enum OriginDto {
+    Http,
+    Https,
+}
+
+/// Who may open a public hostname: its owner, by the email address of their account, or anyone.
+#[derive(Clone, Copy, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(rename = "Audience")]
+pub(crate) enum AudienceDto {
+    OnlyMe,
+    Anyone,
+}
+
+/// A port to expose: at a public hostname, over HTTP to "Only me" unless it says otherwise, or
+/// at the sandbox's private address.
+#[derive(Deserialize, TS)]
+pub(crate) struct ExposeChange {
+    port: Port,
+    kind: ExposureKind,
+    #[ts(optional)]
+    origin: Option<OriginDto>,
+    /// For an HTTPS origin whose certificate is self-signed.
+    #[ts(optional)]
+    insecure: Option<bool>,
+    #[ts(optional)]
+    audience: Option<AudienceDto>,
+}
+
+impl ExposeChange {
+    pub(crate) fn parse(self) -> Result<(Port, ExposeHow)> {
+        let how = match self.kind {
+            ExposureKind::Private => {
+                if self.origin.is_some() || self.insecure.is_some() || self.audience.is_some() {
+                    return Err(Error::Invalid(
+                        "a private port takes no origin, insecure or audience".to_owned(),
+                    ));
+                }
+                ExposeHow::Private
+            }
+            ExposureKind::Hostname => {
+                let insecure = self.insecure.unwrap_or(false);
+                let origin = match self.origin.unwrap_or(OriginDto::Http) {
+                    OriginDto::Https => Origin::Https { insecure },
+                    OriginDto::Http if insecure => {
+                        return Err(Error::Invalid("insecure is for an https origin".to_owned()));
+                    }
+                    OriginDto::Http => Origin::Http,
+                };
+                let audience = match self.audience.unwrap_or(AudienceDto::OnlyMe) {
+                    AudienceDto::OnlyMe => Audience::OnlyMe,
+                    AudienceDto::Anyone => Audience::Anyone,
+                };
+                ExposeHow::Hostname { origin, audience }
+            }
+        };
+        Ok((self.port, how))
+    }
+}
+
+/// A port in a path, written such as `8080-tcp`.
+pub(crate) struct PathPort(pub Port);
+
+impl<'de> Deserialize<'de> for PathPort {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Port::parse(&text.replacen('-', "/", 1))
+            .map(Self)
+            .map_err(|_| {
+                D::Error::custom(format!("port {text:?} must be written such as 8080-tcp"))
+            })
+    }
+}
+
+/// What the connector beside a sandbox runs.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnectorDto {
+    token: Option<String>,
+    private_address: Option<String>,
+    ingress_version: u64,
+}
+
+impl From<ConnectorState> for ConnectorDto {
+    fn from(state: ConnectorState) -> Self {
+        Self {
+            token: state.token.map(|token| token.expose().to_owned()),
+            private_address: state.private_address.map(|address| address.to_string()),
+            ingress_version: state.version,
         }
     }
 }
@@ -409,6 +609,8 @@ pub(crate) struct UserDto {
     subject: String,
     /// How many sandboxes they may have in place of the limit.
     allowance: Option<AllowanceDto>,
+    /// What names their public hostnames in place of the settings' templates.
+    hostname_templates: Option<Vec<String>>,
 }
 
 impl UserDto {
@@ -424,6 +626,7 @@ impl UserDto {
             status: user.status,
             created_at: user.created_at,
             allowance: allowance.map(AllowanceDto::from),
+            hostname_templates: user.hostname_templates.map(Vec::from),
         }
     }
 }
@@ -449,6 +652,20 @@ impl From<Allowance> for AllowanceDto {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AllowanceChange {
     max_sandboxes: Option<usize>,
+}
+
+/// A member's own hostname templates, or `null` for the settings'.
+#[derive(Deserialize, TS)]
+pub(crate) struct HostnameTemplatesChange {
+    templates: Option<Vec<String>>,
+}
+
+impl TryFrom<HostnameTemplatesChange> for Option<HostnameTemplates> {
+    type Error = Error;
+
+    fn try_from(change: HostnameTemplatesChange) -> Result<Self> {
+        change.templates.map(HostnameTemplates::new).transpose()
+    }
 }
 
 impl From<AllowanceChange> for Option<Allowance> {
@@ -855,6 +1072,84 @@ impl TryFrom<ReachSettingsChangeDto> for ReachChange {
             enabled: change.enabled,
             max_per_member: change.max_per_member,
             ports: change.ports.map(AllowedPorts::try_from).transpose()?,
+        })
+    }
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "PublicSettings")]
+pub(crate) struct PublicSettingsDto {
+    enabled: LockedBool,
+    max_per_member: LockedNumber,
+    templates: LockedTemplates,
+    private_pool: LockedPool,
+}
+
+impl From<PublicView> for PublicSettingsDto {
+    fn from(view: PublicView) -> Self {
+        Self {
+            enabled: LockedBool {
+                value: view.enabled.value,
+                source: view.enabled.source,
+            },
+            max_per_member: view.max_per_member.into(),
+            templates: LockedTemplates {
+                value: view.templates.value.into(),
+                source: view.templates.source,
+            },
+            private_pool: LockedPool {
+                value: view.private_pool.value.map(|pool| pool.to_string()),
+                source: view.private_pool.source,
+            },
+        }
+    }
+}
+
+/// Hostname templates and who owns them: the admin changes only what the database owns.
+#[derive(Serialize, TS)]
+pub(crate) struct LockedTemplates {
+    value: Vec<String>,
+    source: Source,
+}
+
+/// A private address pool and who owns it: the admin changes only what the database owns.
+#[derive(Serialize, TS)]
+pub(crate) struct LockedPool {
+    value: Option<String>,
+    source: Source,
+}
+
+/// The database part of the public settings; `null` leaves the built-in default.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "PublicSettingsChange")]
+pub(crate) struct PublicSettingsChangeDto {
+    enabled: Option<bool>,
+    max_per_member: Option<usize>,
+    templates: Option<Vec<String>>,
+    /// A range such as `100.64.0.0/16`.
+    private_pool: Option<String>,
+}
+
+impl TryFrom<PublicSettingsChangeDto> for PublicChange {
+    type Error = Error;
+
+    fn try_from(change: PublicSettingsChangeDto) -> Result<Self> {
+        Ok(Self {
+            enabled: change.enabled,
+            max_per_member: change.max_per_member,
+            templates: change.templates.map(HostnameTemplates::new).transpose()?,
+            private_pool: change
+                .private_pool
+                .map(|pool| {
+                    pool.parse().map_err(|_| {
+                        Error::Invalid(format!(
+                            "privatePool {pool:?} must be a range such as 100.64.0.0/16"
+                        ))
+                    })
+                })
+                .transpose()?,
         })
     }
 }

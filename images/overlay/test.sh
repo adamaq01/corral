@@ -511,7 +511,7 @@ EOF2
   chmod 0755 "$dir/sandbox/fake-corral"
   cat >"$dir/connector/libexec/cloudflared" <<'EOF2'
 #!/bin/sh
-echo "$*" >>/cloudflared.runs
+echo "TUNNEL_TOKEN=$TUNNEL_TOKEN $*" >>/cloudflared.runs
 exec /bin/busybox sleep 1000
 EOF2
   chmod 0755 "$dir/connector/libexec/cloudflared"
@@ -531,8 +531,8 @@ EOF2
   docker start "$connector" >/dev/null
 
   check "a tunnel in Corral's answer runs cloudflared with its token" \
-    "tunnel --no-autoupdate run --token tunnel-token-test" \
-    "$(eventually "tunnel --no-autoupdate run --token tunnel-token-test" cloudflared_runs 30)"
+    "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" \
+    "$(eventually "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" cloudflared_runs 30)"
   check "the private address goes on the sandbox's lo" "100.64.0.9/32" \
     "$(eventually 100.64.0.9/32 private_address 10)"
   check "the connector asks Corral with the sandbox's own token" \

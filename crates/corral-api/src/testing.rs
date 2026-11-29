@@ -36,7 +36,6 @@ pub fn api(world: &World) -> Api {
         sandboxes: world.sandboxes.clone(),
         settings: world.settings.clone(),
         password_present: Arc::new(|variable: &str| variable == "CORRAL_TEST_PASSWORD"),
-        tunnels: None,
         ssh: SshEndpoint {
             host: "corral.example.com".to_owned(),
             port: 48291,
@@ -54,10 +53,12 @@ struct Trusted {
     role: Option<Role>,
     #[serde(default)]
     picture: Option<PictureUrl>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 /// A provider whose `POST /login` signs in whoever `{"subject", "username", "role"}` names,
-/// with a null role for a person outside every role, and any `"picture"`.
+/// with a null role for a person outside every role, and any `"picture"` and `"email"`.
 #[must_use]
 pub fn trusting_provider(id: &str) -> ProviderRoutes {
     ProviderRoutes {
@@ -81,7 +82,7 @@ async fn trusted_login(
         .sign_in(Identity {
             subject: trusted.subject,
             username: trusted.username,
-            email: None,
+            email: trusted.email,
             picture: trusted.picture,
             role: trusted.role,
         })

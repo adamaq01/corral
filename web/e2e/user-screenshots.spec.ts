@@ -26,7 +26,8 @@ const catalog: Catalog = {
 	defaultsWithdrawn: false,
 	maxSandboxes: 8,
 	ssh: { host: 'corral.example.lan', port: 48291 },
-	reach: { offered: false, ports: 'any' }
+	reach: { offered: false, ports: 'any' },
+	public: { offered: false, privateNetwork: false }
 };
 
 const offering: Catalog = { ...catalog, reach: { offered: true, ports: 'any' } };
@@ -63,6 +64,7 @@ function sandbox(
 		deleteAt: null,
 		repository: null,
 		reach: null,
+		exposures: { ports: [], privateAddress: null },
 		...status,
 		...extra
 	};

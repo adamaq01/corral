@@ -514,6 +514,8 @@ const API_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/api/sandboxes/main/deletion"),
     ("PUT", "/api/sandboxes/main/reach"),
     ("DELETE", "/api/sandboxes/main/reach"),
+    ("PUT", "/api/sandboxes/main/exposures"),
+    ("DELETE", "/api/sandboxes/main/exposures/8080-tcp"),
     ("GET", "/api/keys"),
     ("POST", "/api/keys"),
     ("DELETE", "/api/keys/00000000-0000-0000-0000-000000000000"),
@@ -567,6 +569,11 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
         "/api/admin/users/00000000-0000-0000-0000-000000000000/allowance",
         Some(r#"{"maxSandboxes": 9}"#),
     ),
+    (
+        "PUT",
+        "/api/admin/users/00000000-0000-0000-0000-000000000000/hostname-templates",
+        Some(r#"{"templates": null}"#),
+    ),
     ("GET", "/api/admin/sandboxes", None),
     ("GET", "/api/admin/sandboxes/adam/main", None),
     ("DELETE", "/api/admin/sandboxes/adam/main", None),
@@ -591,6 +598,12 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
         "PUT",
         "/api/admin/settings/reach",
         Some(r#"{"enabled": true}"#),
+    ),
+    ("GET", "/api/admin/settings/public", None),
+    (
+        "PUT",
+        "/api/admin/settings/public",
+        Some(r#"{"maxPerMember": 3}"#),
     ),
     ("GET", "/api/admin/settings/registries", None),
     ("PUT", "/api/admin/settings/registries", Some("[]")),
@@ -687,6 +700,7 @@ async fn create_then_list_shows_the_ssh_username() {
         "deleteAt": null,
         "repository": null,
         "reach": null,
+        "exposures": { "ports": [], "privateAddress": null },
     });
     assert_eq!(created, expected);
     assert_eq!(adam.get("/api/sandboxes").await.json(), json!([expected]));
@@ -703,6 +717,7 @@ async fn create_then_list_shows_the_ssh_username() {
             "maxSandboxes": MAX_SANDBOXES,
             "ssh": { "host": "corral.example.com", "port": 48291 },
             "reach": { "offered": false, "ports": "any" },
+            "public": { "offered": false, "privateNetwork": false },
         })
     );
 }

@@ -290,6 +290,34 @@ fn checked(drawn: String) -> Result<String> {
     }
 }
 
+/// A draw for [`HostnameTemplates::render`] from the system's randomness: 32 lowercase letters
+/// and digits, from a letter. Empty, which `render` refuses, when the system gives none.
+#[must_use]
+pub fn random_draw() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    const LETTERS: usize = 26;
+    let length = *RANDOM_LENGTHS.end();
+    let mut drawn = String::with_capacity(length);
+    let mut bytes = [0; 64];
+    while drawn.len() < length {
+        if getrandom::fill(&mut bytes).is_err() {
+            return String::new();
+        }
+        for byte in bytes {
+            let choices = if drawn.is_empty() {
+                LETTERS
+            } else {
+                ALPHABET.len()
+            };
+            let byte = usize::from(byte);
+            if drawn.len() < length && byte < 256 - 256 % choices {
+                drawn.push(char::from(ALPHABET[byte % choices]));
+            }
+        }
+    }
+    drawn
+}
+
 fn refused(number: usize, error: &minijinja::Error) -> Error {
     let kind = error.kind();
     Error::Invalid(match error.detail() {
@@ -321,7 +349,7 @@ mod tests {
     use std::cell::Cell;
     use std::fmt::Debug;
 
-    use super::{Hostname, HostnameTemplates, TemplateInput};
+    use super::{Hostname, HostnameTemplates, TemplateInput, random_draw};
     use crate::domain::{Handle, SandboxName};
     use crate::{Error, Result};
 
@@ -648,6 +676,30 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_random_draw_is_what_render_takes_and_differs_each_time() {
+        let drawn = random_draw();
+        assert_eq!(drawn.len(), 32, "{drawn}");
+        assert!(
+            drawn.starts_with(|c: char| c.is_ascii_lowercase()),
+            "{drawn}"
+        );
+        assert!(
+            drawn
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()),
+            "{drawn}"
+        );
+        assert_ne!(random_draw(), drawn);
+        let mut draw = random_draw;
+        let named = HostnameTemplates::default()
+            .render(&input(), &mut draw, &|hostname| {
+                hostname.as_str() == "adam.corral.example"
+            })
+            .unwrap();
+        assert!(named.as_str().ends_with("-adam.corral.example"), "{named}");
     }
 
     #[test]

@@ -85,6 +85,7 @@ test('a refused key fails at once, with no password prompt, under either config 
 		deleteAt: null,
 		repository: null,
 		reach: null,
+		exposures: { ports: [], privateAddress: null },
 		state: 'running'
 	};
 	const catalog: Catalog = {
@@ -95,7 +96,8 @@ test('a refused key fails at once, with no password prompt, under either config 
 		defaultsWithdrawn: false,
 		maxSandboxes: 8,
 		ssh: { host: '127.0.0.1', port: Number(port) },
-		reach: { offered: false, ports: 'any' }
+		reach: { offered: false, ports: 'any' },
+		public: { offered: false, privateNetwork: false }
 	};
 	const providers: Provider[] = [
 		{

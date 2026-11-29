@@ -17,6 +17,8 @@ pub async fn run(config: &Config) -> Result<()> {
     let shutdown = CancellationToken::new();
     let app = wiring::build(config, shutdown.clone()).await?;
     tokio::spawn(cancel_on_signal(terminate, shutdown.clone()));
+    let sandboxes = app.sandboxes;
+    tokio::spawn(async move { sandboxes.settle_all().await });
     info!(
         public = %config.http.public_addr,
         internal = %config.http.internal_addr,

@@ -22,6 +22,9 @@ use sqlx::migrate::Migrator;
 use uuid::Uuid;
 
 const ADAM: &str = "0b9c6f0e-1f3e-4a4e-9a52-6a1c0f1d2e3f";
+const TIMEOUTS: Timeouts = Timeouts {
+    wake_deadline: Duration::from_secs(1),
+};
 
 /// Sealed by the previous release for ADAM with the key `1:` and 32 bytes of 7.
 const SEALED: [(&str, &str); 2] = [
@@ -206,9 +209,8 @@ async fn upgrades_keeping_every_credential(databases: Databases) {
             Configured::default(),
             false,
         ),
-        Timeouts {
-            wake_deadline: Duration::from_secs(1),
-        },
+        None,
+        TIMEOUTS,
     );
     for sandbox in &theirs {
         sandboxes.wake(&owner, &sandbox.name).await.unwrap();
