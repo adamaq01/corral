@@ -700,8 +700,44 @@ async fn create_then_list_shows_the_ssh_username() {
             "defaultsWithdrawn": false,
             "maxSandboxes": MAX_SANDBOXES,
             "ssh": { "host": "corral.example.com", "port": 48291 },
+            "reach": { "offered": false, "ports": "any" },
         })
     );
+}
+
+#[tokio::test]
+async fn the_catalog_says_whether_reach_is_offered_and_on_which_ports() {
+    let corral = Corral::new();
+    let mut root = corral.signed_in("root", Role::Admin).await;
+    let mut adam = corral.signed_in("adam", Role::Member).await;
+    let only = json!([
+        { "number": 8080, "protocol": "tcp" },
+        { "number": 53, "protocol": "udp" },
+    ]);
+    for (settings, offer) in [
+        (
+            json!({ "enabled": true }),
+            json!({ "offered": true, "ports": "any" }),
+        ),
+        (
+            json!({ "enabled": true, "ports": ["8080/tcp", "53/udp"] }),
+            json!({ "offered": true, "ports": only }),
+        ),
+        (
+            json!({ "enabled": false, "ports": ["8080/tcp", "53/udp"] }),
+            json!({ "offered": false, "ports": only }),
+        ),
+    ] {
+        let set = root
+            .call("PUT", "/api/admin/settings/reach", Some(settings.clone()))
+            .await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "{}", set.text());
+        assert_eq!(
+            adam.get("/api/catalog").await.json()["reach"],
+            offer,
+            "{settings}"
+        );
+    }
 }
 
 #[tokio::test]

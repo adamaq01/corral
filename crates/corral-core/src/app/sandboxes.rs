@@ -83,7 +83,7 @@ pub struct Sandboxes {
     pub(super) engine: Arc<dyn SandboxEngine>,
     registry: Arc<dyn ImageRegistry>,
     setup: Setup,
-    settings: Settings,
+    pub(super) settings: Settings,
     timeouts: Timeouts,
 }
 

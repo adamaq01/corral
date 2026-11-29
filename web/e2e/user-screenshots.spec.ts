@@ -24,7 +24,8 @@ const catalog: Catalog = {
 	defaultSize: 'small',
 	defaultsWithdrawn: false,
 	maxSandboxes: 8,
-	ssh: { host: 'corral.example.lan', port: 48291 }
+	ssh: { host: 'corral.example.lan', port: 48291 },
+	reach: { offered: false, ports: 'any' }
 };
 
 function sandbox(

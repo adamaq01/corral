@@ -23,20 +23,24 @@ before any sandbox exists:
    branch, left empty for the repository's default. An empty URL clones nothing and skips the
    branch. A URL or branch Corral would not clone, such as a URL with a login in it, shows why
    under it.
-6. **Summary**, then **Create**: the installer counts the seconds while the sandbox is created
+6. **Reach**, only where the admin offers reach: the ports the home network reaches the sandbox
+   on, at an address Corral gives it, typed as `8080/tcp 9000/udp`. Up to 16 ports, each as
+   number/tcp or number/udp, not 22; where the admin allows only some ports, the step lists
+   them. Empty asks for no reach. A port outside the rule shows why under it.
+7. **Summary**, then **Create**: the installer counts the seconds while the sandbox is created
    and started, then the sandbox's shell opens on the same connection.
 
 Each step starts from your **Account** defaults. Keys: Up and Down choose, Space checks an entry,
 Enter goes on, Left goes back, and Esc or q leaves with nothing made. In a field you type in, Up
 goes back and only Esc leaves. A creation Corral refuses, such as one past your sandbox limit, or
-a template whose variable is not chosen, shows why, and Enter goes back to the summary to change
-the choices.
+a template whose variable is not chosen, or a port the admin does not allow, shows why, and Enter
+goes back to the summary to change the choices.
 
 The installer fits a terminal of 80 by 24 and needs no color: with `NO_COLOR` set (for example
 `ssh -o SetEnv=NO_COLOR=1 ...`) it draws without colors. On a terminal that cannot draw a full
 screen (`TERM=dumb`) it asks the same questions on lines, each answered with a number, a list of
-numbers, or Enter to keep what is shown. The repository's URL and branch are typed in full, and
-Enter alone means none, or the default branch.
+numbers, or Enter to keep what is shown. The repository's URL and branch, and the ports, are
+typed in full, and Enter alone means none, or the default branch.
 
 ## From a script: `corral-new`
 
@@ -49,7 +53,7 @@ echo '{"image": "dev", "size": "large", "setup": ["GH_TOKEN", ".gitconfig"]}' \
 ```
 
 ```json
-{"name":"new","sshUsername":"new.adam","image":"dev","size":"large","setup":[{"id":"…","kind":"variable","name":"GH_TOKEN"},{"id":"…","kind":"file","name":".gitconfig"}],"repository":null}
+{"name":"new","sshUsername":"new.adam","image":"dev","size":"large","setup":[{"id":"…","kind":"variable","name":"GH_TOKEN"},{"id":"…","kind":"file","name":".gitconfig"}],"repository":null,"reach":null}
 ```
 
 Every field of the spec is optional, and empty input is the empty spec `{}`:
@@ -60,13 +64,16 @@ Every field of the spec is optional, and empty input is the empty spec `{}`:
 | `size` | a catalog size's key | your default size |
 | `setup` | entries to attach, each by its id or by the variable or file it sets (`GH_TOKEN`, `.gitconfig`) | the entries that apply to new sandboxes |
 | `repository` | a git repository the first start clones into the home, `{"url": "...", "branch": "..."}`, the branch optional | no repository |
+| `reach` | the ports the home network reaches the sandbox on, `{"ports": ["8080/tcp", "9000/udp"]}`, where the admin offers reach | no reach |
 
 `"setup": []` attaches none, and the admin's required entries reach the sandbox whatever `setup`
 lists. A name that both your own entry and a shared one set picks yours. A repository URL is
 `https://...` without a login, `ssh://...` without a password, `file:///...` or `user@host:path`:
-a token goes in Setup, as a git token or SSH key. An unknown field is refused. On a refusal, such
-as a bad spec, an unknown size, or a sandbox by that name that exists already, nothing is made: it
-prints `{"error": "..."}` on its error output and exits with status 1.
+a token goes in Setup, as a git token or SSH key. Reach lists up to 16 ports, each as number/tcp
+or number/udp, not 22, within what the admin allows. An unknown field is refused. On a refusal,
+such as a bad spec, an unknown size, a port the admin does not allow, or a sandbox by that name
+that exists already, nothing is made: it prints `{"error": "..."}` on its error output and exits
+with status 1.
 
 ## Any other command
 

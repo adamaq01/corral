@@ -32,7 +32,8 @@ const catalog: Catalog = {
 	defaultSize: 'small',
 	defaultsWithdrawn: false,
 	maxSandboxes: 8,
-	ssh: { host: lan, port: 2222 }
+	ssh: { host: lan, port: 2222 },
+	reach: { offered: false, ports: 'any' }
 };
 
 test('copy buttons work on a plain HTTP origin', async ({ page, context, baseURL }) => {

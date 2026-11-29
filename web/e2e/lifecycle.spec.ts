@@ -119,3 +119,61 @@ test('the sandbox page and the list keep up with a power action while it runs an
 	const deleted = await page.request.delete('/api/me');
 	expect(deleted.ok(), await deleted.text()).toBe(true);
 });
+
+test('a sandbox made with reach waits on its address, and reach past the allowance is refused', async ({
+	page,
+	baseURL
+}) => {
+	test.setTimeout(240_000);
+	const member = { username: 'rhea', password: randomBytes(18).toString('base64') };
+	const admin = await request.newContext({ baseURL, storageState: session('admin') });
+	const created = await admin.post('/auth/local/accounts', { data: { ...member, role: 'member' } });
+	expect(created.ok(), await created.text()).toBe(true);
+	const offered = await admin.put('/api/admin/settings/reach', { data: { enabled: true } });
+	expect(offered.ok(), await offered.text()).toBe(true);
+	const port = 40_000 + (randomBytes(2).readUInt16BE() % 20_000);
+
+	try {
+		await page.goto('/sign-in');
+		await signIn(page, member);
+		await expect(page).toHaveURL('/sandboxes');
+		const newSandbox = async (name: string, ports: string) => {
+			await page.getByRole('button', { name: 'New sandbox' }).first().click();
+			const dialog = page.getByRole('dialog', { name: 'New sandbox' });
+			await dialog.getByLabel('Name').fill(name);
+			await dialog.getByRole('switch', { name: 'Give it an address on the home network' }).click();
+			await dialog.getByLabel('Ports').fill(ports);
+			await dialog.getByRole('button', { name: 'Create sandbox' }).click();
+			return dialog;
+		};
+
+		const answered = page.waitForResponse(
+			(response) =>
+				response.url().endsWith('/api/sandboxes') && response.request().method() === 'POST'
+		);
+		await newSandbox('web', `${port}/tcp`);
+		const answer = await answered;
+		expect(answer.status(), await answer.text()).toBe(201);
+		const asked = { requested: [{ number: port, protocol: 'tcp' }], address: null, pending: true };
+		expect((await answer.json()).reach).toMatchObject(asked);
+		await expect(page).toHaveURL('/sandboxes/web');
+		await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
+		const web = await page.request.get('/api/sandboxes/web');
+		expect((await web.json()).reach).toMatchObject(asked);
+
+		await page.goto('/sandboxes');
+		const refused = await newSandbox('api', `${port + 1}/tcp`);
+		await expect(refused.getByRole('alert')).toHaveText(
+			'limit reached: you already have 1 sandbox with reach, the most this Corral allows'
+		);
+		await expect(refused).toBeVisible();
+		const names = (await (await page.request.get('/api/sandboxes')).json()).map(
+			(sandbox: { name: string }) => sandbox.name
+		);
+		expect(names).toEqual(['web']);
+	} finally {
+		await admin.put('/api/admin/settings/reach', { data: {} });
+		await admin.dispose();
+		await page.request.delete('/api/me');
+	}
+});

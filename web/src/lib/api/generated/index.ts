@@ -38,7 +38,7 @@ defaultSize: SizeKey,
  * The signed-in user picked an image or a size the catalog no longer offers, and its first
  * stands in for it in their defaults.
  */
-defaultsWithdrawn: boolean, maxSandboxes: number, ssh: SshEndpoint, };
+defaultsWithdrawn: boolean, maxSandboxes: number, ssh: SshEndpoint, reach: ReachOffer, };
 
 /**
  * The database part of the catalog, which replaces what the admin saved before.
@@ -235,6 +235,11 @@ export type NewSharedEntry = { shared: Shared, kind: EntryKind,
 target: string, secret: boolean, template?: boolean, executable?: boolean, applyToNew: boolean, value: ValueInput, };
 
 /**
+ * `"any"`, or the only ports the admin allows.
+ */
+export type OfferedPorts = "any" | Array<Port>;
+
+/**
  * What a user's laptop needs to log in with opkssh, for the connect page.
  */
 export type OpksshLogin = { issuer: string, clientId: string,
@@ -315,6 +320,11 @@ pending: boolean,
  * Runs without the latest change to its reach, which a restart applies.
  */
 stale: boolean, };
+
+/**
+ * Whether members may ask for reach, and on which ports.
+ */
+export type ReachOffer = { offered: boolean, ports: OfferedPorts, };
 
 /**
  * The ports a sandbox asks to be reached on, at an address of the home network.

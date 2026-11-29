@@ -94,7 +94,8 @@ test('a refused key fails at once, with no password prompt, under either config 
 		defaultSize: 'small',
 		defaultsWithdrawn: false,
 		maxSandboxes: 8,
-		ssh: { host: '127.0.0.1', port: Number(port) }
+		ssh: { host: '127.0.0.1', port: Number(port) },
+		reach: { offered: false, ports: 'any' }
 	};
 	const providers: Provider[] = [
 		{

@@ -202,6 +202,13 @@ fn question(installer: &Installer) -> String {
         }
         Step::Repository(Field::Url) => out.push_str("Repository to clone, or empty for none: "),
         Step::Repository(Field::Branch) => out.push_str("Branch, or empty for the default: "),
+        Step::Reach => {
+            let _ = write!(out, "{}\r\n{}\r\n", words::REACH, words::PORTS_RULE);
+            if let Some(allowed) = words::allowed_ports(installer) {
+                let _ = write!(out, "{allowed}\r\n");
+            }
+            let _ = write!(out, "{} ", words::PORTS);
+        }
         Step::Summary => {
             for line in super::screen::summary(installer, "Create it? [Y/n]: ") {
                 out.push_str(&line.to_string());
@@ -230,7 +237,7 @@ mod tests {
     use super::Lines;
     use crate::api::OfferedEntry;
     use crate::lobby::View;
-    use crate::lobby::installer::tests::offer;
+    use crate::lobby::installer::tests::{offer, reaching};
     use crate::lobby::installer::{Effect, Event, Installer};
 
     /// Types `text` into the view, applies what it makes, and returns what the terminal shows.
@@ -303,6 +310,31 @@ mod tests {
         installer.handle(Event::Made(Ok(())));
         assert_eq!(lines.show(&installer), "\r\nStarting new.adam... 0 s");
         assert_eq!(lines.close(), "\r\n");
+    }
+
+    #[test]
+    fn reach_is_asked_with_its_rule_and_the_ports_the_admin_allows() {
+        let mut installer = Installer::new(reaching(Some(&["8080/tcp", "53/udp"])));
+        let mut lines = Lines::new();
+        lines.open(&installer);
+        for _ in 0..3 {
+            typed(&mut lines, &mut installer, "\r");
+        }
+        let (out, _) = typed(&mut lines, &mut installer, "\r");
+        assert_eq!(
+            out,
+            "\r\nGive it an address on the home network, on the ports you list.\r\nUp to 16 \
+             ports, each as number/tcp or number/udp, not 22.\r\nThe admin allows 8080/tcp, \
+             53/udp.\r\nPorts to reach it on, or empty for none: "
+        );
+        let (out, _) = typed(&mut lines, &mut installer, "22/tcp\r");
+        assert!(
+            out.starts_with("22/tcp\r\nProblem: port 22 is the sandbox's SSH port\r\nGive it"),
+            "{out:?}"
+        );
+        let (out, _) = typed(&mut lines, &mut installer, "8080/tcp 53/udp\r");
+        assert!(out.contains("Reach        8080/tcp, 53/udp\r\n"), "{out:?}");
+        assert!(out.ends_with("Create it? [Y/n]: "), "{out:?}");
     }
 
     #[test]

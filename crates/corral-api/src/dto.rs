@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use corral_core::app::{
     self, Allowance, AllowedPorts, Catalog, CatalogChange, CatalogDefaults, CatalogView,
-    ImageOption, LimitsChange, LimitsView, Locked, ReachChange, ReachView, RegistriesView,
-    Registry, SandboxDetails, SandboxReach, SandboxView, SizePreset, Source, UserDefaults,
+    ImageOption, LimitsChange, LimitsView, Locked, ReachChange, ReachSettings, ReachView,
+    RegistriesView, Registry, SandboxDetails, SandboxReach, SandboxView, SizePreset, Source,
+    UserDefaults,
 };
 use corral_core::domain::{
     Allocation, Handle, ImageKey, PictureUrl, Port, Repository, Resources, Role, SandboxName,
@@ -82,6 +83,35 @@ pub(crate) struct CatalogDto {
     defaults_withdrawn: bool,
     max_sandboxes: usize,
     ssh: SshEndpoint,
+    reach: ReachOfferDto,
+}
+
+/// Whether members may ask for reach, and on which ports.
+#[derive(Serialize, TS)]
+#[ts(rename = "ReachOffer")]
+pub(crate) struct ReachOfferDto {
+    offered: bool,
+    ports: OfferedPorts,
+}
+
+/// `"any"`, or the only ports the admin allows.
+#[derive(Serialize, TS)]
+#[serde(untagged)]
+pub(crate) enum OfferedPorts {
+    Any(#[ts(type = "\"any\"")] String),
+    Only(Vec<Port>),
+}
+
+impl From<&ReachSettings> for ReachOfferDto {
+    fn from(settings: &ReachSettings) -> Self {
+        Self {
+            offered: settings.enabled,
+            ports: match &settings.ports {
+                AllowedPorts::Any => OfferedPorts::Any(ANY_PORT.to_owned()),
+                AllowedPorts::Only(ports) => OfferedPorts::Only(ports.clone()),
+            },
+        }
+    }
 }
 
 impl CatalogDto {
@@ -90,6 +120,7 @@ impl CatalogDto {
         defaults: UserDefaults,
         max_sandboxes: usize,
         ssh: &SshEndpoint,
+        reach: &ReachSettings,
     ) -> Self {
         let choice = |key: &str, label: &str| Choice {
             key: key.to_owned(),
@@ -115,6 +146,7 @@ impl CatalogDto {
             }),
             max_sandboxes,
             ssh: ssh.clone(),
+            reach: reach.into(),
         }
     }
 }

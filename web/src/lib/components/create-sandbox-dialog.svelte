@@ -3,7 +3,7 @@
 	import LockIcon from '@lucide/svelte/icons/lock';
 	import VariableIcon from '@lucide/svelte/icons/variable';
 	import { untrack } from 'svelte';
-	import type { Catalog, Sandbox, SetupEntry } from '#lib/api/generated/index.js';
+	import type { Catalog, Port, Sandbox, SetupEntry } from '#lib/api/generated/index.js';
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import { bytesLabel } from '#lib/catalog.js';
 	import FormDialog from '#lib/components/form-dialog.svelte';
@@ -12,12 +12,16 @@
 	import * as Field from '#lib/components/ui/field/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as NativeSelect from '#lib/components/ui/native-select/index.js';
+	import { Switch } from '#lib/components/ui/switch/index.js';
 	import {
 		BRANCH_PATTERN,
 		BRANCH_RULE,
+		PORTS_RULE,
 		REPOSITORY_PATTERN,
 		REPOSITORY_RULE,
-		cloneDirectory
+		cloneDirectory,
+		parsePorts,
+		portLabel
 	} from '#lib/sandbox.js';
 	import { SHARING, chosenSetup, newSandboxSetup, replacement, where } from '#lib/setup.js';
 
@@ -50,6 +54,9 @@
 	let comesWith = $state(newSandboxSetup([]));
 	let url = $state('');
 	let branch = $state('');
+	let reach = $state(false);
+	let ports = $state('');
+	let checkedPorts = $state<string[]>([]);
 
 	$effect(() => {
 		if (open) {
@@ -61,6 +68,9 @@
 				comesWith = newSandboxSetup(setup);
 				url = '';
 				branch = '';
+				reach = false;
+				ports = '';
+				checkedPorts = [];
 			});
 		}
 	});
@@ -85,6 +95,18 @@
 		repositoryUrl !== '' && branchName !== '' && !BRANCH_PATTERN.test(branchName)
 	);
 
+	const allowedPorts = $derived(catalog.reach.ports === 'any' ? undefined : catalog.reach.ports);
+	const typedPorts = $derived(parsePorts(ports));
+	const portsInvalid = $derived(!allowedPorts && ports.trim() !== '' && typedPorts === null);
+	const reachPorts = $derived<Port[]>(
+		!catalog.reach.offered || !reach
+			? []
+			: allowedPorts
+				? allowedPorts.filter((port) => checkedPorts.includes(portLabel(port)))
+				: (typedPorts ?? [])
+	);
+	const reachMissing = $derived(catalog.reach.offered && reach && reachPorts.length === 0);
+
 	async function create() {
 		const choice = named ? { imageReference: reference.trim() } : { image };
 		await onCreated(
@@ -95,7 +117,8 @@
 				setup: chosenSetup(comesWith),
 				repository: repositoryUrl
 					? { url: repositoryUrl, branch: branchName || undefined }
-					: undefined
+					: undefined,
+				reach: reachPorts.length > 0 ? { ports: reachPorts } : undefined
 			})
 		);
 	}
@@ -109,7 +132,7 @@
 		: `A sandbox with its own home directory. You have ${count} of ${catalog.maxSandboxes} sandboxes.`}
 	submit="Create sandbox"
 	pendingLabel={named ? 'Checking the image…' : 'Creating…'}
-	ready={!full && valid && !repositoryInvalid && !branchInvalid}
+	ready={!full && valid && !repositoryInvalid && !branchInvalid && !reachMissing}
 	onsubmit={create}
 >
 	<Field.Field data-invalid={invalid ? true : undefined}>
@@ -262,6 +285,71 @@
 			{/if}
 		</Field.Field>
 	</Field.Set>
+	{#if catalog.reach.offered}
+		<Field.Set class="gap-3">
+			<Field.Legend>Reach</Field.Legend>
+			<Field.Field orientation="horizontal">
+				<Switch
+					id="sandbox-reach"
+					bind:checked={reach}
+					aria-describedby="sandbox-reach-hint"
+					disabled={full}
+				/>
+				<Field.Content>
+					<Field.Label for="sandbox-reach">Give it an address on the home network</Field.Label>
+					<Field.Description id="sandbox-reach-hint">
+						Corral gives it the address, and the home network reaches it there on the ports you
+						choose.
+					</Field.Description>
+				</Field.Content>
+			</Field.Field>
+			{#if reach && allowedPorts}
+				<Field.Description id="sandbox-ports-hint">The ports the admin allows.</Field.Description>
+				<ul class="grid gap-1" aria-label="Ports" aria-describedby="sandbox-ports-hint">
+					{#each allowedPorts as port (portLabel(port))}
+						{@const label = portLabel(port)}
+						<li>
+							<label
+								class="flex cursor-pointer items-center gap-3 rounded-md border px-3 py-2.5 has-disabled:cursor-not-allowed has-data-checked:border-primary/50 has-data-checked:bg-primary/5"
+							>
+								<Checkbox
+									bind:checked={
+										() => checkedPorts.includes(label),
+										(checked) =>
+											(checkedPorts = checked
+												? [...checkedPorts, label]
+												: checkedPorts.filter((chosen) => chosen !== label))
+									}
+									disabled={full}
+								/>
+								<span class="font-mono text-sm">{label}</span>
+							</label>
+						</li>
+					{/each}
+				</ul>
+			{:else if reach}
+				<Field.Field data-invalid={portsInvalid ? true : undefined}>
+					<Field.Label for="sandbox-ports">Ports</Field.Label>
+					<Input
+						id="sandbox-ports"
+						aria-describedby="sandbox-ports-rule"
+						aria-invalid={portsInvalid ? true : undefined}
+						bind:value={ports}
+						placeholder="8080/tcp 9000/udp"
+						autocomplete="off"
+						autocapitalize="none"
+						spellcheck={false}
+						disabled={full}
+					/>
+					{#if portsInvalid}
+						<Field.Error id="sandbox-ports-rule">{PORTS_RULE}</Field.Error>
+					{:else}
+						<Field.Description id="sandbox-ports-rule">{PORTS_RULE}</Field.Description>
+					{/if}
+				</Field.Field>
+			{/if}
+		</Field.Set>
+	{/if}
 </FormDialog>
 
 {#snippet described(entry: SetupEntry)}

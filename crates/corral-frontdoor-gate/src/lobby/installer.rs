@@ -2,15 +2,16 @@
 //! on a full screen, or answers typed on a line.
 
 use corral_core::Error;
-use corral_core::domain::{Repository, SandboxName};
+use corral_core::domain::{Port, ReachRequest, Repository, SandboxName};
 
 use super::keys::Key;
-use crate::api::{Create, Offer, OfferedEntry, RepositorySpec, Spec};
+use crate::api::{Create, Offer, OfferedEntry, ReachSpec, RepositorySpec, Spec};
 
 const MAX_NAME: usize = 32;
 const MAX_REFERENCE: usize = 512;
 const MAX_URL: usize = 1024;
 const MAX_BRANCH: usize = 255;
+const MAX_PORTS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -23,6 +24,8 @@ pub(crate) enum Step {
     Setup,
     /// A repository to clone at the first start: its URL, then, given one, its branch.
     Repository(Field),
+    /// The ports to reach the sandbox on from the home network, where this Corral offers reach.
+    Reach,
     Summary,
     Making(Phase),
     /// Making refused, for this reason: nothing was made.
@@ -76,6 +79,8 @@ pub(crate) struct Installer {
     pub(crate) entry: usize,
     pub(crate) url: String,
     pub(crate) branch: String,
+    /// The ports to reach it on, as typed.
+    pub(crate) ports: String,
     /// What is wrong with the last answer, shown with its step.
     pub(crate) problem: Option<String>,
     pub(crate) checking: bool,
@@ -121,6 +126,7 @@ impl Installer {
             entry,
             url: String::new(),
             branch: String::new(),
+            ports: String::new(),
             problem: None,
             checking: false,
             seconds: 0,
@@ -201,6 +207,27 @@ impl Installer {
         (!url.is_empty()).then(|| Repository::new(url, branch))
     }
 
+    /// The reach to ask for, unless no port is typed.
+    pub(crate) fn reach(&self) -> Option<ReachRequest> {
+        self.typed_reach().and_then(Result::ok)
+    }
+
+    /// The reach the ports typed between spaces or commas make, unless none is typed.
+    fn typed_reach(&self) -> Option<corral_core::Result<ReachRequest>> {
+        let typed: Vec<&str> = self
+            .ports
+            .split([' ', ','])
+            .filter(|port| !port.is_empty())
+            .collect();
+        (!typed.is_empty()).then(|| {
+            typed
+                .into_iter()
+                .map(Port::parse)
+                .collect::<corral_core::Result<_>>()
+                .and_then(ReachRequest::new)
+        })
+    }
+
     /// The steps this lobby goes through, for a guide to where the person is.
     pub(crate) fn steps(&self) -> Vec<Step> {
         let mut steps = Vec::new();
@@ -216,6 +243,9 @@ impl Installer {
             steps.push(Step::Setup);
         }
         steps.push(Step::Repository(Field::Url));
+        if self.offer.reach.is_some() {
+            steps.push(Step::Reach);
+        }
         steps.push(Step::Summary);
         steps
     }
@@ -268,7 +298,7 @@ impl Installer {
                     _ => None,
                 }
             }
-            (Step::Reference | Step::Repository(_), Key::Up) => {
+            (Step::Reference | Step::Repository(_) | Step::Reach, Key::Up) => {
                 self.back();
                 None
             }
@@ -292,6 +322,15 @@ impl Installer {
                 }
                 match key {
                     Key::Enter => self.submit_repository(field),
+                    _ => None,
+                }
+            }
+            (Step::Reach, key) => {
+                if self.edit(key, MAX_PORTS, |installer| &mut installer.ports) {
+                    return None;
+                }
+                match key {
+                    Key::Enter => self.submit_reach(),
                     _ => None,
                 }
             }
@@ -387,8 +426,11 @@ impl Installer {
             Step::Repository(Field::Url) if self.offer.entries.is_empty() => Step::Size,
             Step::Repository(Field::Url) => Step::Setup,
             Step::Repository(Field::Branch) => Step::Repository(Field::Url),
-            Step::Summary if self.url.trim().is_empty() => Step::Repository(Field::Url),
-            Step::Summary => Step::Repository(Field::Branch),
+            Step::Summary if self.offer.reach.is_some() => Step::Reach,
+            Step::Reach | Step::Summary if self.url.trim().is_empty() => {
+                Step::Repository(Field::Url)
+            }
+            Step::Reach | Step::Summary => Step::Repository(Field::Branch),
             ref step => step.clone(),
         };
     }
@@ -427,13 +469,31 @@ impl Installer {
     /// Goes on from the URL to its branch, or past both when the URL is left empty, once what
     /// is typed makes a repository.
     fn submit_repository(&mut self, field: Field) -> Option<Effect> {
+        let after = if self.offer.reach.is_some() {
+            Step::Reach
+        } else {
+            Step::Summary
+        };
         let checked = match (field, self.typed_repository()) {
-            (_, None) => Ok(Step::Summary),
+            (_, None) => Ok(after),
             (Field::Url, Some(_)) => {
                 Repository::new(&self.url, None).map(|_| Step::Repository(Field::Branch))
             }
-            (Field::Branch, Some(typed)) => typed.map(|_| Step::Summary),
+            (Field::Branch, Some(typed)) => typed.map(|_| after),
         };
+        self.go_on(checked);
+        None
+    }
+
+    /// Goes on to the summary once the ports typed make a reach, or none is typed.
+    fn submit_reach(&mut self) -> Option<Effect> {
+        let checked = self.typed_reach().transpose().map(|_| Step::Summary);
+        self.go_on(checked);
+        None
+    }
+
+    /// Goes on to `checked`'s step, or stays, showing why not.
+    fn go_on(&mut self, checked: corral_core::Result<Step>) {
         match checked {
             Ok(step) => {
                 self.problem = None;
@@ -442,7 +502,6 @@ impl Installer {
             Err(Error::Invalid(why)) => self.problem = Some(why),
             Err(error) => self.problem = Some(error.to_string()),
         }
-        None
     }
 
     fn make(&mut self) -> Effect {
@@ -460,6 +519,9 @@ impl Installer {
             repository: self.repository().map(|repository| RepositorySpec {
                 url: repository.url().to_owned(),
                 branch: repository.branch().map(str::to_owned),
+            }),
+            reach: self.reach().map(|reach| ReachSpec {
+                ports: reach.ports().iter().map(ToString::to_string).collect(),
             }),
         };
         Effect::Make(Create {
@@ -500,6 +562,10 @@ impl Installer {
             Step::Repository(field) => {
                 answer.clone_into(self.field(field));
                 self.submit_repository(field)
+            }
+            Step::Reach => {
+                answer.clone_into(&mut self.ports);
+                self.submit_reach()
             }
             Step::Summary => match answer.to_ascii_lowercase().as_str() {
                 "" | "y" | "yes" => Some(self.make()),
@@ -585,8 +651,8 @@ pub(crate) mod tests {
 
     use super::{Effect, Event, Field, Installer, Phase, Step};
     use crate::api::{
-        Create, EntryKind, ImageChoice, NamedImages, Offer, OfferedEntry, RepositorySpec,
-        SizeChoice, Spec,
+        Create, EntryKind, ImageChoice, NamedImages, Offer, OfferedEntry, ReachOffer, ReachSpec,
+        RepositorySpec, SizeChoice, Spec,
     };
     use crate::lobby::keys::Key;
     use crate::lobby::words;
@@ -641,6 +707,17 @@ pub(crate) mod tests {
                 entry("id-1", EntryKind::Variable, "GH_TOKEN", true, true),
                 entry("id-2", EntryKind::File, ".gitconfig", false, false),
             ],
+            reach: None,
+        }
+    }
+
+    /// The offer of `new`, with reach on any port, or on only `allowed`.
+    pub(crate) fn reaching(allowed: Option<&[&str]>) -> Offer {
+        Offer {
+            reach: Some(ReachOffer {
+                ports: allowed.map(|ports| ports.iter().map(|&port| port.to_owned()).collect()),
+            }),
+            ..offer(Some("new"))
         }
     }
 
@@ -662,15 +739,109 @@ pub(crate) mod tests {
                 size: Some(size.to_owned()),
                 setup: Some(setup.iter().map(|&id| id.to_owned()).collect()),
                 repository: None,
+                reach: None,
             },
         })
     }
 
-    fn repository_made(effects: &[Effect]) -> Option<RepositorySpec> {
+    fn spec_made(effects: &[Effect]) -> Spec {
         match effects {
-            [Effect::Make(create)] => create.spec.repository.clone(),
+            [Effect::Make(create)] => create.spec.clone(),
             other => panic!("not one make: {other:?}"),
         }
+    }
+
+    fn repository_made(effects: &[Effect]) -> Option<RepositorySpec> {
+        spec_made(effects).repository
+    }
+
+    #[test]
+    fn reach_is_asked_for_after_the_repository_only_where_it_is_offered() {
+        let mut installer = Installer::new(offer(Some("new")));
+        assert!(!installer.steps().contains(&Step::Reach));
+        keys(&mut installer, &[Key::Enter; 4]);
+        assert_eq!(installer.step, Step::Summary);
+
+        let mut installer = Installer::new(reaching(None));
+        assert_eq!(
+            installer.steps(),
+            [
+                Step::Image,
+                Step::Size,
+                Step::Setup,
+                Step::Repository(Field::Url),
+                Step::Reach,
+                Step::Summary
+            ]
+        );
+        keys(&mut installer, &[Key::Enter; 4]);
+        assert_eq!(installer.step, Step::Reach);
+        assert_eq!(keys(&mut installer, &typed("q")), []);
+        assert_eq!(installer.ports, "q");
+        keys(&mut installer, &[Key::Backspace, Key::Enter]);
+        assert_eq!(installer.step, Step::Summary);
+        assert_eq!(words::chosen_reach(&installer), "none");
+
+        keys(&mut installer, &[Key::Left]);
+        assert_eq!(installer.step, Step::Reach);
+        keys(&mut installer, &typed("8080/tcp, 9000/udp"));
+        keys(&mut installer, &[Key::Enter]);
+        assert_eq!(installer.step, Step::Summary);
+        assert_eq!(words::chosen_reach(&installer), "8080/tcp, 9000/udp");
+        assert_eq!(
+            spec_made(&keys(&mut installer, &[Key::Enter])).reach,
+            Some(ReachSpec {
+                ports: vec!["8080/tcp".to_owned(), "9000/udp".to_owned()],
+            })
+        );
+
+        let mut installer = Installer::new(reaching(None));
+        keys(&mut installer, &[Key::Enter; 4]);
+        keys(&mut installer, &[Key::Up]);
+        assert_eq!(installer.step, Step::Repository(Field::Url));
+        keys(&mut installer, &typed("git@github.com:me/x.git"));
+        keys(&mut installer, &[Key::Enter, Key::Enter]);
+        assert_eq!(installer.step, Step::Reach);
+        keys(&mut installer, &[Key::Up]);
+        assert_eq!(installer.step, Step::Repository(Field::Branch));
+    }
+
+    #[test]
+    fn ports_outside_the_rule_show_the_rule_they_break_until_they_change() {
+        let mut installer = Installer::new(reaching(None));
+        keys(&mut installer, &[Key::Enter; 4]);
+        let seventeen: Vec<String> = (1..=17).map(|n| format!("{}/tcp", 8000 + n)).collect();
+        let seventeen = seventeen.join(" ");
+        for (ports, problem) in [
+            (
+                "8080",
+                "port \"8080\" must be a number and tcp or udp, such as 8080/tcp",
+            ),
+            ("8080/tcp 22/udp", "port 22 is the sandbox's SSH port"),
+            ("80/tcp,80/tcp", "port 80/tcp is listed twice"),
+            (seventeen.as_str(), "a reach lists at most 16 ports"),
+        ] {
+            installer.handle(Event::Answer(ports.to_owned()));
+            assert_eq!(
+                (&installer.step, installer.problem.as_deref()),
+                (&Step::Reach, Some(problem)),
+                "{ports}"
+            );
+        }
+        keys(&mut installer, &[Key::Backspace]);
+        assert_eq!(installer.problem, None);
+        installer.handle(Event::Answer(" 53/udp ".to_owned()));
+        assert_eq!(installer.step, Step::Summary);
+        assert_eq!(words::chosen_reach(&installer), "53/udp");
+        installer.handle(Event::Answer("n".to_owned()));
+        for answer in ["", "", "", ""] {
+            installer.handle(Event::Answer(answer.to_owned()));
+        }
+        assert_eq!(installer.step, Step::Reach);
+        installer.handle(Event::Answer(String::new()));
+        assert_eq!(words::chosen_reach(&installer), "none");
+        let made = installer.handle(Event::Answer("y".to_owned()));
+        assert_eq!(spec_made(made.as_slice()).reach, None);
     }
 
     #[test]

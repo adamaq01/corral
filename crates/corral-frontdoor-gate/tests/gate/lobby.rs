@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use corral_core::app::{EntryChange, NewEntry};
-use corral_core::domain::{Repository, SandboxId, SandboxName, Shared};
+use corral_core::app::{AllowedPorts, EntryChange, NewEntry, ReachChange};
+use corral_core::domain::{Port, Repository, SandboxId, SandboxName, Shared};
 use corral_core::fakes::{
     EngineCall, admin_proof, entry, exposed, file, sandbox_name, shared_file, shared_variable,
     unchanged, variable,
@@ -54,6 +54,39 @@ fn made(f: &Fixture, name: &str) -> Option<SandboxId> {
             EngineCall::Create { id, spec } if spec.name == name => Some(id),
             _ => None,
         })
+}
+
+/// Offers reach, on any port or on only `ports`.
+async fn offer_reach(f: &Fixture, ports: &[&str]) {
+    let root = admin_proof(&f.world.admin("root").await);
+    let ports = if ports.is_empty() {
+        AllowedPorts::Any
+    } else {
+        AllowedPorts::Only(
+            ports
+                .iter()
+                .map(|port| Port::parse(port).unwrap())
+                .collect(),
+        )
+    };
+    let change = ReachChange {
+        enabled: Some(true),
+        max_per_member: None,
+        ports: Some(ports),
+    };
+    f.world.settings.set_reach(&root, change).await.unwrap();
+}
+
+async fn reach_of(f: &Fixture, name: &str) -> Vec<String> {
+    let view = f
+        .world
+        .sandboxes
+        .get(&f.adam, &sandbox_name(name))
+        .await
+        .unwrap();
+    view.sandbox.reach.map_or_else(Vec::new, |reach| {
+        reach.ports().iter().map(ToString::to_string).collect()
+    })
 }
 
 fn terminal(f: &Fixture, username: &str, term: &str, extra: &[&str]) -> Pty {
@@ -298,6 +331,75 @@ async fn the_installer_shows_required_entries_fixed_and_asks_for_a_repository() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_installer_asks_for_reach_only_where_corral_offers_it() {
+    let f = Fixture::without_container(Limits::default()).await;
+    let mut pty = terminal(&f, "fresh.adam", "xterm-256color", &[]);
+    let screen = pty.until("Choose the image:").await;
+    assert!(
+        screen.contains("Image > Size > Repository > Summary"),
+        "{screen}"
+    );
+    pty.send(ENTER);
+    pty.until("Choose the size:").await;
+    pty.send(ENTER);
+    pty.until("Clone a repository into the new sandbox?").await;
+    pty.send(ENTER);
+    let screen = pty.until("Create it?").await;
+    assert!(!screen.contains("Reach"), "{screen}");
+    pty.send(ESC);
+    assert_eq!(pty.exited().await, 1);
+
+    offer_reach(&f, &["8080/tcp", "9000/udp"]).await;
+    let mut pty = terminal(&f, "fresh.adam", "xterm-256color", &[]);
+    let screen = pty.until("Choose the image:").await;
+    assert!(
+        screen.contains("Image > Size > Repository > Reach > Summary"),
+        "{screen}"
+    );
+    pty.send(ENTER);
+    pty.until("Choose the size:").await;
+    pty.send(ENTER);
+    pty.until("Clone a repository into the new sandbox?").await;
+    pty.send(ENTER);
+    let screen = pty.until("Give it an address on the home network").await;
+    for wanted in [
+        "Up to 16 ports, each as number/tcp or number/udp, not 22.",
+        "The admin allows 8080/tcp, 9000/udp.",
+    ] {
+        assert!(screen.contains(wanted), "no {wanted:?} in\n{screen}");
+    }
+    pty.send(b"22/tcp");
+    pty.send(ENTER);
+    pty.until("Problem: port 22 is the sandbox's SSH port")
+        .await;
+    pty.send(&[0x7f; 6]);
+    pty.send(b"3000/tcp");
+    pty.send(ENTER);
+    pty.until("Reach        3000/tcp").await;
+    pty.send(ENTER);
+    let screen = pty.until("Could not create fresh.adam:").await;
+    assert!(
+        screen.contains("port 3000/tcp is not offered; the admin allows 8080/tcp, 9000/udp"),
+        "{screen}"
+    );
+    assert_eq!(made(&f, "fresh"), None);
+    pty.send(ENTER);
+    pty.until("Create it?").await;
+    pty.send(LEFT);
+    pty.until("> 3000/tcp").await;
+    pty.send(&[0x7f; 8]);
+    pty.send(b"8080/tcp 9000/udp");
+    pty.send(ENTER);
+    pty.until("Reach        8080/tcp, 9000/udp").await;
+    pty.send(ENTER);
+    // The fake engine starts no container, so the shell is refused once it is made.
+    pty.until("corral: could not open a session in sandbox fresh")
+        .await;
+    assert_eq!(pty.exited().await, 1);
+    assert_eq!(reach_of(&f, "fresh").await, ["8080/tcp", "9000/udp"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_installer_sets_an_offered_entry_aside_only_while_the_members_own_is_chosen() {
     let f = Fixture::without_container(Limits::default()).await;
     entries(&f).await;
@@ -478,6 +580,7 @@ async fn corral_new_makes_a_sandbox_from_a_spec_and_prints_it() {
             "size": "large",
             "setup": [{"id": id, "kind": "variable", "name": "EXTRA_TOKEN"}],
             "repository": {"url": "git@github.com:adamaq01/corral.git", "branch": "main"},
+            "reach": null,
         })
     );
 
@@ -499,6 +602,62 @@ async fn corral_new_makes_a_sandbox_from_a_spec_and_prints_it() {
         )
     );
     assert_eq!(names(&f).await, ["main", "full", "empty"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corral_new_asks_for_reach() {
+    let f = Fixture::without_container(Limits::default()).await;
+    let web = br#"{"reach": {"ports": ["8080/tcp", "9000/udp"]}}"#;
+    let refused = async |username: &str, spec: &[u8]| {
+        let ran = f.ssh(username, &["corral-new"], spec).await;
+        assert_eq!((ran.status, ran.stdout.as_str()), (Some(1), ""), "{ran:?}");
+        json(&ran.stderr)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(
+        refused("web.adam", web).await,
+        "this Corral does not offer reach"
+    );
+
+    offer_reach(&f, &[]).await;
+    for (spec, error) in [
+        (
+            r#"{"reach": {"ports": ["8080"]}}"#,
+            "port \"8080\" must be a number and tcp or udp, such as 8080/tcp",
+        ),
+        (
+            r#"{"reach": {"ports": ["22/tcp"]}}"#,
+            "port 22 is the sandbox's SSH port",
+        ),
+        (
+            r#"{"reach": {"ports": []}}"#,
+            "a reach needs at least one port",
+        ),
+        (
+            r#"{"reach": {"ports": ["80/tcp", "80/tcp"]}}"#,
+            "port 80/tcp is listed twice",
+        ),
+    ] {
+        assert_eq!(refused("web.adam", spec.as_bytes()).await, error, "{spec}");
+    }
+    assert_eq!(names(&f).await, ["main"]);
+
+    let ran = f.ssh("web.adam", &["corral-new"], web).await;
+    assert_eq!((ran.status, ran.stderr.as_str()), (Some(0), ""), "{ran:?}");
+    assert_eq!(
+        json(&ran.stdout)["reach"],
+        serde_json::json!({ "ports": ["8080/tcp", "9000/udp"] })
+    );
+    assert_eq!(reach_of(&f, "web").await, ["8080/tcp", "9000/udp"]);
+
+    assert_eq!(
+        refused("more.adam", br#"{"reach": {"ports": ["3000/tcp"]}}"#).await,
+        "cannot make sandbox more: you already have 1 sandbox with reach, the most this Corral \
+         allows"
+    );
+    assert_eq!(names(&f).await, ["main", "web"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
