@@ -28,8 +28,8 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
   for SSH.
 - Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `expose`,
   `unexpose`, `restart`, `sleep`, `delete --confirm`).
-- Cloudflare's `cloudflared`, for the connector beside a sandbox that exposes something (below).
-  It is in `/opt/corral/libexec`, off the `PATH` of sessions.
+- Cloudflare's `cloudflared`, for the connector beside every sandbox of a Corral whose public reach
+  is on (below). It is in `/opt/corral/libexec`, off the `PATH` of sessions.
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
   `ps` still has them.
 - tini, which runs as PID 1 and reaps orphaned processes.
@@ -183,8 +183,10 @@ removed.
 
 ## The connector beside a sandbox
 
-A sandbox that exposes something has a connector beside it, outside its size: a start from sleep
-adds it once the sandbox exposes something, and removes it once the sandbox exposes nothing. The
+The connector runs beside every sandbox of a Corral whose public reach is on, outside its size,
+and idles until the sandbox has a tunnel, so a sandbox's first exposure needs no restart. A start
+from sleep adds it once public reach is on, and removes it once public reach is off. A sandbox
+that started before public reach was turned on says **Restart to apply** until its next start. The
 connector is a container of its own from the overlay image, in the sandbox's network namespace.
 It runs `/bin/tini -- /bin/corral connector` as root with `NET_ADMIN` as its one capability, and
 has the sandbox's own token file of that start, `~/.config/corral/sandbox.json`, read-only at

@@ -30,6 +30,7 @@ pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dy
     sandbox_limit_holds_under_concurrent_inserts(users, sandboxes).await;
     reach_allowance_holds_under_concurrent_requests(users, sandboxes).await;
     a_removed_reach_counts_until_the_next_start(users, sandboxes).await;
+    a_start_records_whether_it_ran_a_connector(users, sandboxes).await;
     hostname_templates_per_user_round_trip(users).await;
     exposures_round_trip_and_the_taken_sets_list_them(users, sandboxes).await;
     exposures_are_replaced_whole_and_a_delete_frees_them(users, sandboxes).await;
@@ -308,8 +309,8 @@ async fn sandbox_repo(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
 
     let (token, nothing) = (TokenHash::of(&unique("token")), SandboxId(unique("sbx")));
     for (id, second) in [(&main.id, 7), (&main.id, 8), (&nothing, 8)] {
-        let started = sandboxes.record_start(id, at(second), &token, None).await;
-        started.expect("record a start, of nothing too");
+        let started = sandboxes.record_start(id, at(second), &token, None, false);
+        started.await.expect("record a start, of nothing too");
     }
     let main = Sandbox {
         started_at: Some(at(8)),
@@ -487,15 +488,15 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     let token = |label: &str| TokenHash::of(&unique(label));
     let (first, second, theirs) = (token("first"), token("second"), token("theirs"));
     sandboxes
-        .record_start(&main.id, at(7), &first, None)
+        .record_start(&main.id, at(7), &first, None, false)
         .await
         .unwrap();
     sandboxes
-        .record_start(&eves.id, at(7), &theirs, None)
+        .record_start(&eves.id, at(7), &theirs, None, false)
         .await
         .unwrap();
     sandboxes
-        .record_start(&main.id, at(8), &second, None)
+        .record_start(&main.id, at(8), &second, None, false)
         .await
         .unwrap();
     let holder = async |token: &TokenHash| {
@@ -517,7 +518,7 @@ async fn sandbox_tokens(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     assert_eq!(holder(&theirs).await, Some((eves.id.clone(), Some(at(7)))));
 
     sandboxes
-        .record_start(&dev.id, at(9), &first, None)
+        .record_start(&dev.id, at(9), &first, None, false)
         .await
         .unwrap();
     assert_eq!(holder(&first).await, Some((dev.id.clone(), Some(at(9)))));
@@ -789,7 +790,7 @@ async fn a_removed_reach_counts_until_the_next_start(
         .await
         .unwrap();
     sandboxes
-        .record_start(&a.id, at(2), &token, Some(&web))
+        .record_start(&a.id, at(2), &token, Some(&web), false)
         .await
         .unwrap();
     let applied = async || {
@@ -817,7 +818,7 @@ async fn a_removed_reach_counts_until_the_next_start(
         .unwrap();
 
     sandboxes
-        .record_start(&a.id, at(7), &token, None)
+        .record_start(&a.id, at(7), &token, None, false)
         .await
         .unwrap();
     assert_eq!(applied().await, None);
@@ -825,6 +826,32 @@ async fn a_removed_reach_counts_until_the_next_start(
         .set_reach(&b.id, Some(&web), at(8), Some(1))
         .await
         .expect("the place a start without reach left");
+}
+
+async fn a_start_records_whether_it_ran_a_connector(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    let adam = seed_user(users, "adam").await;
+    let main = new_sandbox(adam.id, "main", 1);
+    sandboxes.insert(&main, 5).await.expect("insert sandbox");
+    let applied = async || {
+        let main = sandboxes.by_name(adam.id, &main.name).await.unwrap();
+        main.map(|main| main.connector_applied)
+    };
+    assert_eq!(applied().await, Some(false), "never started, it ran none");
+
+    let token = TokenHash::of(&unique("token"));
+    for (second, connector) in [(2, true), (3, true), (4, false), (5, true)] {
+        sandboxes
+            .record_start(&main.id, at(second), &token, None, connector)
+            .await
+            .unwrap();
+        assert_eq!(applied().await, Some(connector), "the start at {second}");
+    }
+    let listed = sandboxes.list(adam.id).await.unwrap();
+    let listed: Vec<bool> = listed.iter().map(|main| main.connector_applied).collect();
+    assert_eq!(listed, [true]);
 }
 
 async fn hostname_templates_per_user_round_trip(users: &dyn UserRepo) {
@@ -990,7 +1017,7 @@ async fn exposures_round_trip_and_the_taken_sets_list_them(
     assert!(sandboxes.list_all().await.unwrap().contains(&web));
     let presented = TokenHash::of(&unique("token"));
     sandboxes
-        .record_start(&web.id, at(4), &presented, None)
+        .record_start(&web.id, at(4), &presented, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -1455,6 +1482,7 @@ pub(super) fn new_sandbox(owner: UserId, name: &str, created: i64) -> Sandbox {
         reach: None,
         reach_changed_at: None,
         reach_applied: None,
+        connector_applied: false,
         exposures: Exposures::default(),
     }
 }

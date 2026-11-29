@@ -782,7 +782,7 @@ mod tests {
         ));
     }
 
-    fn exposing() -> SandboxSpec {
+    fn connected() -> SandboxSpec {
         SandboxSpec {
             connector: true,
             ..spec()
@@ -790,10 +790,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sandbox_that_exposes_something_gets_a_connector_beside_it_outside_its_size() {
+    fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it_outside_its_size() {
         let id = SandboxId("sbx-0123456789ab".to_owned());
         let (plain, _) = manifests();
-        let sandbox = serde_json::to_value(build(&id, &exposing(), &cfg())).unwrap();
+        let sandbox = serde_json::to_value(build(&id, &connected(), &cfg())).unwrap();
         let pod = &sandbox["spec"]["podTemplate"]["spec"];
         let plain_pod = &plain["spec"]["podTemplate"]["spec"];
         assert_eq!(pod["containers"][0], plain_pod["containers"][0]);
@@ -832,7 +832,7 @@ mod tests {
             .unwrap(),
             ..cfg()
         };
-        let sandbox = serde_json::to_value(build(&id, &exposing(), &cfg)).unwrap();
+        let sandbox = serde_json::to_value(build(&id, &connected(), &cfg)).unwrap();
         let containers = &sandbox["spec"]["podTemplate"]["spec"]["containers"];
         assert_eq!(
             containers[1]["resources"],
@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn the_connector_reads_back_and_reads_the_sandbox_file_from_the_home_secret() {
         let id = SandboxId("sbx-0123456789ab".to_owned());
-        let sandbox = build(&id, &exposing(), &cfg());
+        let sandbox = build(&id, &connected(), &cfg());
         let recorded = Workload::recorded(&sandbox).unwrap();
         assert_eq!(
             serde_json::to_value(pod_template(&id, &recorded, &cfg())).unwrap(),

@@ -146,7 +146,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
     let created = adam.post("/api/sandboxes", json!({ "name": "main" })).await;
     assert_eq!(
         created.json()["exposures"],
-        json!({ "ports": [], "privateAddress": null })
+        json!({ "ports": [], "privateAddress": null, "needsRestart": false })
     );
     let exposures = "/api/sandboxes/main/exposures";
 
@@ -159,10 +159,11 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "insecure": false,
         "audience": "only-me",
         "pending": false,
+        "removing": false,
     });
     assert_eq!(
         exposed["exposures"],
-        json!({ "ports": [web], "privateAddress": null })
+        json!({ "ports": [web], "privateAddress": null, "needsRestart": false })
     );
     let https = json!({
         "port": port(8443, "tcp"),
@@ -194,6 +195,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "insecure": false,
         "audience": null,
         "pending": false,
+        "removing": false,
     });
     assert_eq!(exposed["exposures"]["ports"][0], db);
     assert_eq!(exposed["exposures"]["privateAddress"], "100.64.0.1");
@@ -206,12 +208,12 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
     let unexposed = ok(&delete(&mut adam, "/api/sandboxes/main/exposures/8080-tcp").await);
     assert_eq!(
         unexposed["exposures"],
-        json!({ "ports": [db], "privateAddress": "100.64.0.1" })
+        json!({ "ports": [db], "privateAddress": "100.64.0.1", "needsRestart": false })
     );
     let unexposed = ok(&delete(&mut adam, "/api/sandboxes/main/exposures/5432-tcp").await);
     assert_eq!(
         unexposed["exposures"],
-        json!({ "ports": [], "privateAddress": null })
+        json!({ "ports": [], "privateAddress": null, "needsRestart": false })
     );
     let again = delete(&mut adam, "/api/sandboxes/main/exposures/5432-tcp").await;
     answered(
@@ -511,10 +513,78 @@ async fn a_sandbox_exposes_and_unexposes_its_own_ports() {
         .await;
     assert_eq!(
         ok(&unexposed)["exposures"],
-        json!({ "ports": [], "privateAddress": null })
+        json!({ "ports": [], "privateAddress": null, "needsRestart": false })
     );
     assert_eq!(
         adam.get("/api/sandboxes/main").await.json()["exposures"],
-        json!({ "ports": [], "privateAddress": null })
+        json!({ "ports": [], "privateAddress": null, "needsRestart": false })
     );
+}
+
+#[tokio::test]
+async fn a_sandbox_started_before_public_reach_was_on_says_a_restart_applies_it() {
+    let corral = Corral::over(World::tunnelled());
+    let mut root = corral.signed_in("root", Role::Admin).await;
+    let mut adam = corral.member("adam").await;
+    for name in ["main", "dev"] {
+        let created = adam.post("/api/sandboxes", json!({ "name": name })).await;
+        assert_eq!(created.json()["exposures"]["needsRestart"], false, "{name}");
+    }
+    let on = json!({ "enabled": true });
+    let offered = put(&mut root, "/api/admin/settings/public", on).await;
+    assert_eq!(offered.status, StatusCode::NO_CONTENT, "{}", offered.text());
+    let needs_restart = async |adam: &mut Browser, name: &str| {
+        let sandbox = adam.get(&format!("/api/sandboxes/{name}")).await.json();
+        sandbox["exposures"]["needsRestart"].clone()
+    };
+    assert_eq!(needs_restart(&mut adam, "main").await, true);
+    assert_eq!(needs_restart(&mut adam, "dev").await, true);
+    let exposed = ok(&put(&mut adam, "/api/sandboxes/main/exposures", hostname(8080)).await);
+    assert_eq!(exposed["exposures"]["needsRestart"], true);
+
+    let restarted = adam.call("POST", "/api/sandboxes/dev/restart", None).await;
+    assert_eq!(restarted.status, StatusCode::NO_CONTENT);
+    assert_eq!(needs_restart(&mut adam, "dev").await, false);
+    let slept = adam.call("POST", "/api/sandboxes/main/sleep", None).await;
+    assert_eq!(slept.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        needs_restart(&mut adam, "main").await,
+        false,
+        "asleep, its wake applies it"
+    );
+    let woken = adam.call("POST", "/api/sandboxes/main/wake", None).await;
+    assert_eq!(woken.json(), json!({ "ready": true }));
+    assert_eq!(needs_restart(&mut adam, "main").await, false);
+
+    let created = adam
+        .post("/api/sandboxes", json!({ "name": "later" }))
+        .await;
+    assert_eq!(created.json()["exposures"]["needsRestart"], false);
+}
+
+#[tokio::test]
+async fn a_port_being_removed_says_so_apart_from_one_being_set_up() {
+    let (corral, _) = Corral::exposing().await;
+    let mut adam = corral.member("adam").await;
+    for name in ["main", "dev"] {
+        adam.post("/api/sandboxes", json!({ "name": name })).await;
+    }
+    let first = |sandbox: &Value| {
+        let exposed = &sandbox["exposures"]["ports"][0];
+        (exposed["pending"].clone(), exposed["removing"].clone())
+    };
+    let exposed = ok(&put(&mut adam, "/api/sandboxes/main/exposures", hostname(8080)).await);
+    assert_eq!(first(&exposed), (json!(false), json!(false)));
+
+    corral.world.tunnels.fail_next_unpublish();
+    let failed = delete(&mut adam, "/api/sandboxes/main/exposures/8080-tcp").await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let main = adam.get("/api/sandboxes/main").await.json();
+    assert_eq!(first(&main), (json!(true), json!(true)));
+
+    corral.world.tunnels.fail_next_call();
+    let failed = put(&mut adam, "/api/sandboxes/dev/exposures", hostname(3000)).await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let dev = adam.get("/api/sandboxes/dev").await.json();
+    assert_eq!(first(&dev), (json!(true), json!(false)));
 }

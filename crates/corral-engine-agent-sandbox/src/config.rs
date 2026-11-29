@@ -20,8 +20,8 @@ pub struct AgentSandboxConfig {
     pub image_pull_secrets: Vec<String>,
     #[serde(default)]
     pub reach: ReachConfig,
-    /// What the connector beside a sandbox that exposes something requests and may use, apart
-    /// from the sandbox's own size.
+    /// What the connector beside a sandbox requests and may use, apart from the sandbox's own
+    /// size.
     #[serde(default = "connector_resources")]
     pub connector_resources: ResourceRequirements,
 }

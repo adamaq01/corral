@@ -44,7 +44,8 @@ const exposures: Exposures = {
 			origin: null,
 			insecure: false,
 			audience: null,
-			pending: false
+			pending: false,
+			removing: false
 		},
 		{
 			port: { number: 8080, protocol: 'tcp' },
@@ -53,7 +54,8 @@ const exposures: Exposures = {
 			origin: 'http',
 			insecure: false,
 			audience: 'only-me',
-			pending: false
+			pending: false,
+			removing: false
 		},
 		{
 			port: { number: 8443, protocol: 'tcp' },
@@ -62,10 +64,12 @@ const exposures: Exposures = {
 			origin: 'https',
 			insecure: true,
 			audience: 'anyone',
-			pending: true
+			pending: true,
+			removing: false
 		}
 	],
-	privateAddress: '100.64.0.1'
+	privateAddress: '100.64.0.1',
+	needsRestart: false
 };
 
 const reached: Reach = {
@@ -103,7 +107,7 @@ function sandbox(
 		deleteAt: null,
 		repository: null,
 		reach: null,
-		exposures: { ports: [], privateAddress: null },
+		exposures: { ports: [], privateAddress: null, needsRestart: false },
 		...status,
 		...extra
 	};

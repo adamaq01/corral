@@ -215,6 +215,7 @@ impl SandboxDto {
             status,
             stale_setup,
             reach,
+            needs_connector,
         } = view;
         Self {
             ssh: SandboxSsh {
@@ -234,7 +235,7 @@ impl SandboxDto {
             delete_at: sandbox.delete_at,
             repository: sandbox.repository,
             reach: reach.map(ReachDto::from),
-            exposures: ExposuresDto::from(&sandbox.exposures),
+            exposures: ExposuresDto::new(&sandbox.exposures, needs_connector),
         }
     }
 }
@@ -247,13 +248,16 @@ pub(crate) struct ExposuresDto {
     ports: Vec<ExposedPort>,
     /// Where the private network reaches it, through WARP.
     private_address: Option<String>,
+    /// Runs without the connector that public reach gives every sandbox, which a restart adds.
+    needs_restart: bool,
 }
 
-impl From<&Exposures> for ExposuresDto {
-    fn from(exposures: &Exposures) -> Self {
+impl ExposuresDto {
+    fn new(exposures: &Exposures, needs_restart: bool) -> Self {
         Self {
             ports: exposures.ports.iter().map(ExposedPort::from).collect(),
             private_address: exposures.private_address.map(|address| address.to_string()),
+            needs_restart,
         }
     }
 }
@@ -267,8 +271,10 @@ pub(crate) struct ExposedPort {
     /// An HTTPS origin whose certificate goes unchecked.
     insecure: bool,
     audience: Option<AudienceDto>,
-    /// Not set up on the tunnel yet.
+    /// Not set up on the tunnel yet, or not yet taken off it.
     pending: bool,
+    /// Being taken off the tunnel.
+    removing: bool,
 }
 
 impl From<&Exposure> for ExposedPort {
@@ -295,6 +301,7 @@ impl From<&Exposure> for ExposedPort {
                     Audience::Anyone => AudienceDto::Anyone,
                 }),
                 pending: *pending || *removing,
+                removing: *removing,
             },
             Exposure::Private {
                 port,
@@ -308,6 +315,7 @@ impl From<&Exposure> for ExposedPort {
                 insecure: false,
                 audience: None,
                 pending: *pending || *removing,
+                removing: *removing,
             },
         }
     }

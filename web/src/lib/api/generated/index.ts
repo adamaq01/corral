@@ -147,9 +147,13 @@ export type ExposedPort = { port: Port, kind: ExposureKind, hostname: string | n
  */
 insecure: boolean, audience: Audience | null,
 /**
- * Not set up on the tunnel yet.
+ * Not set up on the tunnel yet, or not yet taken off it.
  */
-pending: boolean, };
+pending: boolean,
+/**
+ * Being taken off the tunnel.
+ */
+removing: boolean, };
 
 /**
  * At a public hostname, or at the sandbox's private address.
@@ -163,7 +167,11 @@ export type Exposures = { ports: Array<ExposedPort>,
 /**
  * Where the private network reaches it, through WARP.
  */
-privateAddress: string | null, };
+privateAddress: string | null,
+/**
+ * Runs without the connector that public reach gives every sandbox, which a restart adds.
+ */
+needsRestart: boolean, };
 
 /**
  * The most bytes a setup file may hold.

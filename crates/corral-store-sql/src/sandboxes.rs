@@ -20,10 +20,10 @@ macro_rules! select {
         concat!(
             "select s.id, s.owner, s.name, s.image, s.size, s.created_at, s.started_at, \
              s.setup_changed_at, s.delete_at, s.repository_url, s.repository_branch, \
-             s.reach_ports, s.reach_changed_at, s.reach_applied, s.tunnel_id, \
-             s.tunnel_token_secret, s.tunnel_phase, s.private_address, s.ingress_version, \
-             s.ingress_pending, e.port, e.protocol, e.kind, e.origin, e.insecure, e.audience, \
-             e.hostname, e.pending, e.removing \
+             s.reach_ports, s.reach_changed_at, s.reach_applied, s.connector_applied, \
+             s.tunnel_id, s.tunnel_token_secret, s.tunnel_phase, s.private_address, \
+             s.ingress_version, s.ingress_pending, e.port, e.protocol, e.kind, e.origin, \
+             e.insecure, e.audience, e.hostname, e.pending, e.removing \
              from sandboxes s left join exposures e on e.sandbox_id = s.id ",
             $filter,
             " order by s.created_at, s.id, e.port, e.protocol"
@@ -57,6 +57,7 @@ struct SandboxRow {
     reach_ports: Option<String>,
     reach_changed_at: Option<DateTime<Utc>>,
     reach_applied: Option<String>,
+    connector_applied: bool,
     tunnel_id: Option<String>,
     tunnel_token_secret: Option<Uuid>,
     tunnel_phase: Option<String>,
@@ -107,6 +108,7 @@ impl TryFrom<SandboxRow> for Sandbox {
             reach: row.reach_ports.as_deref().map(stored_reach).transpose()?,
             reach_changed_at: row.reach_changed_at,
             reach_applied: row.reach_applied.as_deref().map(stored_reach).transpose()?,
+            connector_applied: row.connector_applied,
             exposures: Exposures {
                 tunnel: stored_tunnel(
                     row.tunnel_id,
@@ -573,16 +575,18 @@ impl SandboxRepo for Store {
         at: DateTime<Utc>,
         token: &TokenHash,
         reach: Option<&ReachRequest>,
+        connector: bool,
     ) -> Result<()> {
         on_pool!(self.pool, |pool| {
             sqlx::query(
-                "update sandboxes set started_at = $2, token_hash = $3, reach_applied = $4 \
-                 where id = $1",
+                "update sandboxes set started_at = $2, token_hash = $3, reach_applied = $4, \
+                 connector_applied = $5 where id = $1",
             )
             .bind(&id.0)
             .bind(at)
             .bind(token.as_str())
             .bind(reach.map(reach_ports))
+            .bind(connector)
             .execute(pool)
             .await
             .map(drop)

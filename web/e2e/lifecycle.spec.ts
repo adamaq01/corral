@@ -323,10 +323,12 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 						origin: 'http',
 						insecure: false,
 						audience: 'anyone',
-						pending: false
+						pending: false,
+						removing: false
 					}
 				],
-				privateAddress: null
+				privateAddress: null,
+				needsRestart: false
 			});
 		});
 
@@ -345,7 +347,7 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 			await expect(page.getByText('Unexposed 8080/tcp', { exact: true })).toBeVisible();
 			await expect(part.getByRole('listitem')).toHaveCount(0);
 			await expect(part).toContainText('Nothing is exposed outside the home network.');
-			expect(await exposures()).toEqual({ ports: [], privateAddress: null });
+			expect(await exposures()).toEqual({ ports: [], privateAddress: null, needsRestart: false });
 		});
 	} finally {
 		await page.request.delete('/api/me');

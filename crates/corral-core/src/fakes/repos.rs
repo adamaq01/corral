@@ -277,10 +277,12 @@ impl SandboxRepo for MemorySandboxRepo {
         at: DateTime<Utc>,
         token: &TokenHash,
         reach: Option<&ReachRequest>,
+        connector: bool,
     ) -> Result<()> {
         if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
             sandbox.started_at = Some(at);
             sandbox.reach_applied = reach.cloned();
+            sandbox.connector_applied = connector;
             lock(&self.tokens).insert(id.clone(), token.clone());
         }
         Ok(())

@@ -1312,20 +1312,20 @@ async fn eventually(container: &str, command: &str, expected: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sandbox_with_exposures_gets_a_connector_beside_it() {
+async fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it() {
     let Some(lab) = Lab::open("connector") else {
         return;
     };
     let engine = lab.engine(10).await;
-    let exposing = SandboxSpec {
+    let connected = SandboxSpec {
         connector: true,
         ..spec("main")
     };
-    let id = lab.create_from(&engine, &exposing).await;
+    let id = lab.create_from(&engine, &connected).await;
     let name = container_name(&id);
     let connector = format!("{name}-connector");
     let started = engine
-        .start(&id, Some(&exposing), connector_boot(), WAKE)
+        .start(&id, Some(&connected), connector_boot(), WAKE)
         .await
         .unwrap();
     assert!(started.booted && started.readiness == Readiness::Ready);
@@ -1395,7 +1395,7 @@ async fn a_sandbox_with_exposures_gets_a_connector_beside_it() {
     assert!(start_from(&engine, &id, &spec("main")).await.unwrap());
     assert!(
         !exists("container", &connector),
-        "the next start from stopped without exposures removes it"
+        "the next start from stopped without one removes it"
     );
     assert_eq!(lab.ssh(&id, "cat ~/kept").await, "kept");
 }
@@ -1411,11 +1411,11 @@ async fn the_connector_sleeps_and_wakes_with_its_sandbox_and_goes_with_it() {
         return;
     };
     let engine = lab.engine(10).await;
-    let exposing = SandboxSpec {
+    let connected = SandboxSpec {
         connector: true,
         ..spec("main")
     };
-    let id = lab.create_from(&engine, &exposing).await;
+    let id = lab.create_from(&engine, &connected).await;
     let name = container_name(&id);
     let connector = format!("{name}-connector");
     let beside = || {
@@ -1427,7 +1427,7 @@ async fn the_connector_sleeps_and_wakes_with_its_sandbox_and_goes_with_it() {
         );
     };
     let started = engine
-        .start(&id, Some(&exposing), connector_boot(), WAKE)
+        .start(&id, Some(&connected), connector_boot(), WAKE)
         .await
         .unwrap();
     assert!(started.booted && started.readiness == Readiness::Ready);
@@ -1443,7 +1443,7 @@ async fn the_connector_sleeps_and_wakes_with_its_sandbox_and_goes_with_it() {
     );
 
     let woken = engine
-        .start(&id, Some(&exposing), connector_boot(), WAKE)
+        .start(&id, Some(&connected), connector_boot(), WAKE)
         .await
         .unwrap();
     assert!(woken.booted && woken.readiness == Readiness::Ready);

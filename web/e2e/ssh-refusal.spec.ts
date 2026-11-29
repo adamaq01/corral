@@ -85,7 +85,7 @@ test('a refused key fails at once, with no password prompt, under either config 
 		deleteAt: null,
 		repository: null,
 		reach: null,
-		exposures: { ports: [], privateAddress: null },
+		exposures: { ports: [], privateAddress: null, needsRestart: false },
 		state: 'running'
 	};
 	const catalog: Catalog = {

@@ -67,15 +67,16 @@ pub trait SandboxRepo: Send + Sync {
     async fn default_id(&self, owner: UserId) -> Result<Option<SandboxId>>;
     /// Does nothing unless `id` is one of the owner's sandboxes.
     async fn set_default(&self, owner: UserId, id: &SandboxId) -> Result<()>;
-    /// Sets the sandbox's `started_at`, its `reach_applied` to the reach that start applied, and
-    /// the token of that start in place of any earlier one. Does nothing unless the sandbox
-    /// exists.
+    /// Sets the sandbox's `started_at`, its `reach_applied` to the reach that start applied, its
+    /// `connector_applied` to whether that start ran a connector, and the token of that start in
+    /// place of any earlier one. Does nothing unless the sandbox exists.
     async fn record_start(
         &self,
         id: &SandboxId,
         at: DateTime<Utc>,
         token: &TokenHash,
         reach: Option<&ReachRequest>,
+        connector: bool,
     ) -> Result<()>;
     /// Sets `setup_changed_at` of each of the sandboxes that exists.
     async fn record_setup_change(&self, which: Changed<'_>, at: DateTime<Utc>) -> Result<()>;

@@ -824,7 +824,7 @@ async fn inspection(cluster: Arc<Cluster>, id: SandboxId) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sandbox_that_exposes_something_gets_a_connector_beside_it() {
+async fn a_sandbox_whose_spec_has_a_connector_gets_one_beside_it() {
     let _namespace = NAMESPACE.lock().await;
     let Some(cluster) = Cluster::connect(1).await else {
         return;
@@ -843,7 +843,7 @@ async fn a_sandbox_that_exposes_something_gets_a_connector_beside_it() {
 }
 
 async fn connector(cluster: Arc<Cluster>, id: SandboxId) {
-    let exposing = SandboxSpec {
+    let connected = SandboxSpec {
         connector: true,
         ..spec("exposing")
     };
@@ -861,7 +861,7 @@ async fn connector(cluster: Arc<Cluster>, id: SandboxId) {
     );
     let started = cluster
         .engine
-        .start(&id, Some(&exposing), first, READY_WITHIN)
+        .start(&id, Some(&connected), first, READY_WITHIN)
         .await
         .unwrap();
     assert!(matches!(started.readiness, Readiness::Ready) && started.booted);
@@ -913,7 +913,7 @@ async fn connector(cluster: Arc<Cluster>, id: SandboxId) {
     assert_eq!(
         names,
         ["sandbox"],
-        "the next start from stopped without exposures has no connector"
+        "the next start from stopped without one has no connector"
     );
 }
 

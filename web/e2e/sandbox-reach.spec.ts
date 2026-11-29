@@ -30,6 +30,7 @@ function atHostname(port: Port, hostname: string, extra: Partial<ExposedPort> = 
 		insecure: false,
 		audience: 'only-me',
 		pending: false,
+		removing: false,
 		...extra
 	};
 }
@@ -43,6 +44,7 @@ function atPrivate(port: Port, extra: Partial<ExposedPort> = {}): ExposedPort {
 		insecure: false,
 		audience: null,
 		pending: false,
+		removing: false,
 		...extra
 	};
 }
@@ -52,7 +54,7 @@ function exposing(
 	ports: ExposedPort[],
 	privateAddress: string | null = null
 ): Sandbox {
-	return { ...main(status, null), exposures: { ports, privateAddress } };
+	return { ...main(status, null), exposures: { ports, privateAddress, needsRestart: false } };
 }
 
 function reach(extra: Partial<Reach> = {}): Reach {
@@ -78,7 +80,7 @@ function main(status: SandboxStatus, reached: Reach | null, staleSetup = false):
 		deleteAt: null,
 		repository: null,
 		reach: reached,
-		exposures: { ports: [], privateAddress: null },
+		exposures: { ports: [], privateAddress: null, needsRestart: false },
 		...status
 	};
 }
@@ -538,6 +540,47 @@ test('a hostname being set up says so, and asleep the sandbox does not answer at
 	await show(exposing({ state: 'sleeping' }, [atHostname(tcp(8080), 'bob.corral.example')]));
 	await expect(publicPart(card)).toContainText('Asleep, it does not answer at these names.');
 	await expect(row).not.toContainText('Being set up');
+});
+
+test('a port being removed says so, apart from one being set up', async ({ page }) => {
+	const { card } = await open(
+		page,
+		exposing({ state: 'running' }, [
+			atHostname(tcp(8080), 'bob.corral.example', { pending: true, removing: true }),
+			atHostname(tcp(3000), 'k3x9-bob.corral.example', { pending: true })
+		]),
+		{ public: publicOffer }
+	);
+	const rows = publicPart(card).getByRole('listitem');
+	await expect(rows.nth(0)).toContainText('Being removed');
+	await expect(rows.nth(0)).not.toContainText('Being set up');
+	await expect(rows.nth(1)).toContainText('Being set up');
+	await expect(rows.nth(1)).not.toContainText('Being removed');
+});
+
+test('a sandbox started before public reach was turned on says a restart applies it', async ({
+	page
+}) => {
+	const web = [atHostname(tcp(8080), 'bob.corral.example')];
+	const started = exposing({ state: 'running' }, web);
+	const before = { ...started, exposures: { ...started.exposures, needsRestart: true } };
+	const { card, show } = await open(page, before, { public: publicOffer });
+	const part = publicPart(card);
+	await expect(part).toContainText('Restart to apply');
+	await expect(part).toContainText(
+		'This sandbox started before public reach was turned on. Restart it, and what you expose answers.'
+	);
+	await expect(staleAlert(page)).toContainText('Public reach changed after this sandbox started.');
+	await expect(page.getByRole('button', { name: 'Restart' })).toBeVisible();
+
+	await show({ ...before, staleSetup: true });
+	await expect(staleAlert(page)).toContainText(
+		'Your setup and public reach changed after this sandbox started.'
+	);
+
+	await show(started);
+	await expect(part).not.toContainText('Restart to apply');
+	await expect(staleAlert(page)).toHaveCount(0);
 });
 
 test('unexposing asks first, without a typed name, and the port goes', async ({ page }) => {

@@ -174,9 +174,9 @@ pub(crate) fn body(
     })
 }
 
-/// The connector beside a sandbox that exposes something, outside the sandbox's size: the
-/// overlay image's `corral connector` as root, with `NET_ADMIN` its one capability, in the network
-/// namespace of the sandbox's container `sandbox`. Docker records the namespace it joins by the
+/// The connector beside a sandbox, outside the sandbox's size: the overlay image's
+/// `corral connector` as root, with `NET_ADMIN` its one capability, in the network namespace of
+/// the sandbox's container `sandbox`. Docker records the namespace it joins by the
 /// container's ID, which this names too, so that a remade sandbox remakes its connector.
 pub(crate) fn connector_body(
     sandbox: &ContainerInspectResponse,

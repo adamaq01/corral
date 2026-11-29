@@ -31,8 +31,8 @@ impl Default for DockerConfig {
     }
 }
 
-/// What the connector beside a sandbox that exposes something requests and may use, apart from
-/// the sandbox's own size, in Kubernetes quantities such as `50m` and `64Mi`.
+/// What the connector beside a sandbox requests and may use, apart from the sandbox's own size,
+/// in Kubernetes quantities such as `50m` and `64Mi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectorResources {

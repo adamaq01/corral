@@ -70,6 +70,15 @@
 		<p id="reach-public" class="font-medium">Public</p>
 		<p class="text-muted-foreground">{summary}</p>
 	</div>
+	{#if exposures.needsRestart}
+		<div class="grid gap-1 text-sm">
+			<p class="font-medium">Restart to apply</p>
+			<p class="text-muted-foreground">
+				This sandbox started before public reach was turned on. Restart it, and what you expose
+				answers.
+			</p>
+		</div>
+	{/if}
 	{#if ports.length > 0}
 		<ul class="grid gap-2" aria-labelledby="reach-public">
 			{#each ports as exposed (portLabel(exposed.port))}
@@ -95,7 +104,9 @@
 						<Badge variant="secondary">
 							{exposed.audience ? AUDIENCES[exposed.audience] : 'Through WARP'}
 						</Badge>
-						{#if exposed.pending}
+						{#if exposed.removing}
+							<span class="text-xs text-muted-foreground">Being removed</span>
+						{:else if exposed.pending}
 							<span class="text-xs text-muted-foreground">Being set up</span>
 						{/if}
 					</div>

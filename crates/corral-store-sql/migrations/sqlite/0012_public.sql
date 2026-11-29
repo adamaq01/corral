@@ -25,6 +25,8 @@ alter table sandboxes add column ingress_version integer not null default 0;
 
 alter table sandboxes add column ingress_pending integer not null default 0;
 
+alter table sandboxes add column connector_applied integer not null default 0;
+
 create unique index sandboxes_private_address on sandboxes (private_address);
 
 alter table users add column hostname_templates text;

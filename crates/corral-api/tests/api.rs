@@ -700,7 +700,7 @@ async fn create_then_list_shows_the_ssh_username() {
         "deleteAt": null,
         "repository": null,
         "reach": null,
-        "exposures": { "ports": [], "privateAddress": null },
+        "exposures": { "ports": [], "privateAddress": null, "needsRestart": false },
     });
     assert_eq!(created, expected);
     assert_eq!(adam.get("/api/sandboxes").await.json(), json!([expected]));
