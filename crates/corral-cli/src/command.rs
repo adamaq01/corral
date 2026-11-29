@@ -5,7 +5,8 @@ corral acts on the Corral sandbox it runs in.
 
 Usage:
   corral status                   Show this sandbox and its state
-  corral restart                  Restart this sandbox, which ends this session
+  corral reach                    Show this sandbox's address on the home network and its ports
+  corral restart                 Restart this sandbox, which ends this session
   corral sleep                    Put this sandbox to sleep, which ends this session; connecting
                                   again wakes it
   corral delete --confirm <name>  Put this sandbox to sleep now and delete it with its home
@@ -15,6 +16,7 @@ Usage:
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Status,
+    Reach,
     Restart,
     Sleep,
     /// With the name typed to confirm, if any.
@@ -30,6 +32,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["status"] => Ok(Command::Status),
+        ["reach"] => Ok(Command::Reach),
         ["restart"] => Ok(Command::Restart),
         ["sleep" | "stop"] => Ok(Command::Sleep),
         ["first-start", "dotfiles"] => Ok(Command::FirstStart(Part::Dotfiles)),
@@ -58,6 +61,7 @@ mod tests {
     #[test]
     fn each_command_and_its_arguments() {
         assert_eq!(parsed("status"), Ok(Command::Status));
+        assert_eq!(parsed("reach"), Ok(Command::Reach));
         assert_eq!(parsed("restart"), Ok(Command::Restart));
         assert_eq!(parsed("sleep"), Ok(Command::Sleep));
         assert_eq!(parsed("stop"), Ok(Command::Sleep));
@@ -89,6 +93,7 @@ mod tests {
             "delete main",
             "delete --confirm",
             "status -v",
+            "reach now",
             "first-start",
             "first-start home",
         ] {

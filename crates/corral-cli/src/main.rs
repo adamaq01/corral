@@ -105,6 +105,11 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
                 file.web.trim_end_matches('/')
             ))
         }
+        Command::Reach => {
+            let reply = expect(corral.get("/api/sandbox")?, 200)?;
+            Ok(reach(&reply)
+                .map_or_else(|| "No reach".to_owned(), |reach| labelled("Reach", &reach)))
+        }
         Command::Help | Command::FirstStart(_) | Command::AgentsApply => Ok(USAGE.to_owned()),
     }
 }
@@ -126,29 +131,70 @@ fn expect(reply: client::Reply, status: u16) -> Result<Value, String> {
     }
 }
 
+fn labelled(label: &str, value: &str) -> String {
+    format!("{label:<10}  {value}")
+}
+
 fn status(sandbox: &Value, repository: Option<&Repository>) -> String {
     let field = |value: &Value| value.as_str().unwrap_or("?").to_owned();
-    let line = |label: &str, value: String| format!("{label:<10}  {value}");
     let mut lines = vec![
-        line("Sandbox", field(&sandbox["ssh"]["username"])),
-        line("State", field(&sandbox["state"])),
+        labelled("Sandbox", &field(&sandbox["ssh"]["username"])),
+        labelled("State", &field(&sandbox["state"])),
     ];
     if let Some(repository) = repository {
         let branch = match &repository.branch {
             Some(branch) => format!(", branch {branch}"),
             None => String::new(),
         };
-        lines.push(line("Repository", format!("{}{branch}", repository.url)));
+        lines.push(labelled(
+            "Repository",
+            &format!("{}{branch}", repository.url),
+        ));
     }
-    lines.push(line("Image", field(&sandbox["image"])));
-    lines.push(line("Size", field(&sandbox["size"])));
+    lines.push(labelled("Image", &field(&sandbox["image"])));
+    lines.push(labelled("Size", &field(&sandbox["size"])));
+    if let Some(reach) = reach(sandbox) {
+        lines.push(labelled("Reach", &reach));
+    }
     if let Some(at) = sandbox["deleteAt"].as_str() {
-        lines.push(line(
+        lines.push(labelled(
             "Deletes",
-            format!("at {at}, unless cancelled in the web UI"),
+            &format!("at {at}, unless cancelled in the web UI"),
         ));
     }
     lines.join("\n")
+}
+
+/// The address and ports the home network reaches the sandbox on, if it has reach. Before any
+/// start applied it, the ports are the ones asked for.
+fn reach(sandbox: &Value) -> Option<String> {
+    let reach = &sandbox["reach"];
+    if reach.is_null() {
+        return None;
+    }
+    let listed = |ports: &Value| -> Vec<String> {
+        let ports = ports.as_array().into_iter().flatten();
+        ports
+            .map(|port| {
+                format!(
+                    "{}/{}",
+                    port["number"],
+                    port["protocol"].as_str().unwrap_or("?")
+                )
+            })
+            .collect()
+    };
+    let mut ports = listed(&reach["ports"]);
+    if ports.is_empty() {
+        ports = listed(&reach["requested"]);
+    }
+    let address = reach["address"].as_str().unwrap_or("address pending");
+    let restart = if reach["stale"].as_bool() == Some(true) {
+        ". Restart to apply your changes: corral restart"
+    } else {
+        ""
+    };
+    Some(format!("{address}, ports {}{restart}", ports.join(", ")))
 }
 
 #[cfg(test)]
@@ -289,6 +335,99 @@ mod tests {
                 )
             );
         }
+    }
+
+    fn reach(requested: &[&str], ports: &[&str], address: Option<&str>, stale: bool) -> Value {
+        let listed = |ports: &[&str]| -> Vec<Value> {
+            ports
+                .iter()
+                .map(|port| {
+                    let (number, protocol) = port.split_once('/').unwrap();
+                    json!({"number": number.parse::<u16>().unwrap(), "protocol": protocol})
+                })
+                .collect()
+        };
+        json!({
+            "requested": (!requested.is_empty()).then(|| listed(requested)),
+            "ports": listed(ports),
+            "address": address,
+            "pending": !requested.is_empty() && address.is_none(),
+            "stale": stale,
+        })
+    }
+
+    fn reaching(reach: &Value) -> Value {
+        json!({
+            "ssh": {"username": "main.adam"},
+            "state": "running",
+            "image": "ubuntu",
+            "size": "small",
+            "deleteAt": "2026-11-23T12:10:00Z",
+            "reach": reach,
+        })
+    }
+
+    #[test]
+    fn status_shows_the_reach_after_the_size() {
+        let both = ["8080/tcp", "9000/udp"];
+        let restart = ". Restart to apply your changes: corral restart";
+        for (reach, line) in [
+            (
+                reach(&both, &both, Some("192.168.2.241"), false),
+                "Reach       192.168.2.241, ports 8080/tcp, 9000/udp\n".to_owned(),
+            ),
+            (
+                reach(&["8080/tcp"], &["8080/tcp"], None, false),
+                "Reach       address pending, ports 8080/tcp\n".to_owned(),
+            ),
+            (
+                reach(&["8080/tcp"], &[], None, true),
+                format!("Reach       address pending, ports 8080/tcp{restart}\n"),
+            ),
+            (
+                reach(&[], &["8080/tcp"], Some("192.168.2.241"), true),
+                format!("Reach       192.168.2.241, ports 8080/tcp{restart}\n"),
+            ),
+            (Value::Null, String::new()),
+        ] {
+            let (outcome, _) = ran(&Command::Status, &Fake::answering(200, reaching(&reach)));
+            assert_eq!(
+                outcome.unwrap(),
+                format!(
+                    "Sandbox     main.adam\nState       running\nImage       ubuntu\n\
+                     Size        small\n{line}Deletes     at 2026-11-23T12:10:00Z, unless \
+                     cancelled in the web UI"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn reach_prints_the_address_and_ports_or_no_reach() {
+        let both = ["8080/tcp", "9000/udp"];
+        for (reach, said) in [
+            (
+                reach(&both, &both, Some("192.168.2.241"), false),
+                "Reach       192.168.2.241, ports 8080/tcp, 9000/udp",
+            ),
+            (
+                reach(&["8080/tcp"], &["8080/tcp"], None, false),
+                "Reach       address pending, ports 8080/tcp",
+            ),
+            (Value::Null, "No reach"),
+        ] {
+            let (outcome, calls) = ran(&Command::Reach, &Fake::answering(200, reaching(&reach)));
+            assert_eq!(outcome.unwrap(), said);
+            assert_eq!(calls, ["GET /api/sandbox"]);
+        }
+        let (outcome, _) = ran(
+            &Command::Reach,
+            &Fake::answering(401, json!({"error": "not the token of a running sandbox"})),
+        );
+        assert_eq!(
+            outcome,
+            Err("not the token of a running sandbox".to_owned())
+        );
     }
 
     #[test]

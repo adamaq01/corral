@@ -193,7 +193,9 @@ it. [docs/images.md](../../docs/images.md) has what each start does.
 
 The `corral` command acts on the sandbox it runs in:
 
-- `corral status` shows the sandbox and its state.
+- `corral status` shows the sandbox, its state and its reach.
+- `corral reach` shows the sandbox's address on the home network and its ports, or `No reach`.
+  An interactive login prints the same line when the sandbox has reach.
 - `corral restart` restarts it, and `corral sleep` puts it to sleep. Corral accepts the request
   and does it next, so the session that asked ends as the sandbox restarts or goes to sleep.
 - `corral delete --confirm <sandbox>` puts the sandbox to sleep at once and deletes it, with its

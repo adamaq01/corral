@@ -17,14 +17,16 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
 - Passwordless sudo: the overlay's sudo (built without PAM), and a rule in
   `/etc/sudoers.d/corral-sandbox` for an image's own sudo.
 - `corral-shell`, the sandbox user's login shell: the image's bash, or the overlay's when the image
-  has none, as a login shell. It prints the motd before an interactive login.
+  has none, as a login shell. It prints the motd before an interactive login, then the sandbox's
+  address on the home network and its ports when it has reach, as `corral reach` says them. It
+  waits at most 2 seconds for Corral's answer, and prints nothing of the reach without one.
 - OpenSSH's `sshd` and `sftp-server`, which `corral-sshd` runs for each SSH connection the
   gate opens: `sshd -i` as the sandbox user, over the exec's standard input and output, with the
   gate's key for that connection alone allowed and a host key the overlay ships, which the gate
   does not check since it reached the sandbox through the engine. Nothing in a sandbox listens
   for SSH.
-- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `restart`, `sleep`,
-  `delete --confirm`).
+- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `restart`,
+  `sleep`, `delete --confirm`).
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
   `ps` still has them.
 - tini, which runs as PID 1 and reaps orphaned processes.
