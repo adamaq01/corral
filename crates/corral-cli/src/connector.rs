@@ -315,6 +315,10 @@ mod tests {
         fn post(&self, path: &str, _: &Value) -> Result<Reply, String> {
             panic!("the connector never posts, here to {path}");
         }
+
+        fn delete(&self, path: &str) -> Result<Reply, String> {
+            panic!("the connector never deletes, here {path}");
+        }
     }
 
     /// Records its pid, its `TUNNEL_TOKEN` and its arguments in `cloudflared.runs` beside the link

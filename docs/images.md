@@ -18,15 +18,16 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
   `/etc/sudoers.d/corral-sandbox` for an image's own sudo.
 - `corral-shell`, the sandbox user's login shell: the image's bash, or the overlay's when the image
   has none, as a login shell. It prints the motd before an interactive login, then the sandbox's
-  address on the home network and its ports when it has reach, as `corral reach` says them. It
-  waits at most 2 seconds for Corral's answer, and prints nothing of the reach without one.
+  address on the home network and its ports when it has reach, and each port it exposes with its
+  public hostname or private address, as `corral reach` says them. It waits at most 2 seconds
+  for Corral's answer, and prints nothing of either without one.
 - OpenSSH's `sshd` and `sftp-server`, which `corral-sshd` runs for each SSH connection the
   gate opens: `sshd -i` as the sandbox user, over the exec's standard input and output, with the
   gate's key for that connection alone allowed and a host key the overlay ships, which the gate
   does not check since it reached the sandbox through the engine. Nothing in a sandbox listens
   for SSH.
-- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `restart`,
-  `sleep`, `delete --confirm`).
+- Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `expose`,
+  `unexpose`, `restart`, `sleep`, `delete --confirm`).
 - Cloudflare's `cloudflared`, for the connector beside a sandbox that exposes something (below).
   It is in `/opt/corral/libexec`, off the `PATH` of sessions.
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or

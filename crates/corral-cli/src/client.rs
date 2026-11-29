@@ -11,6 +11,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub trait Corral {
     fn get(&self, path: &str) -> Result<Reply, String>;
     fn post(&self, path: &str, body: &Value) -> Result<Reply, String>;
+    fn delete(&self, path: &str) -> Result<Reply, String>;
 }
 
 /// An answer from Corral: its status and its JSON body, if any.
@@ -82,6 +83,14 @@ impl Corral for Client {
             .header("Authorization", format!("Bearer {}", self.token))
             .content_type("application/json");
         self.reply(request.send(body.to_string()))
+    }
+
+    fn delete(&self, path: &str) -> Result<Reply, String> {
+        let request = self
+            .agent
+            .delete(format!("{}{path}", self.api))
+            .header("Authorization", format!("Bearer {}", self.token));
+        self.reply(request.call())
     }
 }
 
@@ -162,6 +171,24 @@ mod tests {
             "{received}"
         );
         assert!(received.ends_with("\r\n{}"), "{received}");
+    }
+
+    #[test]
+    fn a_delete_carries_the_token() {
+        let (api, served) = serve_once("200 OK", "{}");
+        let reply = client(api).delete("/api/sandbox/expose/8080-tcp").unwrap();
+        assert_eq!(reply.status, 200);
+        let received = served.join().unwrap();
+        assert!(
+            received.starts_with("DELETE /api/sandbox/expose/8080-tcp HTTP/1.1\r\n"),
+            "{received}"
+        );
+        assert!(
+            received
+                .to_ascii_lowercase()
+                .contains("authorization: bearer corral_sbx_secret\r\n"),
+            "{received}"
+        );
     }
 
     #[test]

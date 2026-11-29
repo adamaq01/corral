@@ -429,14 +429,17 @@ $1
 EOF
 }
 
-# The sandbox's JSON answer to GET /api/sandbox, with the reach $1.
+# The sandbox's JSON answer to GET /api/sandbox, with the reach $1 and the exposures $2, none by
+# default.
 answer_with_reach() {
+  local none='{"ports": [], "privateAddress": null}'
   local body="{\"ssh\": {\"username\": \"main.adam\"}, \"state\": \"running\", \"image\": \"alpine\",
-    \"size\": \"small\", \"reach\": $1}"
+    \"size\": \"small\", \"reach\": $1, \"exposures\": ${2:-$none}}"
   fake_corral "printf 'HTTP/1.1 200 OK\r\ncontent-length: ${#body}\r\nconnection: close\r\n\r\n%s' '$body'"
 }
 
-# An interactive login says the sandbox's reach when Corral answers within 2 seconds.
+# An interactive login says the sandbox's reach and what it exposes when Corral answers within 2
+# seconds.
 check_reach() {
   base=alpine:3.24
   stage_home_files '{"api": "http://127.0.0.1:8080", "web": "http://corral.invalid",
@@ -446,9 +449,10 @@ check_reach() {
   docker exec -d -u 1000 "$server" /opt/corral/bin/busybox nc -lk -s 127.0.0.1 -p 8080 \
     -e /home/sandbox/fake-corral
 
-  answer_with_reach '{"requested": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
+  local reach='{"requested": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
     "protocol": "udp"}], "ports": [{"number": 8080, "protocol": "tcp"}, {"number": 9000,
     "protocol": "udp"}], "address": "192.168.2.241", "pending": false, "stale": false}'
+  answer_with_reach "$reach"
   local login
   login=$(interactive_login)
   check "an interactive login prints the reach after the motd" \
@@ -457,16 +461,33 @@ check_reach() {
 Reach       192.168.2.241, ports 8080/tcp, 9000/udp" \
     "$(grep -A2 '^settings in your home directory.$' <<<"$login")"
 
+  local exposures='{"ports": [{"port": {"number": 8080, "protocol": "tcp"}, "kind": "hostname",
+    "hostname": "adam.corral.example", "origin": "http", "insecure": false,
+    "audience": "only-me", "pending": false}, {"port": {"number": 53, "protocol": "udp"},
+    "kind": "private", "hostname": null, "origin": null, "insecure": false, "audience": null,
+    "pending": true}], "privateAddress": "100.64.0.1"}'
+  local public="Public      https://adam.corral.example, port 8080/tcp, Only me
+            Private: 100.64.0.1:53/udp, through WARP (being set up)"
+  answer_with_reach "$reach" "$exposures"
+  check "an interactive login prints what the sandbox exposes after its reach" \
+    "Reach       192.168.2.241, ports 8080/tcp, 9000/udp
+$public" \
+    "$(interactive_login | grep -A2 '^Reach')"
+
+  answer_with_reach null "$exposures"
+  check "a login of a sandbox without reach prints what it exposes" "$public" \
+    "$(interactive_login | grep -E -A1 '^(Reach|Public)')"
+
   answer_with_reach null
-  check "a login of a sandbox without reach says nothing of it" 0 \
-    "$(interactive_login | grep -c -E '^Reach|No reach' || true)"
+  check "a login of a sandbox without reach or exposures says nothing of either" 0 \
+    "$(interactive_login | grep -c -E '^Reach|^Public|No reach' || true)"
 
   fake_corral 'sleep 30'
   SECONDS=0
   login=$(interactive_login)
   ((SECONDS < 10)) || fail "$base: a login waited ${SECONDS}s for a Corral that does not answer"
   check "a login waits at most 2 seconds for Corral, then says nothing of the reach" 0 \
-    "$(grep -c -E '^Reach|No reach' <<<"$login" || true)"
+    "$(grep -c -E '^Reach|^Public|No reach' <<<"$login" || true)"
   docker rm --force "$server" >/dev/null
   docker volume rm "$volume" >/dev/null
 }
