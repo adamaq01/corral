@@ -10,7 +10,7 @@ use crate::domain::{
     Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
     TokenHash, User, UserId,
 };
-use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
+use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo, past_reach_allowance};
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -303,19 +303,26 @@ impl SandboxRepo for MemorySandboxRepo {
         id: &SandboxId,
         reach: Option<&ReachRequest>,
         at: DateTime<Utc>,
+        max_per_member: Option<usize>,
     ) -> Result<()> {
-        if let Some(sandbox) = lock(&self.sandboxes).iter_mut().find(|s| s.id == *id) {
-            sandbox.reach = reach.cloned();
-            sandbox.reach_changed_at = Some(at);
+        let mut sandboxes = lock(&self.sandboxes);
+        let Some(index) = sandboxes.iter().position(|s| s.id == *id) else {
+            return Ok(());
+        };
+        if let (Some(_), Some(max), None) = (reach, max_per_member, &sandboxes[index].reach) {
+            let owner = sandboxes[index].owner;
+            let with_reach = sandboxes
+                .iter()
+                .filter(|s| s.owner == owner && s.reach.is_some())
+                .count();
+            if with_reach >= max {
+                return Err(past_reach_allowance(max));
+            }
         }
+        let sandbox = &mut sandboxes[index];
+        sandbox.reach = reach.cloned();
+        sandbox.reach_changed_at = Some(at);
         Ok(())
-    }
-
-    async fn with_reach_count(&self, owner: UserId) -> Result<usize> {
-        Ok(lock(&self.sandboxes)
-            .iter()
-            .filter(|s| s.owner == owner && s.reach.is_some())
-            .count())
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

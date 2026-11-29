@@ -243,6 +243,7 @@ async fn create(
         size: spec.size,
         setup: spec.setup,
         repository,
+        reach: None,
     };
     // As in arrive: the sandbox is made whole even when the gate stops waiting.
     let lobby = gatekeeper.lobby.clone();

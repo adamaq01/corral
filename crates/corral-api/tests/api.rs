@@ -511,6 +511,8 @@ const API_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/sandboxes/main/restart"),
     ("POST", "/api/sandboxes/main/default"),
     ("DELETE", "/api/sandboxes/main/deletion"),
+    ("PUT", "/api/sandboxes/main/reach"),
+    ("DELETE", "/api/sandboxes/main/reach"),
     ("GET", "/api/keys"),
     ("POST", "/api/keys"),
     ("DELETE", "/api/keys/00000000-0000-0000-0000-000000000000"),
@@ -581,6 +583,12 @@ const ADMIN_ROUTES: &[(&str, &str, Option<&str>)] = &[
         "PUT",
         "/api/admin/settings/limits",
         Some(r#"{"maxRunning": 9}"#),
+    ),
+    ("GET", "/api/admin/settings/reach", None),
+    (
+        "PUT",
+        "/api/admin/settings/reach",
+        Some(r#"{"enabled": true}"#),
     ),
     ("GET", "/api/admin/settings/registries", None),
     ("PUT", "/api/admin/settings/registries", Some("[]")),
@@ -676,6 +684,7 @@ async fn create_then_list_shows_the_ssh_username() {
         "staleSetup": false,
         "deleteAt": null,
         "repository": null,
+        "reach": null,
     });
     assert_eq!(created, expected);
     assert_eq!(adam.get("/api/sandboxes").await.json(), json!([expected]));

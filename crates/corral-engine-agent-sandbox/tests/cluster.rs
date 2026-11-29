@@ -755,6 +755,7 @@ fn spec(name: &str) -> SandboxSpec {
             memory_bytes: Allocation::new(128 << 20, 1 << 30).unwrap(),
             home_bytes: NonZeroU64::new(1 << 30).unwrap(),
         },
+        reach: None,
     }
 }
 

@@ -6,7 +6,8 @@ use tracing::info;
 
 use super::{Catalog, CatalogDefaults, ImageOption, NamedImages, SizePreset, Source};
 use crate::domain::{
-    Admin, ImageKey, Port, Sandbox, SandboxImage, SizeKey, User, UserId, refuse_repeated,
+    Admin, ImageKey, Port, ReachRequest, Sandbox, SandboxImage, SizeKey, User, UserId,
+    refuse_repeated,
 };
 use crate::ports::{RunningLimit, SandboxRepo, SettingsRepo, UserRepo};
 use crate::{Error, Result};
@@ -93,6 +94,31 @@ impl Default for ReachSettings {
             enabled: false,
             max_per_member: 1,
             ports: AllowedPorts::Any,
+        }
+    }
+}
+
+impl ReachSettings {
+    /// Refuses a request when members may not ask for reach, or for a port the admin does not
+    /// allow.
+    pub fn check(&self, request: &ReachRequest) -> Result<()> {
+        if !self.enabled {
+            return Err(Error::Invalid(
+                "this Corral does not offer reach".to_owned(),
+            ));
+        }
+        let AllowedPorts::Only(allowed) = &self.ports else {
+            return Ok(());
+        };
+        match request.ports().iter().find(|port| !allowed.contains(port)) {
+            Some(port) => {
+                let allowed: Vec<String> = allowed.iter().map(ToString::to_string).collect();
+                Err(Error::Invalid(format!(
+                    "port {port} is not offered; the admin allows {}",
+                    allowed.join(", ")
+                )))
+            }
+            None => Ok(()),
         }
     }
 }

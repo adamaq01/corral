@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use corral_core::domain::{SandboxId, SandboxStatus};
+use corral_core::domain::{Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RunningLimit, SandboxEngine, SandboxSpec, Started,
@@ -289,6 +289,10 @@ impl SandboxEngine for AgentSandboxEngine {
             claim: self.claims.get_opt(&claim).await.map_err(kube_error)?,
             events,
         }))
+    }
+
+    async fn reach(&self, _: &SandboxId) -> Result<Option<Reached>> {
+        Ok(None)
     }
 }
 

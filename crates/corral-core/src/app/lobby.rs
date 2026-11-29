@@ -5,8 +5,8 @@ use uuid::Uuid;
 use super::ssh_access::active_login;
 use super::{Catalog, CreateSandbox, EntryView, SandboxView, Sandboxes, Setup};
 use crate::domain::{
-    Entry, EntryId, Handle, HomePath, ImageKey, Repository, SandboxDefaults, SandboxName, SizeKey,
-    Target,
+    Entry, EntryId, Handle, HomePath, ImageKey, ReachRequest, Repository, SandboxDefaults,
+    SandboxName, SizeKey, Target,
 };
 use crate::ports::UserRepo;
 use crate::{Error, Result};
@@ -49,6 +49,7 @@ pub struct Choice {
     /// Each entry by its id, or by the variable or file it sets.
     pub setup: Option<Vec<String>>,
     pub repository: Option<Repository>,
+    pub reach: Option<ReachRequest>,
 }
 
 /// A sandbox the lobby made, and the entries it gets: every required one, then those attached.
@@ -143,6 +144,7 @@ impl Lobby {
             size: choice.size.as_deref().map(SizeKey::parse).transpose()?,
             setup,
             repository: choice.repository,
+            reach: choice.reach,
         };
         let view = self
             .sandboxes
@@ -270,6 +272,7 @@ mod tests {
             size: size.map(str::to_owned),
             setup: entries.map(|entries| entries.iter().map(|&e| e.to_owned()).collect()),
             repository: None,
+            reach: None,
         }
     }
 

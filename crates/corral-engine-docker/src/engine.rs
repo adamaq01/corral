@@ -9,7 +9,7 @@ use bollard::query_parameters::{
     RemoveVolumeOptions, RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{Docker, body_full};
-use corral_core::domain::{SandboxId, SandboxStatus};
+use corral_core::domain::{Reached, SandboxId, SandboxStatus};
 use corral_core::ports::labels::{MANAGED_BY, MANAGER, SANDBOX_ID};
 use corral_core::ports::{
     Boot, Inspection, Readiness, RegistryLogins, RunningLimit, SandboxEngine, SandboxSpec, Started,
@@ -383,6 +383,10 @@ impl SandboxEngine for DockerEngine {
         inspection::observe(&self.docker, id)
             .await
             .map(inspection::describe)
+    }
+
+    async fn reach(&self, _: &SandboxId) -> Result<Option<Reached>> {
+        Ok(None)
     }
 }
 

@@ -21,6 +21,7 @@ const sandbox: Sandbox = {
 	staleSetup: false,
 	deleteAt: null,
 	repository: null,
+	reach: null,
 	state: 'running'
 };
 

@@ -84,6 +84,7 @@ test('a refused key fails at once, with no password prompt, under either config 
 		staleSetup: false,
 		deleteAt: null,
 		repository: null,
+		reach: null,
 		state: 'running'
 	};
 	const catalog: Catalog = {

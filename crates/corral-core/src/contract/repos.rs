@@ -19,12 +19,13 @@ pub async fn every_repo(users: &dyn UserRepo, keys: &dyn KeyRepo, sandboxes: &dy
     key_repo(users, keys).await;
     sandbox_repo(users, sandboxes).await;
     a_repository_round_trips(users, sandboxes).await;
-    a_reach_round_trips_and_counts_per_owner(users, sandboxes).await;
+    a_reach_round_trips(users, sandboxes).await;
     sandbox_tokens(users, sandboxes).await;
     scheduled_deletions(users, sandboxes).await;
     client_states(users, sandboxes).await;
     setup_change_times(users, sandboxes).await;
     sandbox_limit_holds_under_concurrent_inserts(users, sandboxes).await;
+    reach_allowance_holds_under_concurrent_requests(users, sandboxes).await;
     deleting_a_user_leaves_nothing_of_them(users, keys, sandboxes).await;
 }
 
@@ -353,12 +354,8 @@ async fn a_repository_round_trips(users: &dyn UserRepo, sandboxes: &dyn SandboxR
     }
 }
 
-async fn a_reach_round_trips_and_counts_per_owner(
-    users: &dyn UserRepo,
-    sandboxes: &dyn SandboxRepo,
-) {
+async fn a_reach_round_trips(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
     let adam = seed_user(users, "adam").await;
-    let eve = seed_user(users, "eve").await;
     let web = reach(&["8080/tcp", "53/udp", "8080/udp"]);
     let made_with_reach = Sandbox {
         reach: Some(web.clone()),
@@ -366,16 +363,9 @@ async fn a_reach_round_trips_and_counts_per_owner(
         ..new_sandbox(adam.id, "web", 1)
     };
     let main = new_sandbox(adam.id, "main", 2);
-    let eves = new_sandbox(eve.id, "main", 3);
-    for sandbox in [&made_with_reach, &main, &eves] {
+    for sandbox in [&made_with_reach, &main] {
         sandboxes.insert(sandbox, 5).await.expect("insert sandbox");
     }
-    let counts = async || {
-        (
-            sandboxes.with_reach_count(adam.id).await.unwrap(),
-            sandboxes.with_reach_count(eve.id).await.unwrap(),
-        )
-    };
     assert_eq!(
         sandboxes
             .by_name(adam.id, &made_with_reach.name)
@@ -383,19 +373,14 @@ async fn a_reach_round_trips_and_counts_per_owner(
             .unwrap(),
         Some(made_with_reach.clone())
     );
-    assert_eq!(counts().await, (1, 0));
 
     let game = reach(&["25565/tcp"]);
     sandboxes
-        .set_reach(&main.id, Some(&game), at(5))
+        .set_reach(&main.id, Some(&game), at(5), None)
         .await
         .unwrap();
     sandboxes
-        .set_reach(&eves.id, Some(&web), at(6))
-        .await
-        .unwrap();
-    sandboxes
-        .set_reach(&SandboxId(unique("sbx")), Some(&web), at(7))
+        .set_reach(&SandboxId(unique("sbx")), Some(&web), at(7), Some(1))
         .await
         .expect("reach nothing");
     let main = Sandbox {
@@ -407,10 +392,9 @@ async fn a_reach_round_trips_and_counts_per_owner(
         sandboxes.list(adam.id).await.unwrap(),
         vec![made_with_reach.clone(), main]
     );
-    assert_eq!(counts().await, (2, 1));
 
     sandboxes
-        .set_reach(&made_with_reach.id, None, at(8))
+        .set_reach(&made_with_reach.id, None, at(8), Some(1))
         .await
         .unwrap();
     assert_eq!(
@@ -424,7 +408,6 @@ async fn a_reach_round_trips_and_counts_per_owner(
             ..made_with_reach
         })
     );
-    assert_eq!(counts().await, (1, 1));
 }
 
 async fn setup_change_times(users: &dyn UserRepo, sandboxes: &dyn SandboxRepo) {
@@ -684,6 +667,100 @@ async fn sandbox_limit_holds_under_concurrent_inserts(
     }
     assert_eq!((admitted, refused), (MAX, 3 * MAX));
     assert_eq!(sandboxes.list(adam.id).await.unwrap().len(), MAX);
+}
+
+async fn reach_allowance_holds_under_concurrent_requests(
+    users: &dyn UserRepo,
+    sandboxes: &dyn SandboxRepo,
+) {
+    const MAX: usize = 2;
+    let adam = seed_user(users, "adam").await;
+    let eve = seed_user(users, "eve").await;
+    let web = reach(&["8080/tcp"]);
+    let eves = new_sandbox(eve.id, "main", 1);
+    sandboxes.insert(&eves, 1).await.expect("insert sandbox");
+    sandboxes
+        .set_reach(&eves.id, Some(&web), at(1), Some(1))
+        .await
+        .expect("eve's reach");
+    let candidates: Vec<Sandbox> = (0..4 * MAX)
+        .map(|n| new_sandbox(adam.id, &format!("box-{n}"), 1))
+        .collect();
+    for sandbox in &candidates {
+        sandboxes
+            .insert(sandbox, 4 * MAX)
+            .await
+            .expect("insert sandbox");
+    }
+    let outcomes = join_all(
+        candidates
+            .iter()
+            .map(|sandbox| sandboxes.set_reach(&sandbox.id, Some(&web), at(2), Some(MAX))),
+    )
+    .await;
+    let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+    for (sandbox, outcome) in candidates.iter().zip(outcomes) {
+        match outcome {
+            Ok(()) => admitted.push(sandbox),
+            Err(Error::LimitReached(message)) => {
+                assert_eq!(
+                    message,
+                    "you already have 2 sandboxes with reach, the most this Corral allows"
+                );
+                refused.push(sandbox);
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((admitted.len(), refused.len()), (MAX, 3 * MAX));
+    let with_reach = async || {
+        let theirs = sandboxes.list(adam.id).await.unwrap();
+        let mut names: Vec<String> = theirs
+            .into_iter()
+            .filter(|sandbox| sandbox.reach.is_some())
+            .map(|sandbox| sandbox.name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let names = |picked: &[&Sandbox]| {
+        let mut names: Vec<String> = picked.iter().map(|s| s.name.to_string()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(with_reach().await, names(&admitted));
+
+    let game = reach(&["25565/tcp"]);
+    sandboxes
+        .set_reach(&admitted[0].id, Some(&game), at(3), Some(MAX))
+        .await
+        .expect("one with reach changes its ports at the allowance");
+    sandboxes
+        .set_reach(&admitted[1].id, Some(&game), at(3), Some(1))
+        .await
+        .expect("one with reach keeps it past a lowered allowance");
+    assert!(matches!(
+        sandboxes
+            .set_reach(&refused[0].id, Some(&web), at(4), Some(MAX))
+            .await,
+        Err(Error::LimitReached(_))
+    ));
+    sandboxes
+        .set_reach(&admitted[0].id, None, at(5), Some(MAX))
+        .await
+        .expect("clear a reach");
+    sandboxes
+        .set_reach(&refused[0].id, Some(&web), at(6), Some(MAX))
+        .await
+        .expect("the place it left");
+    sandboxes
+        .set_reach(&refused[1].id, Some(&web), at(7), None)
+        .await
+        .expect("no allowance counts nothing");
+    assert_eq!(
+        with_reach().await,
+        names(&[admitted[1], refused[0], refused[1]])
+    );
 }
 
 /// Deletes the way `Accounts` does, sandboxes and keys before the user, and returns the user.

@@ -60,6 +60,7 @@ mod tests {
                 memory_bytes: Allocation::new(1 << 30, 4 << 30).unwrap(),
                 home_bytes: NonZeroU64::new(10 << 30).unwrap(),
             },
+            reach: None,
         }
     }
 

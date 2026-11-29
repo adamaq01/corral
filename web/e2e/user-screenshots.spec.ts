@@ -42,6 +42,7 @@ function sandbox(
 		staleSetup: false,
 		deleteAt: null,
 		repository: null,
+		reach: null,
 		...status,
 		...extra
 	};

@@ -7,7 +7,8 @@ use secrecy::SecretString;
 use super::Inspection;
 use crate::Result;
 use crate::domain::{
-    Handle, HomeFiles, Resources, SandboxId, SandboxName, SandboxStatus, UserId, VariableName,
+    Handle, HomeFiles, ReachRequest, Reached, Resources, SandboxId, SandboxName, SandboxStatus,
+    UserId, VariableName,
 };
 
 pub type VariableMap = BTreeMap<VariableName, SecretString>;
@@ -36,6 +37,8 @@ pub struct SandboxSpec {
     pub name: SandboxName,
     pub image: String,
     pub resources: Resources,
+    /// The ports to reach it on from the home network, at an address the platform assigns.
+    pub reach: Option<ReachRequest>,
 }
 
 /// Whether a started sandbox takes sessions yet.
@@ -68,4 +71,7 @@ pub trait SandboxEngine: Send + Sync {
     async fn status(&self, id: &SandboxId) -> Result<SandboxStatus>;
     /// What runs the sandbox, as far as it exists. Missing pieces are facts without a value.
     async fn inspect(&self, id: &SandboxId) -> Result<Inspection>;
+    /// The reach in force, which the last start from stopped applied and sleep keeps. `None`
+    /// when the sandbox has none.
+    async fn reach(&self, id: &SandboxId) -> Result<Option<Reached>>;
 }

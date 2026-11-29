@@ -2,11 +2,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::Result;
 use crate::domain::{
     Handle, ReachRequest, Sandbox, SandboxDefaults, SandboxId, SandboxName, SshKey, SshPublicKey,
     TokenHash, User, UserId,
 };
+use crate::{Error, Result};
 
 #[async_trait]
 pub trait UserRepo: Send + Sync {
@@ -75,18 +75,32 @@ pub trait SandboxRepo: Send + Sync {
     /// Every sandbox whose deletion is due at `now`, oldest first.
     async fn due_for_deletion(&self, now: DateTime<Utc>) -> Result<Vec<Sandbox>>;
     /// Keeps the reach the sandbox asks for, or with `None` removes it, and sets its
-    /// `reach_changed_at`. Does nothing unless the sandbox exists.
+    /// `reach_changed_at`. With `max_per_member`, a sandbox without reach whose owner already
+    /// has that many with reach is refused with `past_reach_allowance`, checked atomically with
+    /// the change. Does nothing unless the sandbox exists.
     async fn set_reach(
         &self,
         id: &SandboxId,
         reach: Option<&ReachRequest>,
         at: DateTime<Utc>,
+        max_per_member: Option<usize>,
     ) -> Result<()>;
-    /// How many of the owner's sandboxes ask for reach.
-    async fn with_reach_count(&self, owner: UserId) -> Result<usize>;
     /// What a client adapter of the front door last kept for the sandbox.
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>>;
     /// Keeps `state` for the client adapter in place of what it kept before. Does nothing unless
     /// the sandbox exists.
     async fn set_client_state(&self, id: &SandboxId, client: &str, state: &str) -> Result<()>;
+}
+
+/// What `SandboxRepo::set_reach` refuses with past the allowance.
+#[must_use]
+pub fn past_reach_allowance(max_per_member: usize) -> Error {
+    let sandboxes = if max_per_member == 1 {
+        "sandbox"
+    } else {
+        "sandboxes"
+    };
+    Error::LimitReached(format!(
+        "you already have {max_per_member} {sandboxes} with reach, the most this Corral allows"
+    ))
 }

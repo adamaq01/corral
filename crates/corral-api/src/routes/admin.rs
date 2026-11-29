@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::auth::CurrentAdmin;
 use crate::dto::{
     AllowanceChange, CatalogChangeDto, CatalogSettings, LimitsChangeDto, LimitsSettings,
-    OwnedSandbox, RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, UserDto,
+    OwnedSandbox, ReachSettingsChangeDto, ReachSettingsDto, RegistriesSettings, RegistryChangeDto,
+    SandboxDetailsDto, UserDto,
 };
 use crate::error::ApiError;
 use crate::extract::{JsonBody, PathParam};
@@ -41,6 +42,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/admin/settings/limits",
             get(limits_settings).put(set_limits),
+        )
+        .route(
+            "/api/admin/settings/reach",
+            get(reach_settings).put(set_reach),
         )
         .route(
             "/api/admin/settings/registries",
@@ -213,6 +218,23 @@ async fn set_limits(
     JsonBody(change): JsonBody<LimitsChangeDto>,
 ) -> Result<StatusCode, ApiError> {
     state.settings.set_limits(&admin, change.into()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reach_settings(
+    CurrentAdmin(_): CurrentAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<ReachSettingsDto>, ApiError> {
+    let view = state.settings.reach_view().await?;
+    Ok(Json(ReachSettingsDto::from(view)))
+}
+
+async fn set_reach(
+    CurrentAdmin(admin): CurrentAdmin,
+    State(state): State<AppState>,
+    JsonBody(change): JsonBody<ReachSettingsChangeDto>,
+) -> Result<StatusCode, ApiError> {
+    state.settings.set_reach(&admin, change.try_into()?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

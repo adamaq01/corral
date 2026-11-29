@@ -114,6 +114,7 @@ pub fn request(name: &str, image: Option<&str>, size: Option<&str>) -> CreateSan
         size: size.map(|key| SizeKey::parse(key).unwrap()),
         setup: None,
         repository: None,
+        reach: None,
     }
 }
 

@@ -182,6 +182,7 @@ async fn upgrades_keeping_every_credential(databases: Databases) {
                     name: sandbox.name.clone(),
                     image: "base".to_owned(),
                     resources: catalog().size(None).unwrap().resources,
+                    reach: None,
                 },
             )
             .await

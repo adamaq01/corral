@@ -1,11 +1,11 @@
 use chrono::{DateTime, Utc};
 use corral_core::app::{
-    self, Allowance, Catalog, CatalogChange, CatalogDefaults, CatalogView, ImageOption,
-    LimitsChange, LimitsView, Locked, RegistriesView, Registry, SandboxDetails, SandboxView,
-    SizePreset, Source, UserDefaults,
+    self, Allowance, AllowedPorts, Catalog, CatalogChange, CatalogDefaults, CatalogView,
+    ImageOption, LimitsChange, LimitsView, Locked, ReachChange, ReachView, RegistriesView,
+    Registry, SandboxDetails, SandboxReach, SandboxView, SizePreset, Source, UserDefaults,
 };
 use corral_core::domain::{
-    Allocation, Handle, ImageKey, PictureUrl, Repository, Resources, Role, SandboxName,
+    Allocation, Handle, ImageKey, PictureUrl, Port, Repository, Resources, Role, SandboxName,
     SandboxStatus, SizeKey, SshKey, SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes,
     format_cpu,
 };
@@ -145,6 +145,8 @@ pub(crate) struct SandboxDto {
     delete_at: Option<DateTime<Utc>>,
     /// What its first start clones into its home.
     repository: Option<Repository>,
+    /// Where the home network reaches it, when it asks to be.
+    reach: Option<ReachDto>,
 }
 
 impl SandboxDto {
@@ -155,6 +157,7 @@ impl SandboxDto {
             is_default,
             status,
             stale_setup,
+            reach,
         } = view;
         Self {
             ssh: SandboxSsh {
@@ -173,6 +176,34 @@ impl SandboxDto {
             stale_setup,
             delete_at: sandbox.delete_at,
             repository: sandbox.repository,
+            reach: reach.map(ReachDto::from),
+        }
+    }
+}
+
+/// The ports a sandbox asks to be reached on, and the address the platform assigned it.
+#[derive(Serialize, TS)]
+#[ts(rename = "Reach")]
+pub(crate) struct ReachDto {
+    ports: Vec<Port>,
+    address: Option<String>,
+    /// Asked for, with no address yet.
+    pending: bool,
+    /// Runs without the latest change to its reach, which a restart applies.
+    stale: bool,
+}
+
+impl From<SandboxReach> for ReachDto {
+    fn from(reach: SandboxReach) -> Self {
+        let address = reach
+            .reached
+            .and_then(|reached| reached.address)
+            .map(|address| address.to_string());
+        Self {
+            ports: reach.requested.ports().to_vec(),
+            pending: address.is_none(),
+            address,
+            stale: reach.stale,
         }
     }
 }
@@ -686,6 +717,108 @@ impl From<LimitsChangeDto> for LimitsChange {
             max_sandboxes_per_member: change.max_sandboxes_per_member,
             max_running: change.max_running,
         }
+    }
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "ReachSettings")]
+pub(crate) struct ReachSettingsDto {
+    enabled: LockedBool,
+    max_per_member: LockedNumber,
+    ports: LockedPorts,
+}
+
+impl From<ReachView> for ReachSettingsDto {
+    fn from(view: ReachView) -> Self {
+        Self {
+            enabled: LockedBool {
+                value: view.enabled.value,
+                source: view.enabled.source,
+            },
+            max_per_member: view.max_per_member.into(),
+            ports: LockedPorts {
+                value: AllowedPortsDto::from(view.ports.value),
+                source: view.ports.source,
+            },
+        }
+    }
+}
+
+/// A value and who owns it: the admin changes only what the database owns.
+#[derive(Serialize, TS)]
+pub(crate) struct LockedBool {
+    value: bool,
+    source: Source,
+}
+
+/// Ports and who owns them: the admin changes only what the database owns.
+#[derive(Serialize, TS)]
+pub(crate) struct LockedPorts {
+    value: AllowedPortsDto,
+    source: Source,
+}
+
+/// `"any"`, or the ports allowed as the config writes them, such as `["8080/tcp", "53/udp"]`.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(rename = "AllowedPorts")]
+pub(crate) enum AllowedPortsDto {
+    Word(#[ts(type = "\"any\"")] String),
+    List(Vec<String>),
+}
+
+const ANY_PORT: &str = "any";
+
+impl From<AllowedPorts> for AllowedPortsDto {
+    fn from(ports: AllowedPorts) -> Self {
+        match ports {
+            AllowedPorts::Any => Self::Word(ANY_PORT.to_owned()),
+            AllowedPorts::Only(ports) => {
+                Self::List(ports.iter().map(ToString::to_string).collect())
+            }
+        }
+    }
+}
+
+impl TryFrom<AllowedPortsDto> for AllowedPorts {
+    type Error = Error;
+
+    fn try_from(written: AllowedPortsDto) -> Result<Self> {
+        match written {
+            AllowedPortsDto::Word(word) if word == ANY_PORT => Ok(Self::Any),
+            AllowedPortsDto::Word(word) => Err(Error::Invalid(format!(
+                "ports is \"any\" or a list such as [\"8080/tcp\"], not {word:?}"
+            ))),
+            AllowedPortsDto::List(ports) => Ok(Self::Only(
+                ports
+                    .iter()
+                    .map(|port| Port::parse(port))
+                    .collect::<Result<_>>()?,
+            )),
+        }
+    }
+}
+
+/// The database part of the reach settings; `null` leaves the built-in default.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "ReachSettingsChange")]
+pub(crate) struct ReachSettingsChangeDto {
+    enabled: Option<bool>,
+    max_per_member: Option<usize>,
+    ports: Option<AllowedPortsDto>,
+}
+
+impl TryFrom<ReachSettingsChangeDto> for ReachChange {
+    type Error = Error;
+
+    fn try_from(change: ReachSettingsChangeDto) -> Result<Self> {
+        Ok(Self {
+            enabled: change.enabled,
+            max_per_member: change.max_per_member,
+            ports: change.ports.map(AllowedPorts::try_from).transpose()?,
+        })
     }
 }
 

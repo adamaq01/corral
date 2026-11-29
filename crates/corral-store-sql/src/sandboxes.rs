@@ -4,7 +4,7 @@ use corral_core::domain::{
     Port, ReachRequest, Repository, Sandbox, SandboxId, SandboxImage, SandboxName, SizeKey,
     TokenHash, UserId,
 };
-use corral_core::ports::{Changed, SandboxRepo};
+use corral_core::ports::{Changed, SandboxRepo, past_reach_allowance};
 use corral_core::{Error, Result};
 use uuid::Uuid;
 
@@ -304,32 +304,58 @@ impl SandboxRepo for Store {
         id: &SandboxId,
         reach: Option<&ReachRequest>,
         at: DateTime<Utc>,
+        max_per_member: Option<usize>,
     ) -> Result<()> {
-        on_pool!(self.pool, |pool| {
+        let max = reach
+            .and(max_per_member)
+            .map(|max| i64::try_from(max).unwrap_or(i64::MAX));
+        let admitted = on_pool!(self.pool, |pool| async {
+            let mut tx = pool.begin().await?;
+            // Writing the owner's row first serializes reach changes for one owner, so the count
+            // below sees every committed reach of theirs.
+            sqlx::query(
+                "update users set default_sandbox = default_sandbox \
+                 where id = (select owner from sandboxes where id = $1)",
+            )
+            .bind(&id.0)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(max) = max {
+                let had: Option<Option<String>> =
+                    sqlx::query_scalar("select reach_ports from sandboxes where id = $1")
+                        .bind(&id.0)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if had == Some(None) {
+                    let count: i64 = sqlx::query_scalar(
+                        "select count(*) from sandboxes where reach_ports is not null \
+                         and owner = (select owner from sandboxes where id = $1)",
+                    )
+                    .bind(&id.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if count >= max {
+                        return Ok(false);
+                    }
+                }
+            }
             sqlx::query(
                 "update sandboxes set reach_ports = $2, reach_changed_at = $3 where id = $1",
             )
             .bind(&id.0)
             .bind(reach.map(reach_ports))
             .bind(at)
-            .execute(pool)
-            .await
-            .map(drop)
-        })
-        .map_err(db_error)
-    }
-
-    async fn with_reach_count(&self, owner: UserId) -> Result<usize> {
-        let count: i64 = on_pool!(self.pool, |pool| {
-            sqlx::query_scalar(
-                "select count(*) from sandboxes where owner = $1 and reach_ports is not null",
-            )
-            .bind(owner.0)
-            .fetch_one(pool)
-            .await
-        })
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        }
+        .await)
         .map_err(db_error)?;
-        parsed("reach count", usize::try_from(count))
+        match max_per_member {
+            Some(max) if !admitted => Err(past_reach_allowance(max)),
+            _ => Ok(()),
+        }
     }
 
     async fn client_state(&self, id: &SandboxId, client: &str) -> Result<Option<String>> {

@@ -12,6 +12,11 @@ export type Allowance = { maxSandboxes: number, };
 export type AllowanceChange = { maxSandboxes: number | null, };
 
 /**
+ * `"any"`, or the ports allowed as the config writes them, such as `["8080/tcp", "53/udp"]`.
+ */
+export type AllowedPorts = "any" | Array<string>;
+
+/**
  * An entry attached to a sandbox, with the value it has there in place of its own, if any.
  */
 export type AttachedEntry = { entry: SetupEntry, override: StoredValue | null, };
@@ -73,7 +78,11 @@ setup?: Array<EntryId>,
 /**
  * What its first start clones into its home.
  */
-repository?: Repository, };
+repository?: Repository,
+/**
+ * The ports to reach it on from the home network.
+ */
+reach?: ReachRequest, };
 
 /**
  * Whether `corral delete` inside the user's sandboxes may schedule their deletion.
@@ -150,7 +159,17 @@ yours: boolean, };
 /**
  * A value and who owns it: the admin changes only what the database owns.
  */
+export type LockedBool = { value: boolean, source: Source, };
+
+/**
+ * A value and who owns it: the admin changes only what the database owns.
+ */
 export type LockedNumber = { value: number, source: Source, };
+
+/**
+ * Ports and who owns them: the admin changes only what the database owns.
+ */
+export type LockedPorts = { value: AllowedPorts, source: Source, };
 
 export type LoginKind = "redirect" | "password";
 
@@ -240,7 +259,11 @@ deleteAt: string | null,
 /**
  * What its first start clones into its home.
  */
-repository: Repository | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
+repository: Repository | null,
+/**
+ * Where the home network reaches it, when it asks to be.
+ */
+reach: Reach | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
 
 export type Owner = { handle: Handle, picture: PictureUrl | null, };
 
@@ -249,6 +272,13 @@ export type PasswordChange = { current: string, password: string, };
 export type PasswordLogin = { username: string, password: string, };
 
 export type PictureUrl = string;
+
+/**
+ * A port a sandbox listens on, written `8080/tcp`.
+ */
+export type Port = { number: number, protocol: Protocol, };
+
+export type Protocol = "tcp" | "udp";
 
 export type Provider = { id: string, label: string, kind: LoginKind,
 /**
@@ -264,6 +294,31 @@ accounts: string | null,
  * provider that vouches for opkssh certificates.
  */
 opkssh: string | null, };
+
+/**
+ * The ports a sandbox asks to be reached on, and the address the platform assigned it.
+ */
+export type Reach = { ports: Array<Port>, address: string | null,
+/**
+ * Asked for, with no address yet.
+ */
+pending: boolean,
+/**
+ * Runs without the latest change to its reach, which a restart applies.
+ */
+stale: boolean, };
+
+/**
+ * The ports a sandbox asks to be reached on, at an address of the home network.
+ */
+export type ReachRequest = { ports: Array<Port>, };
+
+export type ReachSettings = { enabled: LockedBool, maxPerMember: LockedNumber, ports: LockedPorts, };
+
+/**
+ * The database part of the reach settings; `null` leaves the built-in default.
+ */
+export type ReachSettingsChange = { enabled: boolean | null, maxPerMember: number | null, ports: AllowedPorts | null, };
 
 export type RegistriesSettings = { registries: Array<RegistrySetting>,
 /**
@@ -322,7 +377,11 @@ deleteAt: string | null,
 /**
  * What its first start clones into its home.
  */
-repository: Repository | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
+repository: Repository | null,
+/**
+ * Where the home network reaches it, when it asks to be.
+ */
+reach: Reach | null, } & ({ "state": "starting" } | { "state": "running" } | { "state": "sleeping" } | { "state": "failed", "detail": string } | { "state": "deleting" });
 
 /**
  * The image and size a user's new sandbox gets when its creation names none.

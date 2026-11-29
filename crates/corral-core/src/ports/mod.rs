@@ -15,7 +15,7 @@ pub use engine::{Boot, Readiness, SandboxEngine, SandboxSpec, Started, VariableM
 pub use identity::{Identity, IdentityProvider};
 pub use inspection::{EngineEvent, EventKind, Fact, Inspection, utc};
 pub use registry::{ImageRegistry, RegistryAccess, RegistryLogin, RegistryLogins};
-pub use repos::{Changed, KeyRepo, SandboxRepo, UserRepo};
+pub use repos::{Changed, KeyRepo, SandboxRepo, UserRepo, past_reach_allowance};
 pub use sandbox_streams::{SandboxIo, SandboxStream, SandboxStreams};
 pub use secrets::SecretStore;
 pub use settings::{RunningLimit, SettingsRepo};

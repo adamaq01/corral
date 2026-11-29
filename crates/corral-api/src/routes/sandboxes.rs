@@ -1,9 +1,9 @@
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use corral_core::app::CreateSandbox;
-use corral_core::domain::SandboxName;
+use corral_core::domain::{ReachRequest, SandboxName};
 use corral_core::ports::Readiness;
 
 use crate::auth::CurrentUser;
@@ -21,6 +21,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/sandboxes/{name}/restart", post(restart))
         .route("/api/sandboxes/{name}/default", post(make_default))
         .route("/api/sandboxes/{name}/deletion", delete(cancel_deletion))
+        .route(
+            "/api/sandboxes/{name}/reach",
+            put(set_reach).delete(clear_reach),
+        )
 }
 
 async fn list(
@@ -109,4 +113,25 @@ async fn make_default(
 ) -> Result<StatusCode, ApiError> {
     state.sandboxes.set_default(&user, &name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Applied at the sandbox's next start.
+async fn set_reach(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    PathParam(name): PathParam<SandboxName>,
+    JsonBody(request): JsonBody<ReachRequest>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let view = state.sandboxes.set_reach(&user, &name, request).await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
+}
+
+/// The reach goes at the sandbox's next start.
+async fn clear_reach(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    PathParam(name): PathParam<SandboxName>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let view = state.sandboxes.clear_reach(&user, &name).await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
 }

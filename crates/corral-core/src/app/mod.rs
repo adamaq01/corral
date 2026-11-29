@@ -18,7 +18,7 @@ pub use inside::{CallingSandbox, SANDBOX_FILE, SandboxLinks};
 pub use keys::Keys;
 pub use lobby::{Choice, Entrance, Lobby, Made, Offer};
 pub use sandboxes::{
-    CreateSandbox, SandboxDetails, SandboxView, Sandboxes, Timeouts, UserDefaults,
+    CreateSandbox, SandboxDetails, SandboxReach, SandboxView, Sandboxes, Timeouts, UserDefaults,
 };
 pub use settings::{
     Allowance, AllowedPorts, CatalogChange, CatalogView, Configured, Limits, LimitsChange,

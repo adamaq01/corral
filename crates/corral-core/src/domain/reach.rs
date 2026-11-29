@@ -36,10 +36,25 @@ impl fmt::Display for Protocol {
 }
 
 /// A port a sandbox listens on, written `8080/tcp`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(try_from = "PortInput")]
 pub struct Port {
     number: u16,
     protocol: Protocol,
+}
+
+#[derive(Deserialize)]
+struct PortInput {
+    number: u16,
+    protocol: Protocol,
+}
+
+impl TryFrom<PortInput> for Port {
+    type Error = Error;
+
+    fn try_from(input: PortInput) -> Result<Self> {
+        Self::new(input.number, input.protocol)
+    }
 }
 
 impl Port {
@@ -107,9 +122,23 @@ pub(crate) fn refuse_repeated(ports: &[Port]) -> Result<()> {
 }
 
 /// The ports a sandbox asks to be reached on, at an address of the home network.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, TS)]
+#[serde(try_from = "ReachInput")]
 pub struct ReachRequest {
     ports: Vec<Port>,
+}
+
+#[derive(Deserialize)]
+struct ReachInput {
+    ports: Vec<Port>,
+}
+
+impl TryFrom<ReachInput> for ReachRequest {
+    type Error = Error;
+
+    fn try_from(input: ReachInput) -> Result<Self> {
+        Self::new(input.ports)
+    }
 }
 
 impl ReachRequest {
@@ -230,6 +259,31 @@ mod tests {
             assert_eq!(serde_json::from_str::<Protocol>(text).unwrap(), protocol);
         }
         assert!(serde_json::from_str::<Protocol>(r#""TCP""#).is_err());
+    }
+
+    #[test]
+    fn a_reach_reads_from_json_through_its_rules() {
+        let json = r#"{"ports": [{"number": 8080, "protocol": "tcp"}, {"number": 53, "protocol": "udp"}]}"#;
+        let reach: ReachRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(reach.ports(), [port("8080/tcp"), port("53/udp")]);
+        assert_eq!(
+            serde_json::to_value(reach.ports()[0]).unwrap(),
+            serde_json::json!({ "number": 8080, "protocol": "tcp" })
+        );
+        for (json, message) in [
+            (
+                r#"{"ports": [{"number": 22, "protocol": "tcp"}]}"#,
+                "port 22 is the sandbox's SSH port",
+            ),
+            (r#"{"ports": []}"#, "a reach needs at least one port"),
+            (
+                r#"{"ports": [{"number": 80, "protocol": "tcp"}, {"number": 80, "protocol": "tcp"}]}"#,
+                "port 80/tcp is listed twice",
+            ),
+        ] {
+            let refused = serde_json::from_str::<ReachRequest>(json).unwrap_err();
+            assert!(refused.to_string().contains(message), "{refused}");
+        }
     }
 
     #[test]
