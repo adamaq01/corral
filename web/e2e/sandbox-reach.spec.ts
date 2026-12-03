@@ -876,6 +876,36 @@ test('a change Corral stored but has not applied yet says so on the badge, whose
 	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: People (3) (being updated)');
 });
 
+test('an audience still being updated is sent again when it is picked again', async ({ page }) => {
+	const web = atHostname(tcp(8080), 'bob.corral.example');
+	const { card, exposed, answer, show } = await open(
+		page,
+		exposing({ state: 'running' }, [{ ...web, audiencePending: true }]),
+		{ public: publicOffer }
+	);
+	const audience = audienceOf(card, '8080/tcp');
+	const path = '/api/sandboxes/main/exposures/8080-tcp/audience';
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Only me (being updated)');
+
+	answer(exposing({ state: 'running' }, [web]));
+	await audience.click();
+	await page.getByRole('menuitemradio', { name: 'Only me' }).click();
+	await expect(toast(page)).toContainText('8080/tcp is now open to you');
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Only me');
+	expect(exposed).toEqual([{ method: 'PUT', path, body: { audience: 'only-me' } }]);
+
+	const share: Share = { emails: ['ada@example.com'], groups: ['family'], members: ['eve'] };
+	const shared = { ...web, audience: 'people' as const, share };
+	await show(exposing({ state: 'running' }, [{ ...shared, audiencePending: true }]));
+	answer(exposing({ state: 'running' }, [shared]));
+	await audience.click();
+	await page.getByRole('menuitemradio', { name: 'People…' }).click();
+	await shareDialog(page).getByRole('button', { name: 'Share', exact: true }).click();
+	await expect(shareDialog(page)).toBeHidden();
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: People (3)');
+	expect(exposed.at(-1)).toEqual({ method: 'PUT', path, body: { audience: 'people', share } });
+});
+
 test('a new hostname is shared with People from the expose dialog', async ({ page }) => {
 	const { card, exposed, answer } = await open(page, main({ state: 'running' }, null), {
 		public: publicOffer

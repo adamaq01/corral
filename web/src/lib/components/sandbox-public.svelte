@@ -88,7 +88,7 @@
 	}
 
 	async function choose(exposed: ExposedPort, audience: Exclude<Audience, 'people'>) {
-		if (audience === exposed.audience) {
+		if (audience === exposed.audience && !exposed.audiencePending) {
 			return;
 		}
 		const label = portLabel(exposed.port);
