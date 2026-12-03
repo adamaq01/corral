@@ -11,6 +11,12 @@ base_url = "http://corral.example.lan:8080"
 # The host name people pass to ssh; port 48291 unless [ssh] public_port says otherwise.
 public_host = "corral.example.lan"
 
+# How long a session lasts, in seconds, that Corral mints for the gate to call the API as the
+# member of an SSH login.
+# [frontdoor]
+# kind = "gate"
+# console_session_secs = 3600
+
 # Reach publishes a sandbox's ports on the Docker host, at the address the host answers on for
 # the home network, which Corral gives as the sandbox's address. Unset, the ports are published
 # on every address of the host and Corral gives no address.

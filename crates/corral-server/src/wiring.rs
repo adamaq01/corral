@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::middleware::from_fn;
 use axum::routing::get;
-use corral_api::{Api, ProviderRoutes, SshEndpoint};
+use corral_api::{Api, Key, ProviderRoutes, SshEndpoint};
 use corral_core::app::{
     Accounts, Keys, Lobby, SandboxLinks, Sandboxes, Setup, SshAccess, Timeouts,
 };
@@ -86,7 +86,7 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         providers.clone(),
     );
     let lobby = Lobby::new(store.clone(), sandboxes.clone(), setup.clone());
-    let internal = front_door(config, access, lobby, gate_secret);
+    let front_door = front_door(config, access, lobby, gate_secret, session_key.clone());
     let settling = sandboxes.clone();
     let api = Api {
         accounts: Accounts::new(
@@ -109,13 +109,17 @@ pub async fn build(config: &Config, shutdown: CancellationToken) -> Result<App> 
         secure_cookies: config.http.base_url.is_https(),
         trust_forwarded_for: config.http.trust_forwarded_for,
     };
-    let mut public = corral_api::router(api, provider_routes).route("/healthz", get(healthz));
+    let api = corral_api::router(api, provider_routes);
+    let internal = front_door
+        .merge(api.clone().layer(from_fn(corral_api::access_log)))
+        .route("/healthz", get(healthz));
+    let mut public = api.route("/healthz", get(healthz));
     if let Some(ui) = Ui::find(config.http.ui_dir.as_deref())? {
         public = public.fallback_service(ui.router());
     }
     Ok(App {
         public: public.layer(from_fn(corral_api::access_log)),
-        internal: internal.route("/healthz", get(healthz)),
+        internal,
         deletions,
         sandboxes: settling,
     })
@@ -207,12 +211,23 @@ async fn providers(
     Ok((providers, routes))
 }
 
-/// The internal API the front door asks.
-fn front_door(config: &Config, access: SshAccess, lobby: Lobby, secret: GateSecret) -> Router {
+/// The internal API the front door asks, which mints the public API's sessions with
+/// `session_key`.
+fn front_door(
+    config: &Config,
+    access: SshAccess,
+    lobby: Lobby,
+    secret: GateSecret,
+    session_key: Key,
+) -> Router {
     match &config.frontdoor {
-        FrontDoor::Gate(gate) => {
-            corral_frontdoor_gate::router(Arc::new(access), Arc::new(lobby), gate.clone(), secret)
-        }
+        FrontDoor::Gate(gate) => corral_frontdoor_gate::router(
+            Arc::new(access),
+            Arc::new(lobby),
+            gate.clone(),
+            secret,
+            session_key,
+        ),
     }
 }
 

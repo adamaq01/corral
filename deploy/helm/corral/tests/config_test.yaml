@@ -281,7 +281,15 @@ tests:
     asserts:
       - matchRegex:
           path: data["config.toml"]
-          pattern: '\[frontdoor\]\s+host_key_file = "/etc/corral-gate/host_key"\s+kind = "gate"\s+listen_addr = "0\.0\.0\.0:2222"\s+server_url = "http://corral-internal:8081"\s+\['
+          pattern: '\[frontdoor\]\s+console_session_secs = 3600\s+host_key_file = "/etc/corral-gate/host_key"\s+kind = "gate"\s+listen_addr = "0\.0\.0\.0:2222"\s+server_url = "http://corral-internal:8081"\s+\['
+
+  - it: maps the console session's length to the [frontdoor] section
+    set:
+      ssh.consoleSessionSecs: 600
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[frontdoor\]\s+console_session_secs = 600\n'
 
   - it: locks out every network by default
     asserts:

@@ -967,6 +967,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "corral-api",
  "corral-core",
  "corral-engine-docker",
  "futures-util",

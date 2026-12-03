@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 axum.workspace = true
 bytes = "1.12.2"
+corral-api = { path = "../corral-api" }
 corral-core = { path = "../corral-core" }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
@@ -14,7 +15,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["std"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
 # Pinned: the gate is internet-facing, and minor versions change the API. Update deliberately.
 russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa"] }
-secrecy.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2.6.1"
@@ -25,6 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+corral-api = { path = "../corral-api", features = ["testing"] }
 corral-core = { path = "../corral-core", features = ["fakes"] }
 corral-engine-docker = { path = "../corral-engine-docker" }
 portable-pty = "0.9.0"

@@ -1,7 +1,9 @@
-//! A gate in front of the server's internal API over fake core state, carrying sessions into a
-//! real Docker container made the way the Docker engine makes a sandbox.
+//! A gate in front of the server's internal API, and the public API beside it, over fake core
+//! state, carrying sessions into a real Docker container made the way the Docker engine makes a
+//! sandbox.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -11,10 +13,14 @@ use corral_core::domain::{Sandbox, SandboxId, User};
 use corral_core::fakes::World;
 use corral_engine_docker::DockerStreams;
 use corral_frontdoor_gate::{Gate, GateConfig, GateSecret, Limits, ServerClient, router};
+use serde_json::Value;
 use ssh_key::rand_core::OsRng;
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+const SECRET: &str = "a-gate-secret-of-plenty-of-characters";
+pub const CONSOLE_SESSION_SECS: u64 = 600;
 
 pub struct Fixture {
     pub world: World,
@@ -24,6 +30,8 @@ pub struct Fixture {
     pub public_key: String,
     pub dir: tempfile::TempDir,
     pub gate: SocketAddr,
+    /// The server's internal listener, as `http://<address>`.
+    pub internal: String,
     shutdown: CancellationToken,
     container: Option<Container>,
 }
@@ -172,16 +180,23 @@ impl Fixture {
         let main = world.sandbox(&adam, "main").await;
         let container = container.then(|| Container::start(&main.id));
 
-        let secret = GateSecret::new("a-gate-secret-of-plenty-of-characters".into()).unwrap();
-        let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let internal_url = format!("http://{}", internal.local_addr().unwrap());
-        let api = router(
+        let secret = GateSecret::new(SECRET.into()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal = format!("http://{}", listener.local_addr().unwrap());
+        let api = corral_api::testing::api(&world);
+        let settings = GateConfig {
+            console_session_secs: NonZeroU64::new(CONSOLE_SESSION_SECS).unwrap(),
+            ..GateConfig::default()
+        };
+        let app = router(
             world.access.clone(),
             world.lobby.clone(),
-            GateConfig::default(),
+            settings,
             secret.clone(),
-        );
-        tokio::spawn(async move { axum::serve(internal, api).await.unwrap() });
+            api.session_key.clone(),
+        )
+        .merge(corral_api::router(api, Vec::new()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -198,7 +213,7 @@ impl Fixture {
         let host_key =
             russh::keys::decode_secret_key(&host_key.to_openssh(LineEnding::LF).unwrap(), None)
                 .unwrap();
-        let server = ServerClient::new(&internal_url, secret, Duration::from_secs(5)).unwrap();
+        let server = ServerClient::new(&internal, secret, Duration::from_secs(5)).unwrap();
         let streams = Arc::new(DockerStreams::connect().unwrap());
         let shutdown = CancellationToken::new();
         let serving = Gate::new(host_key, server, streams, limits);
@@ -210,9 +225,24 @@ impl Fixture {
             public_key,
             dir,
             gate,
+            internal,
             shutdown,
             container,
         }
+    }
+
+    /// POSTs `body` to the internal listener at `path` as the gate does, and reads the answer.
+    pub async fn ask_server(&self, path: &str, body: &Value) -> Value {
+        let answer = reqwest::Client::new()
+            .post(format!("{}{path}", self.internal))
+            .bearer_auth(SECRET)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        answer.json().await.unwrap()
     }
 
     pub fn key(&self) -> PathBuf {

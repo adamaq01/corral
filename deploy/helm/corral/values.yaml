@@ -39,6 +39,9 @@ ssh:
   # ssh.wakeDeadlineSecs is how long Corral waits for a sleeping sandbox to wake before it tells
   # the gate it still wakes; the gate asks again, for up to 5 minutes.
   wakeDeadlineSecs: 20
+  # ssh.consoleSessionSecs is how long a session lasts that Corral mints for the gate to call the
+  # API as the member of an SSH login.
+  consoleSessionSecs: 3600
   # ssh.hostKey.existingSecret names a Secret whose `host_key` is the SSH host private key, in
   # OpenSSH or PEM form. Empty: `helm install` generates an ed25519 key once, keeps it across
   # upgrades, and `helm uninstall` leaves it behind, so known_hosts entries stay valid. Required

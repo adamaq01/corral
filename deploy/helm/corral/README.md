@@ -79,7 +79,7 @@ cluster access. The chart does not install agent-sandbox or the CloudNativePG op
 - A load balancer for the gate's Service (MetalLB, a cloud provider), or
   `gate.service.type: NodePort`.
 - A network plugin that enforces NetworkPolicy. Without one, sandboxes can reach Corral's
-  internal port; it answers only requests carrying the gate's secret, but set
+  internal port, whose `/gate` routes answer only requests carrying the gate's secret; set
   `networkPolicy.enabled: false` only where something else keeps them apart.
 - For `database.kind: cnpg`, the [CloudNativePG](https://cloudnative-pg.io) operator, 1.23 or
   later for `database.cnpg.enablePDB: false`.
@@ -317,6 +317,10 @@ string, request body, or anything an SSH session carries.
 - The `corral` command in a sandbox (`corral status`, `reach`, `expose`, `unexpose`, `restart`,
   `sleep`, `delete --confirm`) reaches Corral's API at its Service, `http://<release>.<namespace>.svc`, which the
   NetworkPolicy leaves open on the HTTP port.
+- Corral's internal port serves the same API beside the gate's routes, for the gate to call as
+  the member of an SSH login with a session Corral mints for it that lasts
+  `ssh.consoleSessionSecs`, and stays inside the cluster: its Service is ClusterIP and the
+  NetworkPolicy lets only the gate reach it.
 - Users can also name an image of their own once the admin allows it in Settings or
   `catalog.namedImages.enabled` does, from the registries it lists and up to the download size it
   sets. Nodes pull private images with `sandboxes.imagePullSecrets`; Corral reads their sizes

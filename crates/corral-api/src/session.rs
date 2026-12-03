@@ -1,10 +1,12 @@
 use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::response::{IntoResponseParts, ResponseParts};
 use chrono::{DateTime, TimeDelta, Utc};
 use cookie::time::OffsetDateTime;
+use cookie::{Cookie, CookieJar, Key};
 use corral_core::domain::UserId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,8 +15,27 @@ use crate::cookies::Jar;
 use crate::error::ApiError;
 use crate::state::{Api, shared};
 
-const SESSION_COOKIE: &str = "corral_session";
+/// The name of the cookie that holds the session.
+pub const COOKIE: &str = "corral_session";
 const SESSION_TTL: TimeDelta = TimeDelta::days(7);
+
+/// The value of a `COOKIE` that signs `user` in for `ttl` from now, as signing in sets it.
+#[must_use]
+pub fn mint(key: &Key, user: UserId, ttl: Duration) -> String {
+    let expires_at = TimeDelta::from_std(ttl)
+        .ok()
+        .and_then(|ttl| Utc::now().checked_add_signed(ttl))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let payload = SessionPayload {
+        user: user.0,
+        expires_at,
+    };
+    let mut jar = CookieJar::new();
+    jar.private_mut(key)
+        .add(Cookie::new(COOKIE, serde_json::json!(payload).to_string()));
+    jar.get(COOKIE)
+        .map_or_default(|cookie| cookie.value().to_owned())
+}
 
 /// The browser's signed-in user, in a private cookie. Changes reach the browser when the
 /// session is part of the response.
@@ -36,7 +57,7 @@ impl Session {
     }
 
     pub(crate) fn current(&self, now: DateTime<Utc>) -> Option<UserId> {
-        let payload: SessionPayload = self.jar.read(SESSION_COOKIE)?;
+        let payload: SessionPayload = self.jar.read(COOKIE)?;
         (payload.expires_at > now).then_some(UserId(payload.user))
     }
 
@@ -50,7 +71,7 @@ impl Session {
         let expires = OffsetDateTime::from_unix_timestamp(expires_at.timestamp()).ok();
         let cookie = self
             .jar
-            .cookie(SESSION_COOKIE.to_owned(), "/".to_owned(), &payload)
+            .cookie(COOKIE.to_owned(), "/".to_owned(), &payload)
             .expires(expires);
         Self {
             jar: self.jar.add(cookie),
@@ -60,7 +81,7 @@ impl Session {
     #[must_use]
     pub(crate) fn end(self) -> Self {
         Self {
-            jar: self.jar.remove(SESSION_COOKIE.to_owned(), "/".to_owned()),
+            jar: self.jar.remove(COOKIE.to_owned(), "/".to_owned()),
         }
     }
 }

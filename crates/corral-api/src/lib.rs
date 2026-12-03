@@ -2,13 +2,13 @@ mod access_log;
 mod auth;
 mod client_address;
 mod cookies;
-mod dto;
+pub mod dto;
 mod error;
 mod extract;
 mod json_only;
 mod provider;
 mod routes;
-mod session;
+pub mod session;
 mod setup_dto;
 mod state;
 #[cfg(feature = "testing")]

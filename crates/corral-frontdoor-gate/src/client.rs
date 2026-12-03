@@ -7,7 +7,8 @@ use serde::de::DeserializeOwned;
 use crate::GateSecret;
 use crate::api::{
     ARRIVE, AUTHENTICATE, Arrive, Arrived, Authenticate, Authenticated, CHECK_IMAGE, CLIENT_STATE,
-    CREATE, CheckImage, ClientState, Create, Created, Enter, Entered, ImageChecked, LOBBY,
+    CONSOLE_SESSION, CREATE, CheckImage, ClientState, ConsoleSession, ConsoleSessionMinted, Create,
+    Created, Enter, Entered, ImageChecked, LOBBY,
 };
 
 // `opkssh verify` takes up to 5 seconds; the server waits up to its wake deadline to arrive.
@@ -24,8 +25,9 @@ const QUICK: Duration = Duration::from_secs(10);
 /// The gate's half of the internal API.
 #[derive(Clone)]
 pub struct ServerClient {
-    http: reqwest::Client,
-    base: String,
+    pub(crate) http: reqwest::Client,
+    /// The server's internal listener, which serves the public API too.
+    pub(crate) base: String,
     secret: GateSecret,
     arrive_timeout: Duration,
 }
@@ -84,6 +86,14 @@ impl ServerClient {
 
     pub(crate) async fn create(&self, request: &Create) -> Result<Created> {
         self.answer(CREATE, request, CREATE_TIMEOUT).await
+    }
+
+    /// A session of the public API for the member of the login `username`.
+    pub(crate) async fn console_session(&self, username: &str) -> Result<ConsoleSessionMinted> {
+        let request = ConsoleSession {
+            username: username.to_owned(),
+        };
+        self.answer(CONSOLE_SESSION, &request, QUICK).await
     }
 
     async fn answer<T: DeserializeOwned>(

@@ -4,7 +4,8 @@
 use std::net::SocketAddr;
 
 use corral_core::domain::Shared;
-use serde::{Deserialize, Serialize};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize, Serializer};
 
 pub(crate) const AUTHENTICATE: &str = "/gate/authenticate";
 pub(crate) const ARRIVE: &str = "/gate/arrive";
@@ -12,6 +13,7 @@ pub(crate) const CLIENT_STATE: &str = "/gate/client-state";
 pub(crate) const LOBBY: &str = "/gate/lobby";
 pub(crate) const CHECK_IMAGE: &str = "/gate/check-image";
 pub(crate) const CREATE: &str = "/gate/create";
+pub(crate) const CONSOLE_SESSION: &str = "/gate/console-session";
 
 /// A credential presented for a login. Unproven, it is a key offered before its signature, which
 /// only says whether the client may go on to prove it.
@@ -269,4 +271,30 @@ pub struct MadeEntry {
     pub id: String,
     pub kind: EntryKind,
     pub name: String,
+}
+
+/// A login asking to call the public API as its member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleSession {
+    pub username: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ConsoleSessionMinted {
+    /// The value of the API's session cookie for the member, and how long it lasts.
+    #[serde(rename_all = "camelCase")]
+    Minted {
+        #[serde(serialize_with = "exposed")]
+        cookie: SecretString,
+        expires_in_secs: u64,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+fn exposed<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
 }

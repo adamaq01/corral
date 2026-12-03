@@ -9,6 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use corral_api::{Key, session};
 use corral_core::app::{
     AllowedPorts, Arrival, Catalog, Choice, Entrance, FailureWindow, Lobby, Made, Network, Offer,
     SshAccess,
@@ -20,9 +21,9 @@ use corral_core::{Error, Result};
 
 use crate::api::{
     self, ARRIVE, AUTHENTICATE, Arrive, Arrived, Authenticate, Authenticated, CHECK_IMAGE,
-    CLIENT_STATE, CREATE, CheckImage, ClientState, Create, Created, Enter, Entered, EntryKind,
-    ImageChecked, ImageChoice, LOBBY, MadeEntry, NamedImages, OfferedEntry, ReachOffer, ReachSpec,
-    RepositorySpec, SizeChoice,
+    CLIENT_STATE, CONSOLE_SESSION, CREATE, CheckImage, ClientState, ConsoleSession,
+    ConsoleSessionMinted, Create, Created, Enter, Entered, EntryKind, ImageChecked, ImageChoice,
+    LOBBY, MadeEntry, NamedImages, OfferedEntry, ReachOffer, ReachSpec, RepositorySpec, SizeChoice,
 };
 use crate::{GateConfig, GateSecret};
 
@@ -33,20 +34,24 @@ struct Gatekeeper {
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
     settings: GateConfig,
+    session_key: Key,
     failures: FailureWindow<Network>,
 }
 
-/// The server's half of the internal API, which answers only the gate.
+/// The server's half of the internal API, which answers only the gate. It mints the public
+/// API's sessions with `session_key`.
 pub fn router(
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
     settings: GateConfig,
     secret: GateSecret,
+    session_key: Key,
 ) -> Router {
     let gatekeeper = Gatekeeper {
         access,
         lobby,
         settings,
+        session_key,
         failures: FailureWindow::new(MAX_FAILED_CONNECTIONS, LOCKOUT_WINDOW),
     };
     Router::new()
@@ -56,6 +61,7 @@ pub fn router(
         .route(LOBBY, post(enter))
         .route(CHECK_IMAGE, post(check_image))
         .route(CREATE, post(create))
+        .route(CONSOLE_SESSION, post(console_session))
         .with_state(Arc::new(gatekeeper))
         .route_layer(middleware::from_fn(move |request: Request, next: Next| {
             let admitted = secret.admits(
@@ -263,6 +269,35 @@ async fn create(
         })
         .into_response(),
         Err(error) => refused(&error),
+    }
+}
+
+async fn console_session(
+    State(gatekeeper): State<Arc<Gatekeeper>>,
+    request: Result<Json<ConsoleSession>, JsonRejection>,
+) -> Response {
+    let Ok(Json(ConsoleSession { username })) = request else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let lasts = gatekeeper.settings.console_session_secs.get();
+    match gatekeeper.lobby.member(&username).await {
+        Ok(member) => Json(ConsoleSessionMinted::Minted {
+            cookie: session::mint(
+                &gatekeeper.session_key,
+                member.id,
+                Duration::from_secs(lasts),
+            )
+            .into(),
+            expires_in_secs: lasts,
+        })
+        .into_response(),
+        Err(error) => match told(&error) {
+            Some(reason) => Json(ConsoleSessionMinted::Refused {
+                reason: reason.to_owned(),
+            })
+            .into_response(),
+            None => internal_error(&error),
+        },
     }
 }
 

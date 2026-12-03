@@ -1,4 +1,5 @@
 mod channels;
+mod console;
 mod fixture;
 mod herdr;
 mod limits;

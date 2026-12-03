@@ -13,6 +13,8 @@ pub mod host_key;
 mod limits;
 mod link;
 mod lobby;
+#[expect(dead_code)]
+mod member;
 mod relay;
 mod routes;
 mod secret;

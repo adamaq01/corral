@@ -845,6 +845,19 @@ mod tests {
     }
 
     #[test]
+    fn a_console_session_lasts_an_hour_unless_the_front_door_says_otherwise() {
+        let frontdoor = |secs: &str| {
+            format!("{MINIMAL}\n[frontdoor]\nkind = \"gate\"\nconsole_session_secs = {secs}")
+        };
+        let FrontDoor::Gate(gate) = Config::parse(MINIMAL).unwrap().frontdoor;
+        assert_eq!(gate.console_session_secs.get(), 3600);
+        let FrontDoor::Gate(gate) = Config::parse(&frontdoor("600")).unwrap().frontdoor;
+        assert_eq!(gate.console_session_secs.get(), 600);
+        let message = rejection(&frontdoor("0"));
+        assert!(message.contains("expected a nonzero u64"), "{message}");
+    }
+
+    #[test]
     fn reach_is_read_into_configured() {
         let reach = |text: &str| {
             let configured = Config::parse(text).unwrap().configured();

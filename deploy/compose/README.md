@@ -346,8 +346,11 @@ Cloudflare in full, and what each template function gives.
 - The gate holds no state and no key to any sandbox. For each connection it makes a key, starts
   the overlay's OpenSSH in the sandbox as the sandbox user with that key alone allowed, and talks
   to it over the exec's standard input and output: sandboxes listen on no port.
-- Corral's internal listener (port 8081) answers only requests carrying `CORRAL_GATE_SECRET`,
-  which Corral and the gate share. It is on the `corral` network alone.
+- Corral's internal listener (port 8081) is not published and is on the `corral` network alone.
+  Its `/gate` routes answer only requests carrying `CORRAL_GATE_SECRET`, which Corral and the
+  gate share. Beside them it serves the same API as port 8080, for the gate to call as the member
+  of an SSH login with a session Corral mints for it that lasts `console_session_secs` under
+  `[frontdoor]` (3600 by default).
 - Sandboxes join the `corral-sandboxes` network, which Corral creates when it is missing; neither
   Corral nor the gate is on it. Every sandbox on it can reach every other sandbox's ports. Users
   have passwordless sudo inside their own sandbox. Both are accepted for a group of trusted users.
