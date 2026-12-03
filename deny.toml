@@ -11,4 +11,8 @@ ignore = [
   { id = "RUSTSEC-2026-0543", reason = "unmaintained, with no known vulnerability" },
   # astral-tokio-tar comes with testcontainers, in tests alone.
   { id = "RUSTSEC-2026-0440", reason = "unmaintained, in test dependencies only" },
+  # curve25519-dalek 4.1.3's bug is in its AVX-512 backend, which only a nightly cfg or a
+  # target-cpu flag selects; Corral builds on stable with the serial backend. 5.x needs an
+  # ed25519-dalek russh does not take yet.
+  { id = "RUSTSEC-2026-0620", reason = "the AVX-512 backend is never built here" },
 ]
