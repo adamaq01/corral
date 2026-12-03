@@ -291,6 +291,36 @@ async fn a_herdr_core_that_stops_answering_is_let_go_and_its_sandbox_reached_afr
     assert_eq!(names, [&json!("held")], "{listing}");
 }
 
+// Past the 2 MB window of the paused sshd's channel, the gate's write to the core cannot complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_herdr_core_that_takes_no_more_of_a_write_is_let_go_within_seconds() {
+    if !docker_available() {
+        return;
+    }
+    let f = Fixture::new(Limits::default()).await;
+    let mut line = Line::open(&f);
+    line.hello().await;
+
+    container(&f, "pause");
+    let paused = Instant::now();
+    let large = json!({ "padding": "x".repeat(8 << 20) });
+    line.send(2, "server.status", large).await;
+    let lost = line.answer(2).await;
+    let took = paused.elapsed();
+    assert!(took < Duration::from_secs(30), "let go after {took:?}");
+    assert_eq!(lost["error"]["data"]["kind"], "unavailable", "{lost}");
+    container(&f, "unpause");
+
+    let exec = line
+        .call(3, "machine.exec", json!({ "argv": ["echo", "ok"] }))
+        .await;
+    assert_eq!(
+        (&exec["result"]["code"], &exec["result"]["stdout"]),
+        (&json!(0), &json!("b2sK")),
+        "{exec}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_herdr_core_that_answers_the_gates_beat_stays_bridged_through_a_long_call() {
     if !docker_available() {

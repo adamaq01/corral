@@ -41,6 +41,9 @@ const ASK_AFTER: Duration = Duration::from_secs(30);
 /// How long a core may owe an answer before the gate lets it go, as one whose sandbox was
 /// replaced under a stream the engine still holds open.
 const GONE_AFTER: Duration = Duration::from_mins(1);
+/// How long a write to the core may take before the gate lets the core go, as one whose stream
+/// takes no more bytes.
+const WRITE_WITHIN: Duration = Duration::from_secs(10);
 const BEAT_ID: &str = "corral-beat";
 
 /// Whether `command` is the line Herdr's client runs to reach a machine's core, through its
@@ -103,11 +106,30 @@ struct Core {
     greeted: bool,
     /// Since when the core owes an answer, having sent nothing since a call went to it.
     owing: Option<Instant>,
+    /// Whether a write to it did not complete in time, which lets it go.
+    stuck: bool,
 }
 
 impl Core {
-    async fn send(&self, bytes: Vec<u8>) -> bool {
-        self.write.data_bytes(Bytes::from(bytes)).await.is_ok()
+    /// Writes to the core. False once it takes no more: its channel closed, or a write did not
+    /// complete in time and left it stuck.
+    async fn send(&mut self, bytes: Vec<u8>) -> bool {
+        if self.stuck {
+            return false;
+        }
+        let writing = self.write.data_bytes(Bytes::from(bytes));
+        let Ok(written) = tokio::time::timeout(WRITE_WITHIN, writing).await else {
+            self.stuck = true;
+            return false;
+        };
+        written.is_ok()
+    }
+
+    /// Closes the core's channel, unless a write to it already stalled.
+    async fn close(self) {
+        if !self.stuck {
+            let _ = tokio::time::timeout(WRITE_WITHIN, self.write.close()).await;
+        }
     }
 
     /// Sends a call, which the core owes an answer to.
@@ -253,7 +275,7 @@ pub(crate) async fn run(
             }
         },
         Err(unread) => match carried.open_core().await {
-            Some(core) => {
+            Some(mut core) => {
                 let mut sent = unread;
                 sent.push(b'\n');
                 core.send(sent).await;
@@ -320,7 +342,7 @@ impl Line {
                 event = mode.next() => event,
                 _ = beats.tick() => Event::Beat,
             };
-            let carried = match event {
+            let mut carried = match event {
                 Event::Client(Some(ChannelMsg::Data { data })) => {
                     self.from_client.extend_from_slice(&data);
                     self.client_bytes(&mut mode).await
@@ -349,6 +371,10 @@ impl Line {
                     Mode::Raw(_) | Mode::Gone => true,
                 },
             };
+            if matches!(&mode, Mode::Bridged(core) | Mode::Raw(core) if core.stuck) {
+                let reason = format!("a write to it took over {} s", WRITE_WITHIN.as_secs());
+                carried = self.let_go(&mut mode, &reason).await;
+            }
             if !carried {
                 break;
             }
@@ -527,15 +553,8 @@ impl Line {
             return true;
         };
         if silent >= GONE_AFTER {
-            let bridge = core.bridge.clone();
-            info!(
-                username = self.link.username,
-                sandbox = bridge.sandbox.0,
-                silent_s = silent.as_secs(),
-                "the sandbox's Herdr core stopped answering; the gate lets go of its bridge"
-            );
-            self.link.forget_bridge(&bridge).await;
-            return self.core_ended(mode).await;
+            let reason = format!("it owed an answer for {} s", silent.as_secs());
+            return self.let_go(mode, &reason).await;
         }
         if silent >= ASK_AFTER && core.greeted {
             let status =
@@ -543,6 +562,23 @@ impl Line {
             core.send(Frame::rpc(&status).encode()).await;
         }
         true
+    }
+
+    /// Lets go of a core that stopped answering or taking writes, and of its bridge, so that the
+    /// next call reaches the sandbox afresh.
+    async fn let_go(&mut self, mode: &mut Mode, reason: &str) -> bool {
+        let (Mode::Bridged(core) | Mode::Raw(core)) = mode else {
+            return true;
+        };
+        let bridge = core.bridge.clone();
+        info!(
+            username = self.link.username,
+            sandbox = bridge.sandbox.0,
+            reason,
+            "the sandbox's Herdr core stopped answering; the gate lets go of its bridge"
+        );
+        self.link.forget_bridge(&bridge).await;
+        self.core_ended(mode).await
     }
 
     /// The core is gone, as when the sandbox went to sleep under the line: the gate tells the
@@ -664,7 +700,9 @@ impl Line {
                 _ => core.send(frame.encode()).await,
             };
             if !sent {
-                return false;
+                let stuck = core.stuck;
+                *mode = Mode::Bridged(core);
+                return stuck;
             }
         }
         *mode = Mode::Bridged(core);
@@ -748,9 +786,7 @@ impl Line {
 
     async fn end(self, mode: Option<Mode>) {
         match mode {
-            Some(Mode::Bridged(core) | Mode::Raw(core)) => {
-                let _ = core.write.close().await;
-            }
+            Some(Mode::Bridged(core) | Mode::Raw(core)) => core.close().await,
             Some(Mode::Waking { wake, .. }) => wake.abort(),
             Some(Mode::Empty(_) | Mode::Gone) | None => {}
         }
@@ -802,6 +838,7 @@ async fn open_core(bridge: Arc<Bridge>, command: &[u8], env: &[(String, String)]
         buffer: Vec::new(),
         greeted: false,
         owing: None,
+        stuck: false,
     })
 }
 
@@ -868,11 +905,14 @@ async fn wake(
         };
         Some((greeted, Some(subscribed), after))
     };
-    let (hello, subscribed, after) = tokio::time::timeout(HANDSHAKE, handshake)
+    let shaken = tokio::time::timeout(HANDSHAKE, handshake)
         .await
         .ok()
-        .flatten()
-        .ok_or_else(unreachable)?;
+        .flatten();
+    if core.stuck {
+        link.forget_bridge(&core.bridge).await;
+    }
+    let (hello, subscribed, after) = shaken.ok_or_else(unreachable)?;
     Ok(Woken {
         core,
         hello,
