@@ -19,6 +19,7 @@ use corral_core::ports::{
 use corral_core::{Error, Result};
 use corral_engine_docker::{DockerConfig, DockerEngine, DockerStreams};
 use secrecy::{SecretSlice, SecretString};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -862,6 +863,46 @@ async fn a_remake_cut_short_finishes_at_the_next_start() {
     engine.delete(&id).await.unwrap();
     assert!(!exists("container", &name));
     assert!(!exists("container", &replacement));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_into_a_sandbox_ends_when_the_sandbox_is_remade() {
+    let Some(lab) = Lab::open("streamend") else {
+        return;
+    };
+    let engine = lab.engine(10).await;
+    let id = lab.create(&engine, "main").await;
+    let name = container_name(&id);
+    wake(&engine, &id, VariableMap::new()).await;
+    let made = inspect(&name, "{{.Id}}");
+    let argv = ["/opt/corral/libexec/corral-sshd", lab.public_key.as_str()];
+    let mut stream = lab.streams.open(&id, &argv).await.unwrap().compat();
+    let mut banner = [0; 8];
+    stream.read_exact(&mut banner).await.unwrap();
+    assert_eq!(&banner, b"SSH-2.0-");
+    let reading = tokio::spawn(async move {
+        let ended = stream.read_to_end(&mut Vec::new()).await.map(drop);
+        (Instant::now(), ended)
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!reading.is_finished(), "the stream ended on its own");
+
+    let restarted = Instant::now();
+    engine.stop(&id).await.unwrap();
+    let mut larger = spec("main");
+    larger.resources.memory_bytes = Allocation::new(256 << 20, 2 << 30).unwrap();
+    engine
+        .start(&id, Some(&larger), Boot::default(), WAKE)
+        .await
+        .unwrap();
+    assert_ne!(inspect(&name, "{{.Id}}"), made, "the container was remade");
+    let (ended, how) = tokio::time::timeout(Duration::from_mins(1), reading)
+        .await
+        .expect("the stream was still open a minute after the restart")
+        .unwrap();
+    let after = ended.duration_since(restarted);
+    eprintln!("the stream ended {after:?} after the restart began: {how:?}");
+    assert!(after <= Duration::from_secs(15), "it ended {after:?} after");
 }
 
 // On one thread, so that the log captures the engine's work.

@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import { account, expect, freshAccount, signIn, test } from './fixtures';
+import { account, expect, freshAccount, networkSettled, signIn, test } from './fixtures';
 
 test.describe('an admin', () => {
 	test.use({ role: 'admin' });
@@ -30,6 +30,7 @@ test.describe('an admin', () => {
 		await expect(member).toHaveURL('/sandboxes');
 		const created = await member.request.post('/api/sandboxes', { data: { name: 'main' } });
 		expect(created.status(), await created.text()).toBe(201);
+		await networkSettled();
 
 		await page.goto('/admin/sandboxes');
 		const sandboxes = page.getByRole('table', { name: 'All sandboxes' });
@@ -157,6 +158,7 @@ test.describe('an admin', () => {
 		await expect(member).toHaveURL('/sandboxes');
 		const created = await member.request.post('/api/sandboxes', { data: { name: 'probe' } });
 		expect(created.status(), await created.text()).toBe(201);
+		await networkSettled();
 
 		await page.goto('/admin/people');
 		await page.getByRole('table', { name: 'People' }).getByRole('link', { name: 'dana' }).click();
@@ -193,6 +195,7 @@ test.describe('an admin', () => {
 		await rowAction(sandboxes, 'probe.dana', 'Wake');
 		await expect(page.getByText('Woke probe.dana')).toBeVisible();
 		await expect(probe).toContainText('Running');
+		await networkSettled();
 
 		await rowAction(sandboxes, 'probe.dana', 'Delete sandbox…');
 		const confirm = page.getByRole('alertdialog', { name: 'Delete probe.dana?' });

@@ -1,14 +1,17 @@
 //! A whole Corral, as `tests/e2e/compose.sh` runs one. The installer picks the size `roomy` and
 //! the entry `E2E_PLAIN` beside those for new sandboxes, lands in the new sandbox's shell, and
 //! finds both there. A gate restart leaves a sleeping sandbox asleep and a running one running.
-//! Each test is skipped without the variables the script sets for it.
+//! Herdr's line to a sandbox reaches it again once the sandbox is replaced under the line. Each
+//! test is skipped without the variables the script sets for it.
 
 // Shared with the gate's tests, which use all of it.
 #[allow(dead_code)]
 #[path = "../gate/pty.rs"]
 mod pty;
 
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 use pty::Pty;
@@ -99,8 +102,155 @@ async fn a_gate_restart_leaves_every_sandbox_in_the_state_it_was() {
         .await;
 }
 
-/// Runs `docker compose` with `args` in the stack's directory.
-async fn compose(dir: &Path, args: &[&str]) {
+#[tokio::test]
+async fn a_herdr_line_survives_its_sandbox_being_replaced() {
+    let (Some(url), Some(password), Some(stack), Some(config), Some(key)) = (
+        std::env::var_os("CORRAL_E2E_URL"),
+        std::env::var_os("CORRAL_E2E_ADMIN_PASSWORD"),
+        std::env::var_os("CORRAL_E2E_COMPOSE_DIR"),
+        std::env::var_os("CORRAL_E2E_SSH_CONFIG"),
+        std::env::var_os("CORRAL_E2E_SSH_KEY"),
+    ) else {
+        eprintln!("skipped: tests/e2e/compose.sh runs this against its stack");
+        return;
+    };
+    let stack = Path::new(&stack);
+    let api = Api::sign_in(&url.to_string_lossy(), "adam", &password.to_string_lossy()).await;
+    let replaced = json!({ "name": "replaced" });
+    api.call(Method::POST, "/api/sandboxes", Some(replaced))
+        .await;
+    let hc = Hc::new();
+    let via = format!(
+        "ssh -F {} -i {} replaced.adam@corral-e2e",
+        config.to_string_lossy(),
+        key.to_string_lossy()
+    );
+    hc.ok(&["machine", "add", "--name", "replaced", "--via", &via])
+        .await;
+    hc.connected("replaced").await;
+    hc.ok(&[
+        "run", "--on", "replaced", "--bg", "--name", "held", "sleep", "600",
+    ])
+    .await;
+    let exec = ["exec", "--on", "replaced", "echo", "ok"];
+    assert_eq!(hc.ok(&exec).await, "ok");
+    let lines = herdr_lines(&compose(stack, &["logs", "--no-color", "gate"]).await);
+
+    api.call(Method::POST, "/api/sandboxes/replaced/restart", None)
+        .await;
+    let restarted = Instant::now();
+    let mut tried = Vec::new();
+    loop {
+        let left = Duration::from_secs(90).saturating_sub(restarted.elapsed());
+        assert!(
+            !left.is_zero(),
+            "no ok within 90 s of the restart: {tried:?}"
+        );
+        match hc.within(left, &exec).await {
+            Some(ran) if ran.status.success() && ran.stdout == b"ok\n" => break,
+            ran => tried.push(ran),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let logs = compose(stack, &["logs", "--no-color", "gate"]).await;
+    assert!(
+        logs.lines().any(|line| line.contains("replaced.adam")
+            && line.contains("the sandbox's Herdr core went away")),
+        "{logs}"
+    );
+    assert_eq!(herdr_lines(&logs), lines, "Herdr kept its line: {logs}");
+    drop(hc);
+    api.call(Method::DELETE, "/api/sandboxes/replaced", None)
+        .await;
+}
+
+/// How many Herdr lines to `replaced` the gate opened.
+fn herdr_lines(logs: &str) -> usize {
+    logs.lines()
+        .filter(|line| {
+            line.contains("opened a session")
+                && line.contains("replaced.adam")
+                && line.contains("kind=herdr")
+        })
+        .count()
+}
+
+/// Herdr's `hc` with a home of its own, whose server stops once it drops.
+struct Hc {
+    home: tempfile::TempDir,
+}
+
+impl Hc {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(home.path().join("run"))
+            .unwrap();
+        Self { home }
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new("hc");
+        command
+            .args(args)
+            .env("HOME", self.home.path())
+            .env("XDG_RUNTIME_DIR", self.home.path().join("run"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// What `hc` printed, unless it took longer than `limit`.
+    async fn within(&self, limit: Duration, args: &[&str]) -> Option<Output> {
+        let mut command = tokio::process::Command::from(self.command(args));
+        let ran = command.kill_on_drop(true).output();
+        tokio::time::timeout(limit, ran)
+            .await
+            .ok()
+            .map(Result::unwrap)
+    }
+
+    /// What `hc` printed, trimmed, once it succeeded.
+    async fn ok(&self, args: &[&str]) -> String {
+        let ran = self.within(Duration::from_mins(1), args).await;
+        let ran = ran.unwrap_or_else(|| panic!("hc {args:?} took over a minute"));
+        assert!(ran.status.success(), "hc {args:?}: {ran:?}");
+        String::from_utf8_lossy(&ran.stdout).trim().to_owned()
+    }
+
+    /// Waits until Herdr holds a line to `machine`.
+    async fn connected(&self, machine: &str) {
+        let began = Instant::now();
+        loop {
+            let listed: Value =
+                serde_json::from_str(&self.ok(&["machine", "ls", "--json"]).await).unwrap();
+            let machines = listed.get("machines").unwrap_or(&listed);
+            let state = machines
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|listed| listed["name"] == machine)
+                .map(|listed| listed["state"].clone());
+            if state == Some(json!("connected")) {
+                return;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "{machine} is {state:?}"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+impl Drop for Hc {
+    fn drop(&mut self) {
+        let _ = self.command(&["server", "stop"]).output();
+    }
+}
+
+/// Runs `docker compose` with `args` in the stack's directory, and returns what it printed.
+async fn compose(dir: &Path, args: &[&str]) -> String {
     let ran = tokio::process::Command::new("docker")
         .arg("compose")
         .args(args)
@@ -110,6 +260,7 @@ async fn compose(dir: &Path, args: &[&str]) {
         .unwrap();
     let stderr = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "docker compose {args:?}: {stderr}");
+    String::from_utf8_lossy(&ran.stdout).into_owned()
 }
 
 /// Corral's web API, as a person signed in with a local account.

@@ -311,6 +311,9 @@ probes, and the SSH connections that fail or never authenticate.
 Nothing in the logs is a secret or a member's value: no password, token, setup value, query
 string, request body, or anything an SSH session carries.
 
+Each sandbox's pod logs its start and its connector:
+[docs/images.md](../../../docs/images.md#logs) says what they log and how to read it.
+
 ## Operating it
 
 - A sandbox sleeps when its member puts it to sleep (Sleep on its page, or `corral sleep` inside

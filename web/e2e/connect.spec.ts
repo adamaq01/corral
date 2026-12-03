@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from '@playwright/test';
-import { expect, freshAccount, session, signIn, test } from './fixtures';
+import { expect, freshAccount, networkSettled, session, signIn, test } from './fixtures';
 import { overSsh } from './ssh';
 
 const keyDir = mkdtempSync(join(tmpdir(), 'corral-web-connect-'));
@@ -42,6 +42,7 @@ test('connecting to a sandbox not made yet makes it from the account defaults, t
 	await test.step('an ssh:// URI to scratch.gail makes scratch and opens it', async () => {
 		const login = await overSsh(uri('scratch.gail'), key, 'echo here >~/marker; id -un');
 		expect(login, login.stderr).toMatchObject({ code: 0, stdout: 'sandbox' });
+		await networkSettled();
 		await page.goto('/sandboxes/scratch');
 		await expect(page.getByRole('heading', { name: 'scratch' })).toBeVisible();
 		await expect(page.getByText('Local build, again · Roomy')).toBeVisible();

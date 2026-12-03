@@ -2,8 +2,9 @@
 //! MCP servers of `~/.config/corral-agents/mcp.json` and the session's gateway addresses to the
 //! files Claude Code, Codex, Pi and oh-my-pi read. In each file it sets only what Corral owns, its
 //! MCP servers by name and the gateway addresses, and it writes no file it has nothing to change
-//! in. It records the servers it applied and the addresses it wrote to each file, so that a later
-//! start removes those the setup no longer has and no others.
+//! in, and it names the files it writes in the start's log. It records the servers it applied and
+//! the addresses it wrote to each file, so that a later start removes those the setup no longer has
+//! and no others.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{OpenOptions, Permissions};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TomlError};
 
-use crate::session_env;
+use crate::{log, session_env};
 
 const SERVERS: &str = ".config/corral-agents/mcp.json";
 const APPLIED: &str = ".config/corral/agents-applied.json";
@@ -42,6 +43,26 @@ enum Servers<'a> {
         stale: BTreeSet<String>,
     },
     Keep,
+}
+
+impl<'a> Servers<'a> {
+    /// What to do with `servers`, the setup's when they could be read, given the names an earlier
+    /// start `applied`.
+    fn of(servers: Option<&'a Object>, applied: &BTreeSet<String>) -> Self {
+        let Some(set) = servers else {
+            return Self::Keep;
+        };
+        let stale: BTreeSet<String> = applied
+            .iter()
+            .filter(|name| !set.contains_key(*name))
+            .cloned()
+            .collect();
+        if set.is_empty() && stale.is_empty() {
+            Self::Keep
+        } else {
+            Self::Merge { set, stale }
+        }
+    }
 }
 
 /// The gateway addresses Corral wrote to one agent file, each by the variable it came from.
@@ -131,22 +152,7 @@ pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
             ));
         })
         .ok();
-    let action = match &servers {
-        Some(set) => {
-            let stale: BTreeSet<String> = applied
-                .servers
-                .iter()
-                .filter(|name| !set.contains_key(*name))
-                .cloned()
-                .collect();
-            if set.is_empty() && stale.is_empty() {
-                Servers::Keep
-            } else {
-                Servers::Merge { set, stale }
-            }
-        }
-        None => Servers::Keep,
-    };
+    let action = Servers::of(servers.as_ref(), &applied.servers);
     let variables = session_env::parse(&std::fs::read_to_string(session_env).unwrap_or_default());
     let codex_openai = Address::of(OPENAI, &variables, applied.addresses.get(CODEX));
     let pi_anthropic = Address::of(ANTHROPIC, &variables, applied.addresses.get(PI_MODELS));
@@ -158,6 +164,10 @@ pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
     };
     let mut with_servers = Report::new(servers_named.as_deref(), "the MCP servers");
     let mut with_address = Report::new(Some("the gateway address"), "the gateway address");
+    let mut written = Vec::new();
+    let mut track = |file: &str, edited: Result<bool, String>| {
+        edited.map(|wrote| written.extend(wrote.then(|| format!("~/{file}"))))
+    };
 
     if let Servers::Merge { set, stale } = &action {
         for (agent, file) in MCP_JSON {
@@ -165,7 +175,7 @@ pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
                 merge_json(root, set, stale);
                 Ok(())
             });
-            with_servers.record(agent, file, &edited);
+            with_servers.record(agent, file, &track(file, edited));
         }
     }
     let codex = edit_toml(&home.join(CODEX), |document| {
@@ -174,6 +184,7 @@ pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
         }
         codex_address(document, codex_openai);
     });
+    let codex = track(CODEX, codex);
     if !matches!(action, Servers::Keep) {
         with_servers.record("Codex", CODEX, &codex);
     }
@@ -183,6 +194,10 @@ pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
     let pi = edit_json(&home.join(PI_MODELS), |root| {
         pi_addresses(root, [("anthropic", pi_anthropic), ("openai", pi_openai)])
     });
+    let pi = track(PI_MODELS, pi);
+    if let Some(files) = listed(&written) {
+        log::init(&format!("writes the agents' files {files}"));
+    }
     if pi_anthropic.is_set() || pi_openai.is_set() {
         with_address.record("Pi", PI_MODELS, &pi);
         with_address.agents.push("oh-my-pi");
@@ -280,16 +295,23 @@ impl<'a> Report<'a> {
             .into_iter()
             .filter(|agent| self.agents.contains(agent))
             .collect();
-        let applied = self.applied.and_then(|applied| match agents.split_last() {
-            None => None,
-            Some((last, [])) => Some(format!("Applied {applied} to {last}")),
-            Some((last, rest)) => Some(format!(
-                "Applied {applied} to {} and {last}",
-                rest.join(", ")
-            )),
-        });
+        let applied = self
+            .applied
+            .zip(listed(&agents))
+            .map(|(applied, agents)| format!("Applied {applied} to {agents}"));
         applied.into_iter().chain(self.failures)
     }
+}
+
+/// `items` as a sentence lists them, `a, b and c`, if there are any.
+fn listed(items: &[impl AsRef<str>]) -> Option<String> {
+    let (last, rest) = items.split_last()?;
+    let last = last.as_ref();
+    if rest.is_empty() {
+        return Some(last.to_owned());
+    }
+    let rest: Vec<&str> = rest.iter().map(AsRef::as_ref).collect();
+    Some(format!("{} and {last}", rest.join(", ")))
 }
 
 /// Sets or removes `openai_base_url` in Codex's `config.toml` as the address says.
@@ -415,27 +437,28 @@ fn toml_value(json: &Value) -> Option<toml_edit::Value> {
     })
 }
 
-/// Edits the JSON object in `path` and writes it back if that changed it. An absent file is an
-/// empty object, created only if the edit puts something in it.
+/// Edits the JSON object in `path` and writes it back if that changed it, saying whether it did.
+/// An absent file is an empty object, created only if the edit puts something in it.
 fn edit_json(
     path: &Path,
     edit: impl FnOnce(&mut Object) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let before = read(path)?
         .as_deref()
         .map_or_else(|| Ok(Object::new()), json_object)?;
     let mut after = before.clone();
     edit(&mut after)?;
     if after == before {
-        return Ok(());
+        return Ok(false);
     }
     let text = serde_json::to_string_pretty(&after).map_err(|error| error.to_string())?;
-    write(path, &format!("{text}\n"))
+    write(path, &format!("{text}\n")).map(|()| true)
 }
 
 /// Edits the TOML document in `path`, keeping its formatting, and writes it back if that changed
-/// it. An absent file is an empty document, created only if the edit puts something in it.
-fn edit_toml(path: &Path, edit: impl FnOnce(&mut DocumentMut)) -> Result<(), String> {
+/// it, saying whether it did. An absent file is an empty document, created only if the edit puts
+/// something in it.
+fn edit_toml(path: &Path, edit: impl FnOnce(&mut DocumentMut)) -> Result<bool, String> {
     let before = read(path)?.unwrap_or_default();
     let mut document: DocumentMut = before
         .parse()
@@ -443,9 +466,9 @@ fn edit_toml(path: &Path, edit: impl FnOnce(&mut DocumentMut)) -> Result<(), Str
     edit(&mut document);
     let after = document.to_string();
     if after == before {
-        return Ok(());
+        return Ok(false);
     }
-    write(path, &after)
+    write(path, &after).map(|()| true)
 }
 
 /// Why `text` is not valid TOML, in one line. TOML's own display quotes the line, which may hold

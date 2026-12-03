@@ -431,6 +431,9 @@ files and probes, and the SSH connections that fail or never authenticate.
 Nothing in the logs is a secret or a member's value: no password, token, setup value, query
 string, request body, or anything an SSH session carries.
 
+Each sandbox's containers log its start and its connector:
+[docs/images.md](../../docs/images.md#logs) says what they log and how to read it.
+
 ## Optional adapters
 
 The defaults are SQLite, local accounts and the Docker engine. Each can be swapped in

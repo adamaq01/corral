@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { request, type Page, type Route } from '@playwright/test';
-import { expect, freshAccount, session, signIn, test } from './fixtures';
+import { expect, freshAccount, networkSettled, session, signIn, test } from './fixtures';
 
 /** Holds the requests to `path` until `release` is called, then lets them reach Corral. */
 async function hold(page: Page, path: string) {
@@ -40,6 +40,7 @@ test('the sandbox page and the list keep up with a power action while it runs an
 	await expect(page).toHaveURL('/sandboxes');
 	const sandbox = await page.request.post('/api/sandboxes', { data: { name: 'main' } });
 	expect(sandbox.status(), await sandbox.text()).toBe(201);
+	await networkSettled();
 
 	const badge = (scope: Page | ReturnType<Page['getByRole']>, state: string) =>
 		scope.getByText(state, { exact: true });
@@ -78,6 +79,7 @@ test('the sandbox page and the list keep up with a power action while it runs an
 		await expect(badge(row, 'Sleeping')).toBeVisible();
 		release();
 		await expect(badge(row, 'Running')).toBeVisible({ timeout: 90_000 });
+		await networkSettled();
 	});
 
 	await test.step('a setup change marks the running sandbox until a restart', async () => {
@@ -110,6 +112,7 @@ test('the sandbox page and the list keep up with a power action while it runs an
 		await row.getByRole('button', { name: 'Restart main' }).click();
 		await expect(row).not.toContainText('Restart to apply', { timeout: 90_000 });
 		await expect(badge(row, 'Running')).toBeVisible({ timeout: 90_000 });
+		await networkSettled();
 
 		await page.goto('/sandboxes/main');
 		await expect(badge(page, 'Running')).toBeVisible();
@@ -157,6 +160,7 @@ test('a sandbox made with reach waits on its address, and reach past the allowan
 		expect((await answer.json()).reach).toMatchObject(asked);
 		await expect(page).toHaveURL('/sandboxes/web');
 		await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
+		await networkSettled();
 		const web = await page.request.get('/api/sandboxes/web');
 		expect((await web.json()).reach).toMatchObject(asked);
 
@@ -195,6 +199,7 @@ test('reach asked for on the sandbox page waits for a restart, sleeps with it, a
 		await expect(page).toHaveURL('/sandboxes');
 		const sandbox = await page.request.post('/api/sandboxes', { data: { name: 'main' } });
 		expect(sandbox.status(), await sandbox.text()).toBe(201);
+		await networkSettled();
 		await page.goto('/sandboxes/main');
 		await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
 
@@ -225,6 +230,7 @@ test('reach asked for on the sandbox page waits for a restart, sleeps with it, a
 				timeout: 90_000
 			});
 			await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
+			await networkSettled();
 			await expect(stale).toHaveCount(0);
 			await expect(card).not.toContainText('Restart to apply');
 			await expect(card.getByRole('list', { name: 'Ports' })).toHaveText(port);
@@ -276,6 +282,7 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 		await expect(page).toHaveURL('/sandboxes');
 		const sandbox = await page.request.post('/api/sandboxes', { data: { name: 'main' } });
 		expect(sandbox.status(), await sandbox.text()).toBe(201);
+		await networkSettled();
 		await page.goto('/sandboxes/main');
 		await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
 

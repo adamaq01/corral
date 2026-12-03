@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { request, type APIRequestContext, type Page } from '@playwright/test';
-import { expect, freshAccount, session, signIn, test } from './fixtures';
+import { expect, freshAccount, networkSettled, session, signIn, test } from './fixtures';
 
 /** Signs `page` in as a new member, whose deletion at the end takes their sandboxes with it. */
 async function newMember(page: Page, baseURL: string | undefined, username: string) {
@@ -86,6 +86,7 @@ test('a deletion corral delete scheduled shows with a Cancel button that keeps t
 	expect(allowed.ok(), await allowed.text()).toBe(true);
 	const created = await page.request.post('/api/sandboxes', { data: { name: 'main' } });
 	expect(created.status(), await created.text()).toBe(201);
+	await networkSettled();
 	await page.goto('/sandboxes/main');
 	await expect(page.getByText('Running', { exact: true })).toBeVisible({ timeout: 90_000 });
 

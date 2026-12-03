@@ -3,7 +3,8 @@
 # smoke, the default, checks the stack comes up, sign-in, SSH, refusals, reach, the setup,
 # corral-new, persistence across restarts, the console on lines and deletion. all adds, in the
 # same stack, Herdr, the installer on a terminal, the corral command inside a sandbox, a gate
-# restart that leaves every sandbox as it was, and a slow wake.
+# restart that leaves every sandbox as it was, a Herdr line across a restart of its sandbox, and a
+# slow wake.
 # CORRAL_SERVER_IMAGE, CORRAL_SANDBOX_IMAGE and CORRAL_OVERLAY_IMAGE name prebuilt images; when
 # unset, this checkout's are built (tests/checkout.sh). The stack, its networks and its ports are
 # CORRAL_RUN_ID's, so runs with different ids share a Docker host.
@@ -585,6 +586,13 @@ if [[ "$part" == all ]]; then
     --package corral-frontdoor-gate --test stack >>"$log" 2>&1 \
     || fail "a gate restart with a sandbox asleep: $(tail -n 40 "$log")"
   ok "a gate restart left a sleeping sandbox asleep and a running one running for a minute"
+
+  CORRAL_E2E_URL=$base CORRAL_E2E_ADMIN_PASSWORD=$admin_password CORRAL_E2E_COMPOSE_DIR=$work \
+    CORRAL_E2E_SSH_CONFIG=$work/ssh_config CORRAL_E2E_SSH_KEY=$work/keys/adam \
+    cargo test --quiet --manifest-path "$repo/Cargo.toml" --all-features \
+    --package corral-frontdoor-gate --test stack a_herdr_line_survives_its_sandbox_being_replaced \
+    >>"$log" 2>&1 || fail "a Herdr line across a restart of its sandbox: $(tail -n 40 "$log")"
+  ok "a Herdr line to a sandbox restarted through the API reached it again over the same line"
 
   # A wake deadline a slow wake can exceed. The bind mount follows config.toml's inode, so it is
   # rewritten in place.

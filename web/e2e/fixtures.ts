@@ -1,4 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, test as base, type APIRequestContext, type Page } from '@playwright/test';
 import type {
 	HostnamePreview,
@@ -23,7 +25,8 @@ export function session(role: Role): string {
 
 /**
  * Makes a local account of `role` through `admin`, a context signed in as an admin, first deleting
- * any account of that username with its user and all they own, so a test run again starts clean.
+ * any account of that username with its user and all they own, so a test run again starts clean,
+ * and waits for the network to settle after any sandboxes the deletion removed.
  */
 export async function freshAccount(admin: APIRequestContext, account: Account, role: Role) {
 	const deleted = await admin.delete(
@@ -32,6 +35,55 @@ export async function freshAccount(admin: APIRequestContext, account: Account, r
 	expect([204, 404], await deleted.text()).toContain(deleted.status());
 	const created = await admin.post('/auth/local/accounts', { data: { ...account, role } });
 	expect(created.ok(), await created.text()).toBe(true);
+	await networkSettled();
+}
+
+/**
+ * Waits until the host's network interfaces have settled after a sandbox started or went away.
+ * Chromium fails the loads in flight when they change, both as Docker adds or removes a sandbox's
+ * interface and a second or two after it adds one, when the IPv6 address the interface got leaves
+ * duplicate address detection.
+ */
+export async function networkSettled() {
+	const quietMs = 500;
+	const deadline = Date.now() + 20_000;
+	let last = interfaces();
+	let changedAt = Date.now();
+	while (last && (last.tentative || Date.now() - changedAt < quietMs)) {
+		if (Date.now() > deadline) {
+			throw new Error(`the host's network interfaces kept changing for 20s:\n${last.listing}`);
+		}
+		await sleep(50);
+		const now = interfaces();
+		if (now?.listing !== last.listing) {
+			last = now;
+			changedAt = Date.now();
+		}
+	}
+}
+
+/**
+ * The host's interfaces and IPv6 addresses, and whether any address is still tentative, or null
+ * on a host that lists none, such as macOS, where Docker's interfaces stay inside its VM.
+ */
+function interfaces(): { listing: string; tentative: boolean } | null {
+	let links: string[];
+	try {
+		links = readdirSync('/sys/class/net');
+	} catch {
+		return null;
+	}
+	let addresses = '';
+	try {
+		addresses = readFileSync('/proc/net/if_inet6', 'utf8');
+	} catch {
+		// IPv6 is off, so only the interfaces themselves change.
+	}
+	const IFA_F_TENTATIVE = 0x40;
+	const tentative = addresses
+		.split('\n')
+		.some((line) => (Number.parseInt(line.trim().split(/\s+/)[4], 16) & IFA_F_TENTATIVE) !== 0);
+	return { listing: `${links.sort().join(' ')}\n${addresses}`, tentative };
 }
 
 /** Fills in the sign-in page's password form. */
@@ -66,7 +118,7 @@ export async function previewing(
 
 export type HarnessOptions = {
 	role: Role | null;
-	/** Clicks Retry once when Corral could not load a page, for a load Chromium dropped in flight. */
+	/** Clicks Retry each time Corral could not load a page, for loads Chromium dropped in flight. */
 	retryLostLoads: boolean;
 };
 
@@ -89,8 +141,7 @@ export const test = base.extend<HarnessOptions>({
 		if (retryLostLoads) {
 			await page.addLocatorHandler(
 				page.getByRole('heading', { name: 'Corral could not load this page' }),
-				() => page.getByRole('button', { name: 'Retry' }).click(),
-				{ times: 1 }
+				() => page.getByRole('button', { name: 'Retry' }).click()
 			);
 		}
 		await use(page);

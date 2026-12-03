@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use corral_core::domain::{Sandbox, SandboxId, User};
 use corral_core::fakes::{World, links};
+use corral_core::ports::SandboxStreams;
 use corral_engine_docker::DockerStreams;
 use corral_frontdoor_gate::{Gate, GateConfig, GateSecret, Limits, ServerClient, router};
 use serde_json::Value;
@@ -161,20 +162,30 @@ impl Drop for Container {
 impl Fixture {
     /// Adam, with a registered key and a sandbox `main` running in a real container.
     pub async fn new(limits: Limits) -> Self {
-        Self::with(limits, true, CONSOLE_SESSION_SECS).await
+        Self::with(limits, true, docker_streams(), CONSOLE_SESSION_SECS).await
     }
 
     /// Adam, as `new`, with `main` known only to the fakes.
     pub async fn without_container(limits: Limits) -> Self {
-        Self::with(limits, false, CONSOLE_SESSION_SECS).await
+        Self::with(limits, false, docker_streams(), CONSOLE_SESSION_SECS).await
+    }
+
+    /// Adam, as `new`, the gate reaching `main` through `streams`.
+    pub async fn with_streams(streams: Arc<dyn SandboxStreams>) -> Self {
+        Self::with(Limits::default(), true, streams, CONSOLE_SESSION_SECS).await
     }
 
     /// As `without_container`, with console sessions that last `secs`.
     pub async fn with_console_sessions_of(secs: u64) -> Self {
-        Self::with(Limits::default(), false, secs).await
+        Self::with(Limits::default(), false, docker_streams(), secs).await
     }
 
-    async fn with(limits: Limits, container: bool, console_session_secs: u64) -> Self {
+    async fn with(
+        limits: Limits,
+        container: bool,
+        streams: Arc<dyn SandboxStreams>,
+        console_session_secs: u64,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let world = World::new();
         let adam = world.member("adam").await;
@@ -220,7 +231,6 @@ impl Fixture {
             russh::keys::decode_secret_key(&host_key.to_openssh(LineEnding::LF).unwrap(), None)
                 .unwrap();
         let server = ServerClient::new(&internal, secret, Duration::from_secs(5)).unwrap();
-        let streams = Arc::new(DockerStreams::connect().unwrap());
         let shutdown = CancellationToken::new();
         let serving = Gate::new(host_key, server, streams, limits);
         tokio::spawn(serving.serve(listener, shutdown.clone()));
@@ -326,6 +336,10 @@ impl Fixture {
             took: began.elapsed(),
         }
     }
+}
+
+pub fn docker_streams() -> Arc<dyn SandboxStreams> {
+    Arc::new(DockerStreams::connect().unwrap())
 }
 
 pub fn write_private(path: &Path, key: &PrivateKey) {
