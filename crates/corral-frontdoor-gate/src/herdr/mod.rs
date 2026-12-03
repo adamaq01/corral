@@ -565,7 +565,8 @@ impl Line {
     }
 
     /// Lets go of a core that stopped answering or taking writes, and of its bridge, so that the
-    /// next call reaches the sandbox afresh.
+    /// next call reaches the sandbox afresh. What the client sent behind a write that stalled goes
+    /// to the empty core.
     async fn let_go(&mut self, mode: &mut Mode, reason: &str) -> bool {
         let (Mode::Bridged(core) | Mode::Raw(core)) = mode else {
             return true;
@@ -578,7 +579,7 @@ impl Line {
             "the sandbox's Herdr core stopped answering; the gate lets go of its bridge"
         );
         self.link.forget_bridge(&bridge).await;
-        self.core_ended(mode).await
+        self.core_ended(mode).await && self.client_bytes(mode).await
     }
 
     /// The core is gone, as when the sandbox went to sleep under the line: the gate tells the

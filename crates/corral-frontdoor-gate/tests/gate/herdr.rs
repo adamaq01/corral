@@ -85,13 +85,11 @@ impl Line {
 
     /// Calls `method` on channel 0.
     async fn send(&mut self, id: u64, method: &str, params: Value) {
-        let call = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let payload = call.to_string().into_bytes();
-        let mut frame = 0_u32.to_le_bytes().to_vec();
-        frame.push(0);
-        frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-        frame.extend_from_slice(&payload);
-        self.to_core.write_all(&frame).await.unwrap();
+        self.write(&call(id, method, &params)).await;
+    }
+
+    async fn write(&mut self, bytes: &[u8]) {
+        self.to_core.write_all(bytes).await.unwrap();
     }
 
     /// The answer to the call `id`.
@@ -156,6 +154,17 @@ fn container(f: &Fixture, action: &str) {
         .output()
         .unwrap();
     assert!(done.status.success(), "docker {action}: {done:?}");
+}
+
+/// A call to `method` on channel 0, framed.
+fn call(id: u64, method: &str, params: &Value) -> Vec<u8> {
+    let call = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let payload = call.to_string().into_bytes();
+    let mut frame = 0_u32.to_le_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame
 }
 
 /// Docker's streams into the sandbox, each taking no more writes past its first MB, as a stream
@@ -403,6 +412,34 @@ async fn every_call_held_through_a_wake_is_answered_when_its_forward_stalls() {
         status["result"]["pid"], 0,
         "the gate answers as the empty core: {status}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_that_came_with_a_stalled_forward_are_still_answered() {
+    if !docker_available() {
+        return;
+    }
+    let f = Fixture::with_streams(Arc::new(Stalling(docker_streams()))).await;
+    let mut line = Line::open(&f);
+    line.hello().await;
+
+    let padding = json!({ "padding": "x".repeat(8 << 20) });
+    let large = call(2, "server.status", &padding);
+    let (head, tail) = large.split_at(large.len() - 16);
+    line.write(head).await;
+    // Once ssh sent the head, the tail and both calls after it reach the gate in one message.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut rest = tail.to_vec();
+    rest.extend(call(3, "server.status", &json!({})));
+    rest.extend(call(4, "terminal.list", &json!({})));
+    line.write(&rest).await;
+
+    let lost = line.answer(2).await;
+    assert_eq!(lost["error"]["data"]["kind"], "unavailable", "{lost}");
+    let status = line.answer(3).await;
+    assert_eq!(status["result"]["pid"], 0, "{status}");
+    let listing = line.answer(4).await;
+    assert_eq!(listing["result"]["terminals"], json!([]), "{listing}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
