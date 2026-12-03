@@ -131,15 +131,22 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
 }
 
 /// Exposes `port`, or changes who may open it when it is already at a public hostname and `how`
-/// names an audience.
+/// names an audience, which then takes no `--https`.
 fn expose(corral: &impl Corral, port: Port, how: &ExposeHow) -> Result<String, String> {
     if let ExposeHow::Hostname {
+        origin,
         audience: Some(audience),
-        ..
     } = how
     {
         let sandbox = expect(corral.get("/api/sandbox")?, 200)?;
         if exposure_of(&sandbox, port)["kind"] == "hostname" {
+            if matches!(origin, Origin::Https { .. }) {
+                return Err(
+                    "--https and --insecure set how a port is exposed; to change who may \
+                     open an exposed port, give only --only-me, --anyone or --share"
+                        .to_owned(),
+                );
+            }
             let path = format!("{}/audience", exposed_path(port));
             expect(corral.put(&path, &json!(audience))?, 200)?;
             return Ok(format!("{port} is now open to {}", audience.who()));
@@ -792,6 +799,35 @@ mod tests {
             Err("not the token of a running sandbox".to_owned())
         );
         assert_eq!(calls, ["GET /api/sandbox"]);
+    }
+
+    #[test]
+    fn an_audience_change_takes_no_https() {
+        let exposed = exposing(
+            running(),
+            json!([at_hostname(8443, "adam.corral.example", "only-me", false)]),
+            Value::Null,
+        );
+        for insecure in [false, true] {
+            let how = ExposeHow::Hostname {
+                origin: Origin::Https { insecure },
+                audience: Some(Audience::Anyone),
+            };
+            let (outcome, calls) = ran(
+                &Command::Expose(tcp(8443), how),
+                &Fake::answering(200, exposed.clone()),
+            );
+            assert_eq!(
+                outcome,
+                Err(
+                    "--https and --insecure set how a port is exposed; to change who may open \
+                     an exposed port, give only --only-me, --anyone or --share"
+                        .to_owned()
+                ),
+                "{insecure}"
+            );
+            assert_eq!(calls, ["GET /api/sandbox"]);
+        }
     }
 
     #[test]
