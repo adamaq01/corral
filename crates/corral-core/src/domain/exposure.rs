@@ -117,6 +117,9 @@ pub enum Exposure {
         audience: Audience,
         hostname: Hostname,
         pending: bool,
+        /// Its audience changed since it was last published, so the tunnel still lets in the
+        /// one before.
+        audience_pending: bool,
         removing: bool,
     },
     /// At the sandbox's private address, which members reach through WARP.
@@ -368,6 +371,7 @@ mod tests {
             audience: Audience::OnlyMe,
             hostname: Hostname::parse(name).unwrap(),
             pending: true,
+            audience_pending: false,
             removing: false,
         }
     }

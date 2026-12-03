@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::Poll;
 
 use async_trait::async_trait;
@@ -36,9 +36,10 @@ type Matching = fn(&TunnelCall) -> bool;
 /// Tunnels that reach nothing: it records every call, a failed one too, and keeps one tunnel
 /// per name until it is deleted and one Access application per public hostname that is not open
 /// to everyone. Each call gives way once, as a call over the network would, so calls made at the
-/// same moment interleave.
+/// same moment interleave. It takes groups once a test says so.
 pub struct MemoryTunnels {
     domain: String,
+    takes_groups: AtomicBool,
     calls: Mutex<Vec<TunnelCall>>,
     tunnels: Mutex<Vec<(String, TunnelRef)>>,
     created: AtomicU64,
@@ -53,6 +54,7 @@ impl MemoryTunnels {
     pub fn new(domain: &str) -> Self {
         Self {
             domain: domain.to_owned(),
+            takes_groups: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
             tunnels: Mutex::new(Vec::new()),
             created: AtomicU64::new(0),
@@ -60,6 +62,10 @@ impl MemoryTunnels {
             applications_made: AtomicU64::new(0),
             failing: Mutex::new(None),
         }
+    }
+
+    pub fn set_takes_groups(&self, takes: bool) {
+        self.takes_groups.store(takes, Ordering::SeqCst);
     }
 
     #[must_use]
@@ -127,6 +133,10 @@ fn token_of(tunnel: &TunnelRef) -> TunnelToken {
 impl Tunnels for MemoryTunnels {
     fn domain(&self) -> &str {
         &self.domain
+    }
+
+    fn takes_groups(&self) -> bool {
+        self.takes_groups.load(Ordering::SeqCst)
     }
 
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)> {

@@ -21,7 +21,7 @@ macro_rules! select {
              s.reach_ports, s.reach_changed_at, s.reach_applied, s.connector_applied, \
              s.tunnel_id, s.tunnel_token_secret, s.tunnel_phase, s.private_address, \
              s.ingress_version, s.ingress_pending, e.port, e.protocol, e.kind, e.origin, \
-             e.insecure, e.audience, e.hostname, e.pending, e.removing \
+             e.insecure, e.audience, e.hostname, e.pending, e.audience_pending, e.removing \
              from sandboxes s left join exposures e on e.sandbox_id = s.id ",
             $filter,
             " order by s.created_at, s.id, e.port, e.protocol"
@@ -36,8 +36,8 @@ const SET_EXPOSURE_COLUMNS: &str = "update sandboxes set tunnel_id = $2, tunnel_
 
 /// One exposure of the sandbox `$1`.
 const INSERT_EXPOSURE: &str = "insert into exposures (sandbox_id, port, protocol, kind, origin, \
-     insecure, audience, hostname, pending, removing) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+     insecure, audience, hostname, pending, audience_pending, removing) \
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
 
 #[derive(sqlx::FromRow)]
 struct SandboxRow {
@@ -77,6 +77,7 @@ struct ExposureRow {
     audience: Option<String>,
     hostname: Option<String>,
     pending: Option<bool>,
+    audience_pending: Option<bool>,
     removing: Option<bool>,
 }
 
@@ -175,13 +176,22 @@ fn unreadable(column: &str, value: &str) -> Error {
 
 impl ExposureRow {
     fn into_exposure(self) -> Result<Option<Exposure>> {
-        let (Some(number), Some(protocol), Some(kind), Some(pending), Some(removing)) = (
+        let (
+            Some(number),
+            Some(protocol),
+            Some(kind),
+            Some(pending),
+            Some(audience_pending),
+            Some(removing),
+        ) = (
             self.port,
             self.protocol,
             self.kind,
             self.pending,
+            self.audience_pending,
             self.removing,
-        ) else {
+        )
+        else {
             return Ok(None);
         };
         let port = parsed("exposed port", u16::try_from(number))?;
@@ -211,6 +221,7 @@ impl ExposureRow {
                     audience,
                     hostname: parsed("hostname", Hostname::parse(&hostname))?,
                     pending,
+                    audience_pending,
                     removing,
                 }))
             }
@@ -220,6 +231,7 @@ impl ExposureRow {
 }
 
 /// An exposure as its row holds it.
+#[allow(clippy::struct_excessive_bools)]
 struct ExposureColumns<'a> {
     port: i32,
     protocol: String,
@@ -229,6 +241,7 @@ struct ExposureColumns<'a> {
     audience: Option<String>,
     hostname: Option<&'a str>,
     pending: bool,
+    audience_pending: bool,
     removing: bool,
 }
 
@@ -248,6 +261,7 @@ impl<'a> ExposureColumns<'a> {
                 audience: None,
                 hostname: None,
                 pending: *pending,
+                audience_pending: false,
                 removing: *removing,
             },
             Exposure::Hostname {
@@ -255,6 +269,7 @@ impl<'a> ExposureColumns<'a> {
                 audience,
                 hostname,
                 pending,
+                audience_pending,
                 removing,
                 ..
             } => {
@@ -274,6 +289,7 @@ impl<'a> ExposureColumns<'a> {
                     ),
                     hostname: Some(hostname.as_str()),
                     pending: *pending,
+                    audience_pending: *audience_pending,
                     removing: *removing,
                 }
             }
@@ -434,6 +450,7 @@ impl Store {
                     .bind(&row.audience)
                     .bind(row.hostname)
                     .bind(row.pending)
+                    .bind(row.audience_pending)
                     .bind(row.removing)
                     .execute(&mut *tx)
                     .await?;

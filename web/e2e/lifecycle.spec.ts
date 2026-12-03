@@ -319,6 +319,7 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 						origin: 'http',
 						insecure: false,
 						audience: 'anyone',
+						share: null,
 						pending: false,
 						removing: false
 					}

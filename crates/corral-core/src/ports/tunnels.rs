@@ -53,6 +53,9 @@ pub enum Allowed {
 pub trait Tunnels: Send + Sync {
     /// The domain every public hostname is under, such as `corral.example`.
     fn domain(&self) -> &str;
+    /// Whether `publish` can let in the members of an identity provider's group, which needs the
+    /// login methods whose groups claim it reads.
+    fn takes_groups(&self) -> bool;
     /// Creates the tunnel `name`, or returns the one that already has that name, with its token.
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)>;
     /// Sets the tunnel's ingress to `rules`, in place of the rules it had, and succeeds when the

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::dto::{
-    AllowanceChange, CatalogChangeDto, CatalogDto, CatalogSettings, ConfirmDeletion,
-    DeleteFromInside, ExposeChange, HostnamePreviewRequest, HostnamePreviewsDto,
+    AllowanceChange, AudienceChange, CatalogChangeDto, CatalogDto, CatalogSettings,
+    ConfirmDeletion, DeleteFromInside, ExposeChange, HostnamePreviewRequest, HostnamePreviewsDto,
     HostnameTemplatesChange, KeyDto, LimitsChangeDto, LimitsSettings, Me, NewKey, OwnedSandbox,
     PublicSettingsChangeDto, PublicSettingsDto, ReachSettingsChangeDto, ReachSettingsDto,
     RegistriesSettings, RegistryChangeDto, SandboxDetailsDto, SandboxDto, ScheduledDeletion,
@@ -43,6 +43,7 @@ impl TypeScript {
             .add::<SandboxStatus>()
             .add::<ReachRequest>()
             .add::<ExposeChange>()
+            .add::<AudienceChange>()
             .add::<Wake>()
             .add::<ConfirmDeletion>()
             .add::<ScheduledDeletion>()

@@ -6,9 +6,10 @@ use corral_core::app::{
     SandboxDetails, SandboxReach, SandboxView, SizePreset, Source, UserDefaults,
 };
 use corral_core::domain::{
-    Allocation, Audience, Exposure, Exposures, Handle, HostnamePreview, HostnameTemplates,
-    ImageKey, Origin, PictureUrl, Port, Repository, Resources, Role, SandboxName, SandboxStatus,
-    SizeKey, SshKey, SshUsername, User, UserStatus, bytes, cpu_millis, format_bytes, format_cpu,
+    Allocation, Audience, Email, Exposure, Exposures, GroupName, Handle, HostnamePreview,
+    HostnameTemplates, ImageKey, Origin, PictureUrl, Port, Repository, Resources, Role,
+    SandboxName, SandboxStatus, Share, SizeKey, SshKey, SshUsername, User, UserStatus, bytes,
+    cpu_millis, format_bytes, format_cpu,
 };
 use corral_core::ports::{EngineEvent, EventKind, Fact};
 use corral_core::{Error, Result};
@@ -268,6 +269,8 @@ pub(crate) struct ExposedPort {
     /// An HTTPS origin whose certificate goes unchecked.
     insecure: bool,
     audience: Option<AudienceDto>,
+    /// Who a "people" hostname is shared with besides its owner.
+    share: Option<ShareDto>,
     /// Not set up on the tunnel yet, or not yet taken off it.
     pending: bool,
     /// Being taken off the tunnel.
@@ -284,6 +287,7 @@ impl From<&Exposure> for ExposedPort {
                 hostname,
                 pending,
                 removing,
+                ..
             } => Self {
                 port: *port,
                 kind: ExposureKind::Hostname,
@@ -293,10 +297,14 @@ impl From<&Exposure> for ExposedPort {
                     Origin::Https { .. } => OriginDto::Https,
                 }),
                 insecure: matches!(origin, Origin::Https { insecure: true }),
-                audience: match audience {
-                    Audience::OnlyMe => Some(AudienceDto::OnlyMe),
-                    Audience::People(_) => None,
-                    Audience::Anyone => Some(AudienceDto::Anyone),
+                audience: Some(match audience {
+                    Audience::OnlyMe => AudienceDto::OnlyMe,
+                    Audience::People(_) => AudienceDto::People,
+                    Audience::Anyone => AudienceDto::Anyone,
+                }),
+                share: match audience {
+                    Audience::People(share) => Some(ShareDto::from(share)),
+                    Audience::OnlyMe | Audience::Anyone => None,
                 },
                 pending: *pending || *removing,
                 removing: *removing,
@@ -312,6 +320,7 @@ impl From<&Exposure> for ExposedPort {
                 origin: None,
                 insecure: false,
                 audience: None,
+                share: None,
                 pending: *pending || *removing,
                 removing: *removing,
             },
@@ -336,13 +345,80 @@ pub(crate) enum OriginDto {
     Https,
 }
 
-/// Who may open a public hostname: its owner, by the email address of their account, or anyone.
+/// Who may open a public hostname: its owner, by the email address of their account; its owner
+/// and the people it is shared with; or anyone.
 #[derive(Clone, Copy, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(rename = "Audience")]
 pub(crate) enum AudienceDto {
     OnlyMe,
+    People,
     Anyone,
+}
+
+/// Who a "people" hostname is shared with besides its owner: email addresses, groups of the
+/// identity provider, and members by handle.
+#[derive(Default, Serialize, Deserialize, TS)]
+#[ts(rename = "Share")]
+pub(crate) struct ShareDto {
+    emails: Vec<String>,
+    groups: Vec<String>,
+    members: Vec<String>,
+}
+
+impl From<&Share> for ShareDto {
+    fn from(share: &Share) -> Self {
+        Self {
+            emails: share.emails().iter().map(ToString::to_string).collect(),
+            groups: share.groups().iter().map(ToString::to_string).collect(),
+            members: share.members().iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// The audience as `audience` and `share` say, which only "people" takes.
+fn audience_of(audience: AudienceDto, share: Option<ShareDto>) -> Result<Audience> {
+    match (audience, share) {
+        (AudienceDto::People, share) => {
+            let share = share.unwrap_or_default();
+            Ok(Audience::People(Share::new(
+                share
+                    .emails
+                    .iter()
+                    .map(|email| Email::parse(email))
+                    .collect::<Result<_>>()?,
+                share
+                    .groups
+                    .iter()
+                    .map(|group| GroupName::parse(group))
+                    .collect::<Result<_>>()?,
+                share
+                    .members
+                    .iter()
+                    .map(|member| Handle::parse(member))
+                    .collect::<Result<_>>()?,
+            )?))
+        }
+        (AudienceDto::OnlyMe, None) => Ok(Audience::OnlyMe),
+        (AudienceDto::Anyone, None) => Ok(Audience::Anyone),
+        (AudienceDto::OnlyMe | AudienceDto::Anyone, Some(_)) => Err(Error::Invalid(
+            "only the \"people\" audience takes a share".to_owned(),
+        )),
+    }
+}
+
+/// Who may open a public hostname from now on.
+#[derive(Deserialize, TS)]
+pub(crate) struct AudienceChange {
+    audience: AudienceDto,
+    #[ts(optional)]
+    share: Option<ShareDto>,
+}
+
+impl AudienceChange {
+    pub(crate) fn parse(self) -> Result<Audience> {
+        audience_of(self.audience, self.share)
+    }
 }
 
 /// A port to expose: at a public hostname, over HTTP to "Only me" unless it says otherwise, or
@@ -358,13 +434,19 @@ pub(crate) struct ExposeChange {
     insecure: Option<bool>,
     #[ts(optional)]
     audience: Option<AudienceDto>,
+    #[ts(optional)]
+    share: Option<ShareDto>,
 }
 
 impl ExposeChange {
     pub(crate) fn parse(self) -> Result<(Port, ExposeHow)> {
         let how = match self.kind {
             ExposureKind::Private => {
-                if self.origin.is_some() || self.insecure.is_some() || self.audience.is_some() {
+                if self.origin.is_some()
+                    || self.insecure.is_some()
+                    || self.audience.is_some()
+                    || self.share.is_some()
+                {
                     return Err(Error::Invalid(
                         "a private port takes no origin, insecure or audience".to_owned(),
                     ));
@@ -380,10 +462,8 @@ impl ExposeChange {
                     }
                     OriginDto::Http => Origin::Http,
                 };
-                let audience = match self.audience.unwrap_or(AudienceDto::OnlyMe) {
-                    AudienceDto::OnlyMe => Audience::OnlyMe,
-                    AudienceDto::Anyone => Audience::Anyone,
-                };
+                let audience =
+                    audience_of(self.audience.unwrap_or(AudienceDto::OnlyMe), self.share)?;
                 ExposeHow::Hostname { origin, audience }
             }
         };

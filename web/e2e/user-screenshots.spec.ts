@@ -44,6 +44,7 @@ const exposures: Exposures = {
 			origin: null,
 			insecure: false,
 			audience: null,
+			share: null,
 			pending: false,
 			removing: false
 		},
@@ -54,6 +55,7 @@ const exposures: Exposures = {
 			origin: 'http',
 			insecure: false,
 			audience: 'only-me',
+			share: null,
 			pending: false,
 			removing: false
 		},
@@ -64,6 +66,7 @@ const exposures: Exposures = {
 			origin: 'https',
 			insecure: true,
 			audience: 'anyone',
+			share: null,
 			pending: true,
 			removing: false
 		}

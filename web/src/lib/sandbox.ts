@@ -84,7 +84,11 @@ export const EXPOSED_PORT_RULES: Record<ExposureKind, string> = {
 	private: 'A port as number/tcp or number/udp, not 22.'
 };
 
-export const AUDIENCES: Record<Audience, string> = { 'only-me': 'Only me', anyone: 'Anyone' };
+export const AUDIENCES: Record<Audience, string> = {
+	'only-me': 'Only me',
+	people: 'People',
+	anyone: 'Anyone'
+};
 
 /** The one port `text` names, when it keeps the rule for `kind`. */
 export function exposedPort(text: string, kind: ExposureKind): Port | null {

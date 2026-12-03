@@ -17,7 +17,8 @@ use crate::{Error, Result};
 /// How many times a change the store refuses with `Conflict` is drawn again and tried.
 const TRIES: usize = 3;
 
-const NO_EMAIL: &str = "\"Only me\" needs an email address on your account; this one has none";
+const GROUPS_NEED_LOGIN_METHODS: &str =
+    "[tunnel] access.allowed_identity_providers is needed for groups";
 
 /// How a port is exposed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,14 +76,8 @@ impl Sandboxes {
             sandbox
                 .exposures
                 .check(port, matches!(how, ExposeHow::Hostname { .. }))?;
-            match how {
-                ExposeHow::Hostname {
-                    audience: Audience::OnlyMe,
-                    ..
-                } if owner.email.is_none() => {
-                    return Err(Error::Invalid(NO_EMAIL.to_owned()));
-                }
-                _ => {}
+            if let ExposeHow::Hostname { audience, .. } = &how {
+                self.check_audience(tunnels, owner, audience).await?;
             }
             let templates = owner
                 .hostname_templates
@@ -99,6 +94,7 @@ impl Sandboxes {
                             .draw_hostname(templates, owner, name, port, tunnels.domain())
                             .await?,
                         pending: true,
+                        audience_pending: false,
                         removing: false,
                     },
                     ExposeHow::Private => Exposure::Private {
@@ -155,6 +151,49 @@ impl Sandboxes {
         self.get(owner, name).await
     }
 
+    /// Changes who may open the port's public hostname, in place. The new audience is stored
+    /// `audience_pending` before the tunnel is told, so the hostname keeps answering under the
+    /// one before until the next settle publishes it.
+    pub async fn set_audience(
+        &self,
+        owner: &User,
+        name: &SandboxName,
+        port: Port,
+        audience: Audience,
+    ) -> Result<SandboxView> {
+        let changed = async {
+            let tunnels = self
+                .tunnels
+                .as_deref()
+                .ok_or_else(|| Error::Invalid("this Corral has no tunnel".to_owned()))?;
+            let (_held, mut sandbox) = self.hold_named(owner, name).await?;
+            let mut exposures = sandbox.exposures.clone();
+            let exposure = exposures
+                .ports
+                .iter_mut()
+                .find(|exposure| exposure.port() == port && !exposure.removing())
+                .ok_or_else(|| Error::NotFound(format!("exposed port {port}")))?;
+            let Exposure::Hostname {
+                audience: stored,
+                audience_pending,
+                ..
+            } = exposure
+            else {
+                return Err(Error::Invalid(
+                    "a private address has no audience".to_owned(),
+                ));
+            };
+            self.check_audience(tunnels, owner, &audience).await?;
+            *stored = audience;
+            *audience_pending = true;
+            self.keep_exposures(&mut sandbox, exposures).await?;
+            info!(sandbox = %sandbox.id.0, %port, "changed the audience of a sandbox's port");
+            self.settle(&mut sandbox, owner).await
+        };
+        changed.await.inspect_err(refused("set audience", owner))?;
+        self.get(owner, name).await
+    }
+
     /// Takes the tunnel of the sandbox, whose exposures the caller holds, down with what it
     /// publishes and routes, before the sandbox goes.
     pub(super) async fn take_tunnel_down(&self, sandbox: &mut Sandbox) -> Result<()> {
@@ -191,6 +230,8 @@ impl Sandboxes {
 
     /// Settles every sandbox with an exposure or an ingress still pending, an exposure still being
     /// removed, or a tunnel still being deleted, as after a restart in the middle of any of them.
+    /// It publishes every published hostname again too, under its audience as stored, so its
+    /// Access application follows the tunnel's config as it is now, whatever changed it since.
     pub async fn settle_all(&self) {
         if self.tunnels.is_none() {
             return;
@@ -202,24 +243,48 @@ impl Sandboxes {
                 return;
             }
         };
-        for listed in sandboxes
-            .iter()
-            .filter(|sandbox| unsettled(&sandbox.exposures))
-        {
+        let mut published_again = 0;
+        for listed in sandboxes.iter().filter(|sandbox| {
+            unsettled(&sandbox.exposures) || sandbox.exposures.ports.iter().any(published)
+        }) {
             let settled = async {
                 let Some((_held, mut sandbox)) = self.hold_exposures(listed).await? else {
-                    return Ok(());
+                    return Ok(0);
                 };
+                let mut again = 0;
+                if !deleting(&sandbox.exposures) {
+                    let mut exposures = sandbox.exposures.clone();
+                    for exposure in &mut exposures.ports {
+                        if published(exposure)
+                            && let Exposure::Hostname {
+                                audience_pending, ..
+                            } = exposure
+                        {
+                            *audience_pending = true;
+                            again += 1;
+                        }
+                    }
+                    if again > 0 {
+                        self.keep_exposures(&mut sandbox, exposures).await?;
+                    }
+                }
                 let owner = self.owner_of(&sandbox).await?;
-                self.settle(&mut sandbox, &owner).await
+                self.settle(&mut sandbox, &owner).await.map(|()| again)
             };
             match settled.await {
-                Ok(()) => info!(sandbox = %listed.id.0, "settled a sandbox's exposures"),
+                Ok(again) => {
+                    published_again += again;
+                    info!(sandbox = %listed.id.0, "settled a sandbox's exposures");
+                }
                 Err(error) => {
                     warn!(sandbox = %listed.id.0, %error, "settling a sandbox's exposures failed");
                 }
             }
         }
+        info!(
+            hostnames = published_again,
+            "published the public hostnames again"
+        );
     }
 
     /// The sandbox as stored once this holds its exposures, with the hold, or None once it is
@@ -297,10 +362,11 @@ impl Sandboxes {
         Ok(tunnel)
     }
 
-    /// Publishes each pending public hostname, then sets the ingress to every published one when
-    /// that set changed or the ingress is pending. A hostname that fails to publish stays pending
-    /// and out of the ingress without holding up the others, and its failure is answered once the
-    /// rest is done.
+    /// Publishes each public hostname that is pending or whose audience is, then sets the ingress
+    /// to every published one when that set changed or the ingress is pending. A hostname that
+    /// fails to publish stays as it was, out of the ingress when it is new and in it under its
+    /// audience before when only that changed, without holding up the others, and its failure is
+    /// answered once the rest is done.
     async fn publish(
         &self,
         tunnels: &dyn Tunnels,
@@ -308,44 +374,59 @@ impl Sandboxes {
         owner: &User,
         tunnel: &TunnelRef,
     ) -> Result<()> {
-        let mut published = Vec::new();
+        let mut done = Vec::new();
+        let mut joined = false;
         let mut failed = None;
         for exposure in &sandbox.exposures.ports {
             let Exposure::Hostname {
                 port,
                 hostname,
                 audience,
-                pending: true,
+                pending,
+                audience_pending,
                 removing: false,
                 ..
             } = exposure
             else {
                 continue;
             };
+            if !pending && !audience_pending {
+                continue;
+            }
             let published_one = async {
-                tunnels
-                    .publish(tunnel, hostname, &allowed(owner, audience)?)
-                    .await
+                let allowed = self.allowed(owner, audience).await?;
+                tunnels.publish(tunnel, hostname, &allowed).await
             };
             match published_one.await {
-                Ok(()) => published.push(*port),
+                Ok(()) => {
+                    done.push(*port);
+                    joined |= *pending;
+                }
                 Err(error) => {
                     failed.get_or_insert(error);
                 }
             }
         }
-        if !published.is_empty() || sandbox.exposures.ingress_pending {
+        if !done.is_empty() || sandbox.exposures.ingress_pending {
             let mut exposures = sandbox.exposures.clone();
             for exposure in &mut exposures.ports {
-                if let Exposure::Hostname { port, pending, .. } = exposure
-                    && published.contains(port)
+                if let Exposure::Hostname {
+                    port,
+                    pending,
+                    audience_pending,
+                    ..
+                } = exposure
+                    && done.contains(port)
                 {
                     *pending = false;
+                    *audience_pending = false;
                 }
             }
-            tunnels.set_ingress(tunnel, &ingress(&exposures)).await?;
-            exposures.ingress_version += 1;
-            exposures.ingress_pending = false;
+            if joined || exposures.ingress_pending {
+                tunnels.set_ingress(tunnel, &ingress(&exposures)).await?;
+                exposures.ingress_version += 1;
+                exposures.ingress_pending = false;
+            }
             self.keep_exposures(sandbox, exposures).await?;
         }
         failed.map_or(Ok(()), Err)
@@ -492,29 +573,107 @@ impl Sandboxes {
             Error::internal("store", format!("sandbox {} has no owner", sandbox.id.0))
         })
     }
+
+    /// Refuses, before anything is stored, an audience the tunnel could not let in as asked: an
+    /// owner without an email address, groups the tunnel cannot read, or a member who is not one
+    /// or has no email address.
+    async fn check_audience(
+        &self,
+        tunnels: &dyn Tunnels,
+        owner: &User,
+        audience: &Audience,
+    ) -> Result<()> {
+        match audience {
+            Audience::OnlyMe => owner_email(owner, "Only me").map(drop),
+            Audience::People(share) => {
+                owner_email(owner, "People")?;
+                if !share.groups().is_empty() && !tunnels.takes_groups() {
+                    return Err(Error::Invalid(GROUPS_NEED_LOGIN_METHODS.to_owned()));
+                }
+                for member in share.members() {
+                    self.member_email(member).await?;
+                }
+                Ok(())
+            }
+            Audience::Anyone => Ok(()),
+        }
+    }
+
+    /// Who the tunnel lets in at a hostname of `owner` open to `audience`: the owner by the email
+    /// address of their account, with the share's email addresses, groups and members' email
+    /// addresses for "People", each address once. A member who is gone, or whose account has no
+    /// email address any more, is left out.
+    async fn allowed(&self, owner: &User, audience: &Audience) -> Result<Allowed> {
+        Ok(match audience {
+            Audience::OnlyMe => Allowed::Owner(owner_email(owner, "Only me")?),
+            Audience::People(share) => {
+                let mut members = Vec::with_capacity(share.members().len());
+                for member in share.members() {
+                    match self.member_email(member).await {
+                        Ok(email) => members.push(email),
+                        Err(Error::Invalid(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let mut emails = vec![owner_email(owner, "People")?];
+                for email in share.emails().iter().cloned().chain(members) {
+                    if !emails.contains(&email) {
+                        emails.push(email);
+                    }
+                }
+                Allowed::Some {
+                    emails,
+                    groups: share.groups().to_vec(),
+                }
+            }
+            Audience::Anyone => Allowed::Everyone,
+        })
+    }
+
+    /// The email address of the member called `handle`, refused when there is no such member or
+    /// their account has none.
+    async fn member_email(&self, handle: &Handle) -> Result<Email> {
+        let member = self
+            .users
+            .by_handle(handle)
+            .await?
+            .ok_or_else(|| Error::Invalid(format!("no member is called {handle}")))?;
+        member
+            .email
+            .as_deref()
+            .map(Email::parse)
+            .transpose()?
+            .ok_or_else(|| {
+                Error::Invalid(format!("{handle} has no email address on their account"))
+            })
+    }
 }
 
-/// Who the tunnel lets in at a hostname of `owner` open to `audience`: the owner by the email
-/// address of their account, with the share's email addresses and groups for "People".
-fn allowed(owner: &User, audience: &Audience) -> Result<Allowed> {
-    let email = || owner.email.as_deref().map(Email::parse).transpose();
-    Ok(match audience {
-        Audience::OnlyMe => {
-            Allowed::Owner(email()?.ok_or_else(|| Error::Invalid(NO_EMAIL.to_owned()))?)
+/// The email address of the owner's account, which a hostname open to `audience`, "Only me" or
+/// "People", lets in.
+fn owner_email(owner: &User, audience: &str) -> Result<Email> {
+    owner
+        .email
+        .as_deref()
+        .map(Email::parse)
+        .transpose()?
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "\"{audience}\" needs an email address on your account; this one has none"
+            ))
+        })
+}
+
+/// A public hostname set up on the tunnel and not being removed.
+fn published(exposure: &Exposure) -> bool {
+    matches!(
+        exposure,
+        Exposure::Hostname {
+            pending: false,
+            removing: false,
+            ..
         }
-        Audience::People(share) => {
-            let owner = email()?;
-            let others = share
-                .emails()
-                .iter()
-                .filter(|shared| Some(*shared) != owner.as_ref());
-            Allowed::Some {
-                emails: owner.iter().chain(others).cloned().collect(),
-                groups: share.groups().to_vec(),
-            }
-        }
-        Audience::Anyone => Allowed::Everyone,
-    })
+    )
 }
 
 fn deleting(exposures: &Exposures) -> bool {
@@ -592,11 +751,13 @@ mod tests {
     use super::ExposeHow;
     use crate::app::{Configured, PublicChange};
     use crate::domain::{
-        Admin, Audience, Email, Exposure, Exposures, HomePath, Hostname, HostnameTemplates, Origin,
-        Port, Role, Sandbox, SandboxId, SandboxStatus, TunnelPhase, TunnelRef, User,
+        Admin, Audience, Email, Exposure, Exposures, GroupName, Handle, HomePath, Hostname,
+        HostnameTemplates, Origin, Port, Role, Sandbox, SandboxId, SandboxStatus, Share,
+        TunnelPhase, TunnelRef, User,
     };
     use crate::fakes::{
-        EngineCall, Logs, PROVIDER, TunnelCall, World, admin_proof, identity, sandbox_name,
+        AccessApplication, EngineCall, Logs, PROVIDER, TunnelCall, World, admin_proof, identity,
+        sandbox_name,
     };
     use crate::ports::{
         Allowed, Ingress, Readiness, SANDBOX_FILE, SandboxRepo, SecretStore, Tunnels,
@@ -614,6 +775,51 @@ mod tests {
 
     fn name(text: &str) -> Hostname {
         Hostname::parse(text).unwrap()
+    }
+
+    fn email(address: &str) -> Email {
+        Email::parse(address).unwrap()
+    }
+
+    fn people(emails: &[&str], groups: &[&str], members: &[&str]) -> Audience {
+        Audience::People(
+            Share::new(
+                emails.iter().map(|address| email(address)).collect(),
+                groups
+                    .iter()
+                    .map(|group| GroupName::parse(group).unwrap())
+                    .collect(),
+                members
+                    .iter()
+                    .map(|member| Handle::parse(member).unwrap())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Logged in as a member whose account has no email address.
+    async fn without_email(w: &World, handle: &str) -> User {
+        let identity = identity(handle, handle, Some(Role::Member));
+        w.accounts
+            .login(
+                PROVIDER,
+                crate::ports::Identity {
+                    email: None,
+                    ..identity
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    fn hostname_exposure(exposures: &Exposures, exposed: &str) -> Exposure {
+        exposures
+            .ports
+            .iter()
+            .find(|exposure| exposure.port() == port(exposed))
+            .cloned()
+            .unwrap()
     }
 
     fn refusal<T: Debug>(result: Result<T>) -> Error {
@@ -663,6 +869,21 @@ mod tests {
     /// The calls made to the tunnels since `before` of them were.
     fn calls_since(w: &World, before: usize) -> Vec<TunnelCall> {
         w.tunnels.calls()[before..].to_vec()
+    }
+
+    /// Settles every sandbox as a start does once nothing is left to settle, which publishes the
+    /// `published` hostnames again and makes no other call.
+    async fn nothing_left_to_settle(w: &World, published: usize) {
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        let again = calls_since(w, calls);
+        assert!(
+            again.len() == published
+                && again
+                    .iter()
+                    .all(|call| matches!(call, TunnelCall::Publish(..))),
+            "{again:?}"
+        );
     }
 
     /// The ports each ask of the engine for a private address gave, in order.
@@ -742,6 +963,7 @@ mod tests {
                 audience: Audience::OnlyMe,
                 hostname: adams.clone(),
                 pending: false,
+                audience_pending: false,
                 removing: false,
             }]
         );
@@ -1131,13 +1353,11 @@ mod tests {
                 .iter()
                 .filter(|call| matches!(call, TunnelCall::Publish(..)))
                 .count(),
-            2
+            3,
+            "the two pending hostnames, and main's published one again"
         );
         assert_ne!(tunnel_of(&settled), tunnel_of(&dev_settled));
-
-        let calls = w.tunnels.calls().len();
-        w.sandboxes.settle_all().await;
-        assert_eq!(calls_since(&w, calls), [], "nothing is left to settle");
+        nothing_left_to_settle(&w, 3).await;
     }
 
     #[tokio::test]
@@ -1468,11 +1688,8 @@ mod tests {
         let before = exposures(&w, &adam, &main).await;
         let tunnel = tunnel_of(&before);
         let docs = hostname_at(&before, "3000/tcp");
-        let web = rule_for(
-            &hostname_at(&before, "8080/tcp"),
-            "http://localhost:8080",
-            false,
-        );
+        let kept = hostname_at(&before, "8080/tcp");
+        let web = rule_for(&kept, "http://localhost:8080", false);
 
         w.tunnels.fail_next_ingress();
         let failed = w
@@ -1486,6 +1703,11 @@ mod tests {
         assert_eq!(
             calls_since(&w, calls),
             [
+                TunnelCall::Publish(
+                    tunnel.clone(),
+                    kept,
+                    Allowed::Owner(email("adam@example.com"))
+                ),
                 TunnelCall::SetIngress(tunnel.clone(), vec![web]),
                 TunnelCall::Unpublish(tunnel, docs),
             ],
@@ -1495,9 +1717,7 @@ mod tests {
             exposures(&w, &adam, &main).await.ingress_version,
             before.ingress_version + 1
         );
-        let calls = w.tunnels.calls().len();
-        w.sandboxes.settle_all().await;
-        assert_eq!(calls_since(&w, calls), [], "nothing is left to settle");
+        nothing_left_to_settle(&w, 1).await;
     }
 
     #[tokio::test]
@@ -1514,11 +1734,8 @@ mod tests {
         let before = exposures(&w, &adam, &main).await;
         let tunnel = tunnel_of(&before);
         let docs = hostname_at(&before, "3000/tcp");
-        let web = rule_for(
-            &hostname_at(&before, "8080/tcp"),
-            "http://localhost:8080",
-            false,
-        );
+        let kept = hostname_at(&before, "8080/tcp");
+        let web = rule_for(&kept, "http://localhost:8080", false);
 
         w.tunnels.fail_next_unpublish();
         let calls = w.tunnels.calls().len();
@@ -1552,16 +1769,21 @@ mod tests {
         w.sandboxes.settle_all().await;
         assert_eq!(
             calls_since(&w, calls),
-            [TunnelCall::Unpublish(tunnel, docs.clone())]
+            [
+                TunnelCall::Publish(
+                    tunnel.clone(),
+                    kept,
+                    Allowed::Owner(email("adam@example.com"))
+                ),
+                TunnelCall::Unpublish(tunnel, docs.clone()),
+            ]
         );
         let after = exposures(&w, &adam, &main).await;
         let ports: Vec<Port> = after.ports.iter().map(Exposure::port).collect();
         assert_eq!(ports, [port("8080/tcp")]);
         let taken = w.sandbox_repo.hostnames_taken().await.unwrap();
         assert!(!taken.contains(&docs), "{taken:?}");
-        let calls = w.tunnels.calls().len();
-        w.sandboxes.settle_all().await;
-        assert_eq!(calls_since(&w, calls), [], "nothing is left to settle");
+        nothing_left_to_settle(&w, 1).await;
     }
 
     #[tokio::test]
@@ -1635,22 +1857,19 @@ mod tests {
         ] {
             assert_eq!(rule(expose(&w, &adam, how, exposed).await), sentence);
         }
-        let without_email = identity("bob", "bob", Some(Role::Member));
-        let bob = w
-            .accounts
-            .login(
-                PROVIDER,
-                crate::ports::Identity {
-                    email: None,
-                    ..without_email
-                },
-            )
-            .await
-            .unwrap();
+        let bob = without_email(&w, "bob").await;
         w.sandbox(&bob, "main").await;
         assert_eq!(
             rule(expose(&w, &bob, ONLY_ME, "8080/tcp").await),
             "\"Only me\" needs an email address on your account; this one has none"
+        );
+        let shared = ExposeHow::Hostname {
+            origin: Origin::Http,
+            audience: people(&["eve@example.com"], &[], &[]),
+        };
+        assert_eq!(
+            rule(expose(&w, &bob, shared, "8080/tcp").await),
+            "\"People\" needs an email address on your account; this one has none"
         );
         let anyone = ExposeHow::Hostname {
             origin: Origin::Http,
@@ -1679,5 +1898,328 @@ mod tests {
             .expose(&adam, &sandbox_name("nope"), port("8080/tcp"), ONLY_ME)
             .await;
         assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+    }
+
+    #[tokio::test]
+    async fn an_audience_changes_in_place_with_one_publish_each_time() {
+        let (w, _) = exposing().await;
+        w.tunnels.set_takes_groups(true);
+        let adam = w.member("adam").await;
+        w.member("eve").await;
+        let main = w.sandbox(&adam, "main").await;
+        let exposed = w
+            .sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap()
+            .sandbox
+            .exposures;
+        let (tunnel, web) = (tunnel_of(&exposed), hostname_at(&exposed, "8080/tcp"));
+        let ingress = last_ingress(&w);
+        let only_adam = Allowed::Owner(email("adam@example.com"));
+        assert_eq!(
+            w.tunnels.application(&web),
+            Some(AccessApplication {
+                id: "app-1".to_owned(),
+                allowed: only_adam.clone(),
+            })
+        );
+        let shared = Allowed::Some {
+            emails: vec![
+                email("adam@example.com"),
+                email("bob@example.com"),
+                email("eve@example.com"),
+            ],
+            groups: vec![GroupName::parse("family").unwrap()],
+        };
+
+        for (audience, allowed, application) in [
+            (Audience::Anyone, Allowed::Everyone, None),
+            (
+                people(&["bob@example.com"], &["family"], &["eve"]),
+                shared,
+                Some("app-2"),
+            ),
+            (Audience::OnlyMe, only_adam, Some("app-2")),
+        ] {
+            let calls = w.tunnels.calls().len();
+            let changed = w
+                .sandboxes
+                .set_audience(&adam, &main.name, port("8080/tcp"), audience.clone())
+                .await
+                .unwrap()
+                .sandbox
+                .exposures;
+            assert_eq!(
+                calls_since(&w, calls),
+                [TunnelCall::Publish(
+                    tunnel.clone(),
+                    web.clone(),
+                    allowed.clone()
+                )],
+                "{audience:?} is one publish, which keeps the record and the ingress"
+            );
+            assert_eq!(
+                hostname_exposure(&changed, "8080/tcp"),
+                Exposure::Hostname {
+                    port: port("8080/tcp"),
+                    origin: Origin::Http,
+                    audience: audience.clone(),
+                    hostname: web.clone(),
+                    pending: false,
+                    audience_pending: false,
+                    removing: false,
+                }
+            );
+            assert_eq!(changed.ingress_version, exposed.ingress_version);
+            assert_eq!(
+                w.tunnels.application(&web),
+                application.map(|id| AccessApplication {
+                    id: id.to_owned(),
+                    allowed,
+                }),
+                "{audience:?}"
+            );
+        }
+        assert_eq!(last_ingress(&w), ingress);
+    }
+
+    #[tokio::test]
+    async fn an_audience_the_tunnel_cannot_let_in_is_refused_before_anything_is_stored() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        w.member("eve").await;
+        without_email(&w, "bob").await;
+        let main = w.sandbox(&adam, "main").await;
+        for (exposed, how) in [("5432/tcp", ExposeHow::Private), ("8080/tcp", ONLY_ME)] {
+            w.sandboxes
+                .expose(&adam, &main.name, port(exposed), how)
+                .await
+                .unwrap();
+        }
+        let before = exposures(&w, &adam, &main).await;
+        let calls = w.tunnels.calls().len();
+        let set = async |exposed: &str, audience: Audience| {
+            w.sandboxes
+                .set_audience(&adam, &main.name, port(exposed), audience)
+                .await
+        };
+
+        for (audience, sentence) in [
+            (
+                people(&[], &[], &["bob"]),
+                "bob has no email address on their account",
+            ),
+            (
+                people(&["bob@example.com"], &[], &["eve", "alice"]),
+                "no member is called alice",
+            ),
+            (
+                people(&[], &["family"], &[]),
+                "[tunnel] access.allowed_identity_providers is needed for groups",
+            ),
+        ] {
+            assert_eq!(rule(set("8080/tcp", audience.clone()).await), sentence);
+            let first = ExposeHow::Hostname {
+                origin: Origin::Http,
+                audience,
+            };
+            let exposed = w
+                .sandboxes
+                .expose(&adam, &main.name, port("3000/tcp"), first)
+                .await;
+            assert_eq!(rule(exposed), sentence, "a first exposure is refused alike");
+        }
+        assert_eq!(
+            rule(set("5432/tcp", Audience::Anyone).await),
+            "a private address has no audience"
+        );
+        let missing = set("9000/tcp", Audience::Anyone).await;
+        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+        assert_eq!(
+            exposures(&w, &adam, &main).await,
+            before,
+            "a refusal stores nothing"
+        );
+        assert_eq!(calls_since(&w, calls), []);
+
+        w.tunnels.set_takes_groups(true);
+        set("8080/tcp", people(&[], &["family"], &[]))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_people_audience_lets_the_owner_in_once_and_the_members_by_their_email_addresses() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let eve = w.member("eve").await;
+        let main = w.sandbox(&adam, "main").await;
+        let shared = ExposeHow::Hostname {
+            origin: Origin::Http,
+            audience: people(
+                &["adam@example.com", "bob@example.com"],
+                &[],
+                &["eve", "adam"],
+            ),
+        };
+        let exposed = w
+            .sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), shared)
+            .await
+            .unwrap()
+            .sandbox
+            .exposures;
+        let (tunnel, web) = (tunnel_of(&exposed), hostname_at(&exposed, "8080/tcp"));
+        let let_in = |emails: &[&str]| Allowed::Some {
+            emails: emails.iter().map(|address| email(address)).collect(),
+            groups: Vec::new(),
+        };
+        assert_eq!(
+            w.tunnels.application(&web).unwrap().allowed,
+            let_in(&["adam@example.com", "bob@example.com", "eve@example.com"])
+        );
+
+        w.accounts.delete_self(eve.id).await.unwrap();
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        assert_eq!(
+            calls_since(&w, calls),
+            [TunnelCall::Publish(
+                tunnel,
+                web.clone(),
+                let_in(&["adam@example.com", "bob@example.com"])
+            )],
+            "a member is looked up each time the audience is published"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_audience_change_that_fails_leaves_the_hostname_answering_under_the_one_before() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let main = w.sandbox(&adam, "main").await;
+        let exposed = w
+            .sandboxes
+            .expose(&adam, &main.name, port("8080/tcp"), ONLY_ME)
+            .await
+            .unwrap()
+            .sandbox
+            .exposures;
+        let (tunnel, web) = (tunnel_of(&exposed), hostname_at(&exposed, "8080/tcp"));
+        let ingress = last_ingress(&w);
+
+        w.tunnels.fail_next_call();
+        let failed = w
+            .sandboxes
+            .set_audience(&adam, &main.name, port("8080/tcp"), Audience::Anyone)
+            .await;
+        assert!(matches!(failed, Err(Error::Internal { .. })), "{failed:?}");
+        let left = exposures(&w, &adam, &main).await;
+        assert_eq!(
+            hostname_exposure(&left, "8080/tcp"),
+            Exposure::Hostname {
+                port: port("8080/tcp"),
+                origin: Origin::Http,
+                audience: Audience::Anyone,
+                hostname: web.clone(),
+                pending: false,
+                audience_pending: true,
+                removing: false,
+            }
+        );
+        assert_eq!(last_ingress(&w), ingress, "the hostname still answers");
+        assert_eq!(
+            w.tunnels
+                .application(&web)
+                .map(|application| application.allowed),
+            Some(Allowed::Owner(email("adam@example.com"))),
+            "under the audience before"
+        );
+
+        let calls = w.tunnels.calls().len();
+        w.sandboxes.settle_all().await;
+        assert_eq!(
+            calls_since(&w, calls),
+            [TunnelCall::Publish(tunnel, web.clone(), Allowed::Everyone)]
+        );
+        let settled = exposures(&w, &adam, &main).await;
+        assert!(
+            matches!(
+                hostname_exposure(&settled, "8080/tcp"),
+                Exposure::Hostname {
+                    audience: Audience::Anyone,
+                    audience_pending: false,
+                    ..
+                }
+            ),
+            "{settled:?}"
+        );
+        assert_eq!(w.tunnels.application(&web), None);
+    }
+
+    #[tokio::test]
+    async fn settle_all_publishes_each_published_hostname_again_under_its_audience() {
+        let (w, _) = exposing().await;
+        let adam = w.member("adam").await;
+        let eve = w.member("eve").await;
+        let main = w.sandbox(&adam, "main").await;
+        let eves = w.sandbox(&eve, "main").await;
+        let anyone = ExposeHow::Hostname {
+            origin: Origin::Http,
+            audience: Audience::Anyone,
+        };
+        for (owner, sandbox, exposed, how) in [
+            (&adam, &main, "8080/tcp", ONLY_ME),
+            (&adam, &main, "3000/tcp", anyone),
+            (&adam, &main, "5432/tcp", ExposeHow::Private),
+            (&eve, &eves, "8080/tcp", ONLY_ME),
+        ] {
+            w.sandboxes
+                .expose(owner, &sandbox.name, port(exposed), how)
+                .await
+                .unwrap();
+        }
+        let (mains, theirs) = (
+            exposures(&w, &adam, &main).await,
+            exposures(&w, &eve, &eves).await,
+        );
+
+        let logs = Logs::capture();
+        for _ in 0..2 {
+            let calls = w.tunnels.calls().len();
+            w.sandboxes.settle_all().await;
+            assert_eq!(
+                calls_since(&w, calls),
+                [
+                    TunnelCall::Publish(
+                        tunnel_of(&mains),
+                        hostname_at(&mains, "3000/tcp"),
+                        Allowed::Everyone
+                    ),
+                    TunnelCall::Publish(
+                        tunnel_of(&mains),
+                        hostname_at(&mains, "8080/tcp"),
+                        Allowed::Owner(email("adam@example.com"))
+                    ),
+                    TunnelCall::Publish(
+                        tunnel_of(&theirs),
+                        hostname_at(&theirs, "8080/tcp"),
+                        Allowed::Owner(email("eve@example.com"))
+                    ),
+                ],
+                "the ingress, the route and the tunnels are left as they are"
+            );
+            assert_eq!(exposures(&w, &adam, &main).await, mains);
+            assert_eq!(exposures(&w, &eve, &eves).await, theirs);
+        }
+        let published = " INFO corral_core::app::exposing: published the public hostnames again \
+                         hostnames=3";
+        let lines = logs.lines();
+        assert_eq!(
+            lines.iter().filter(|line| *line == published).count(),
+            2,
+            "{lines:?}"
+        );
     }
 }

@@ -615,6 +615,7 @@ async fn an_application_made_before_the_login_methods_gets_them_in_place() {
 async fn people_let_each_group_in_through_the_groups_claim_of_each_login_method() {
     let (server, tunnels) = cloudflare_with(login_methods(&[VOIDAUTH, GITHUB], None)).await;
     holding(&server, Some("app-1"), Some("policy-1"), "app-2").await;
+    assert!(tunnels.takes_groups());
 
     let shared = people(&[EMAIL], &["family", "friends"]);
     tunnels
@@ -649,6 +650,7 @@ async fn people_let_each_group_in_through_the_groups_claim_of_each_login_method(
 #[tokio::test]
 async fn groups_without_a_login_method_are_refused_before_any_call() {
     let (server, tunnels) = cloudflare().await;
+    assert!(!tunnels.takes_groups());
     let refused = tunnels
         .publish(
             &tunnel(),

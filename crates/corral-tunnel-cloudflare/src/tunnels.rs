@@ -207,6 +207,10 @@ impl Tunnels for CloudflareTunnels {
         &self.domain
     }
 
+    fn takes_groups(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)> {
         let tunnels = format!("{}/cfd_tunnel", self.account);
         let query = [("name", name), ("is_deleted", "false")];

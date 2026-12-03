@@ -316,6 +316,7 @@ async fn keeps_the_audiences_of_exposed_hostnames(databases: Databases) {
         audience,
         hostname: Hostname::parse(name).unwrap(),
         pending: false,
+        audience_pending: false,
         removing: false,
     };
     assert_eq!(

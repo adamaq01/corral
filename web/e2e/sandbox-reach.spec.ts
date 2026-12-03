@@ -29,6 +29,7 @@ function atHostname(port: Port, hostname: string, extra: Partial<ExposedPort> = 
 		origin: 'http',
 		insecure: false,
 		audience: 'only-me',
+		share: null,
 		pending: false,
 		removing: false,
 		...extra
@@ -43,6 +44,7 @@ function atPrivate(port: Port, extra: Partial<ExposedPort> = {}): ExposedPort {
 		origin: null,
 		insecure: false,
 		audience: null,
+		share: null,
 		pending: false,
 		removing: false,
 		...extra

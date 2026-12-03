@@ -4,9 +4,9 @@ use axum::http::{Request, StatusCode, header};
 use corral_api::router;
 use corral_api::testing::{Browser, Reply, api, trusting_provider};
 use corral_core::app::Configured;
-use corral_core::domain::{Handle, HomePath, Role};
-use corral_core::fakes::{PROVIDER, World, sandbox_name};
-use corral_core::ports::{SANDBOX_FILE, UserRepo};
+use corral_core::domain::{Email, GroupName, Handle, HomePath, Hostname, Role, TunnelRef};
+use corral_core::fakes::{PROVIDER, TunnelCall, World, sandbox_name};
+use corral_core::ports::{Allowed, SANDBOX_FILE, UserRepo};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
@@ -158,6 +158,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "origin": "http",
         "insecure": false,
         "audience": "only-me",
+        "share": null,
         "pending": false,
         "removing": false,
     });
@@ -194,6 +195,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "origin": null,
         "insecure": false,
         "audience": null,
+        "share": null,
         "pending": false,
         "removing": false,
     });
@@ -629,4 +631,252 @@ async fn a_port_being_removed_says_so_apart_from_one_being_set_up() {
     assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
     let dev = adam.get("/api/sandboxes/dev").await.json();
     assert_eq!(first(&dev), (json!(true), json!(false)));
+}
+
+fn email(address: &str) -> Email {
+    Email::parse(address).unwrap()
+}
+
+/// The calls made to the tunnels since `before` of them were.
+fn tunnel_calls_since(corral: &Corral, before: usize) -> Vec<TunnelCall> {
+    corral.world.tunnels.calls()[before..].to_vec()
+}
+
+fn sharing(emails: &[&str], groups: &[&str], members: &[&str]) -> Value {
+    json!({ "emails": emails, "groups": groups, "members": members })
+}
+
+#[tokio::test]
+async fn a_member_changes_the_audience_of_a_hostname_in_place_and_shares_it() {
+    let (corral, _) = Corral::exposing().await;
+    corral.world.tunnels.set_takes_groups(true);
+    let mut adam = corral.member("adam").await;
+    corral.member("eve").await;
+    adam.post("/api/sandboxes", json!({ "name": "main" })).await;
+    let exposed = ok(&put(&mut adam, "/api/sandboxes/main/exposures", hostname(8080)).await);
+    let web = exposed["exposures"]["ports"][0].clone();
+    assert_eq!(
+        (&web["audience"], &web["share"]),
+        (&json!("only-me"), &Value::Null)
+    );
+    let host = Hostname::parse(web["hostname"].as_str().unwrap()).unwrap();
+    let tunnel = TunnelRef {
+        id: "tunnel-1".to_owned(),
+    };
+    let shared = sharing(&["bob@example.com"], &["family"], &["eve"]);
+
+    for (change, allowed, application) in [
+        (json!({ "audience": "anyone" }), Allowed::Everyone, None),
+        (
+            json!({ "audience": "people", "share": shared }),
+            Allowed::Some {
+                emails: vec![
+                    email("adam@example.com"),
+                    email("bob@example.com"),
+                    email("eve@example.com"),
+                ],
+                groups: vec![GroupName::parse("family").unwrap()],
+            },
+            Some("app-2"),
+        ),
+        (
+            json!({ "audience": "only-me" }),
+            Allowed::Owner(email("adam@example.com")),
+            Some("app-2"),
+        ),
+    ] {
+        let calls = corral.world.tunnels.calls().len();
+        let changed = put(
+            &mut adam,
+            "/api/sandboxes/main/exposures/8080-tcp/audience",
+            change.clone(),
+        )
+        .await;
+        let mut expected = web.clone();
+        expected["audience"] = change["audience"].clone();
+        expected["share"] = change.get("share").cloned().unwrap_or(Value::Null);
+        assert_eq!(ok(&changed)["exposures"]["ports"][0], expected);
+        assert_eq!(
+            tunnel_calls_since(&corral, calls),
+            [TunnelCall::Publish(tunnel.clone(), host.clone(), allowed)],
+            "{change}"
+        );
+        assert_eq!(
+            corral
+                .world
+                .tunnels
+                .application(&host)
+                .map(|application| application.id),
+            application.map(str::to_owned),
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_audience_is_refused_with_the_rule_it_breaks_before_anything_is_stored() {
+    let (corral, _) = Corral::exposing().await;
+    let mut adam = corral.member("adam").await;
+    corral.signed_in("bob", Role::Member).await;
+    adam.post("/api/sandboxes", json!({ "name": "main" })).await;
+    let exposures = "/api/sandboxes/main/exposures";
+    ok(&put(&mut adam, exposures, hostname(8080)).await);
+    ok(&put(&mut adam, exposures, private(5432, "tcp")).await);
+    let before = adam.get("/api/sandboxes/main").await.json();
+    let calls = corral.world.tunnels.calls().len();
+    let audience = "/api/sandboxes/main/exposures/8080-tcp/audience";
+    let people = |share: Value| json!({ "audience": "people", "share": share });
+    let nobody = "invalid: sharing a hostname needs an email address, a group or a member";
+
+    for (change, error) in [
+        (
+            people(sharing(&[], &[], &["bob"])),
+            "invalid: bob has no email address on their account",
+        ),
+        (
+            people(sharing(&[], &[], &["alice"])),
+            "invalid: no member is called alice",
+        ),
+        (
+            people(sharing(&[], &["family"], &[])),
+            "invalid: [tunnel] access.allowed_identity_providers is needed for groups",
+        ),
+        (
+            people(sharing(&["bob"], &[], &[])),
+            "invalid: email address \"bob\" must be a name, one @ and a domain, without spaces, \
+             at most 254 characters",
+        ),
+        (people(sharing(&[], &[], &[])), nobody),
+        (json!({ "audience": "people" }), nobody),
+        (
+            json!({ "audience": "anyone", "share": sharing(&["bob@example.com"], &[], &[]) }),
+            "invalid: only the \"people\" audience takes a share",
+        ),
+    ] {
+        let refused = put(&mut adam, audience, change.clone()).await;
+        answered(&refused, StatusCode::BAD_REQUEST, error);
+    }
+    answered(
+        &put(
+            &mut adam,
+            "/api/sandboxes/main/exposures/5432-tcp/audience",
+            json!({ "audience": "anyone" }),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "invalid: a private address has no audience",
+    );
+    answered(
+        &put(
+            &mut adam,
+            "/api/sandboxes/main/exposures/9000-tcp/audience",
+            json!({ "audience": "anyone" }),
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "not found: exposed port 9000/tcp",
+    );
+    let first = json!({
+        "port": port(3000, "tcp"),
+        "kind": "hostname",
+        "audience": "people",
+        "share": sharing(&[], &[], &["bob"]),
+    });
+    answered(
+        &put(&mut adam, exposures, first).await,
+        StatusCode::BAD_REQUEST,
+        "invalid: bob has no email address on their account",
+    );
+    let private_share = json!({
+        "port": port(53, "udp"),
+        "kind": "private",
+        "share": sharing(&["bob@example.com"], &[], &[]),
+    });
+    answered(
+        &put(&mut adam, exposures, private_share).await,
+        StatusCode::BAD_REQUEST,
+        "invalid: a private port takes no origin, insecure or audience",
+    );
+    assert_eq!(
+        adam.get("/api/sandboxes/main").await.json(),
+        before,
+        "a refusal stores nothing"
+    );
+    assert_eq!(tunnel_calls_since(&corral, calls), []);
+}
+
+#[tokio::test]
+async fn an_audience_shared_with_its_owner_lets_them_in_once() {
+    let (corral, _) = Corral::exposing().await;
+    let mut adam = corral.member("adam").await;
+    adam.post("/api/sandboxes", json!({ "name": "main" })).await;
+    let exposed = ok(&put(&mut adam, "/api/sandboxes/main/exposures", hostname(8080)).await);
+    let host = exposed["exposures"]["ports"][0]["hostname"]
+        .as_str()
+        .unwrap();
+    let calls = corral.world.tunnels.calls().len();
+
+    let own = sharing(&["adam@example.com"], &[], &["adam"]);
+    let change = json!({ "audience": "people", "share": own });
+    let shared = put(
+        &mut adam,
+        "/api/sandboxes/main/exposures/8080-tcp/audience",
+        change,
+    )
+    .await;
+    assert_eq!(ok(&shared)["exposures"]["ports"][0]["share"], own);
+    assert_eq!(
+        tunnel_calls_since(&corral, calls),
+        [TunnelCall::Publish(
+            TunnelRef {
+                id: "tunnel-1".to_owned()
+            },
+            Hostname::parse(host).unwrap(),
+            Allowed::Some {
+                emails: vec![email("adam@example.com")],
+                groups: Vec::new(),
+            }
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_shares_its_own_hostname_then_changes_its_audience() {
+    let (corral, _) = Corral::exposing().await;
+    let mut adam = corral.member("adam").await;
+    adam.post("/api/sandboxes", json!({ "name": "main" })).await;
+    let token = corral.token("adam", "main").await;
+    let shared = sharing(&["bob@example.com"], &[], &[]);
+    let first = json!({
+        "port": port(8080, "tcp"),
+        "kind": "hostname",
+        "audience": "people",
+        "share": shared,
+    });
+
+    let exposed = corral
+        .inside("POST", "/api/sandbox/expose", Some(&token), Some(first))
+        .await;
+    let web = &ok(&exposed)["exposures"]["ports"][0];
+    assert_eq!(
+        (&web["audience"], &web["share"]),
+        (&json!("people"), &shared)
+    );
+    let audience = "/api/sandbox/expose/8080-tcp/audience";
+    let anyone = json!({ "audience": "anyone" });
+    let changed = corral
+        .inside("PUT", audience, Some(&token), Some(anyone.clone()))
+        .await;
+    let web = &ok(&changed)["exposures"]["ports"][0];
+    assert_eq!(
+        (&web["audience"], &web["share"]),
+        (&json!("anyone"), &Value::Null)
+    );
+    let refused = corral.inside("PUT", audience, None, Some(anyone)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        refused.text()
+    );
 }

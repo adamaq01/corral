@@ -941,6 +941,7 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
             audience: Audience::OnlyMe,
             hostname: first.clone(),
             pending: false,
+            audience_pending: true,
             removing: false,
         },
         Exposure::Hostname {
@@ -949,6 +950,7 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
             audience: Audience::Anyone,
             hostname: second.clone(),
             pending: true,
+            audience_pending: false,
             removing: false,
         },
         Exposure::Hostname {
@@ -964,6 +966,7 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
             ),
             hostname: hostname("api"),
             pending: false,
+            audience_pending: false,
             removing: true,
         },
         Exposure::Private {
@@ -1130,6 +1133,7 @@ async fn a_hostname_or_address_another_sandbox_holds_is_a_conflict(
                 audience: Audience::OnlyMe,
                 hostname: hostname.clone(),
                 pending: true,
+                audience_pending: false,
                 removing: false,
             })
             .expect("a valid exposure");
