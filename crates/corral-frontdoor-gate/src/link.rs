@@ -170,6 +170,24 @@ impl Link {
             .cloned()
     }
 
+    /// Lets go of `gone`, a bridge whose sandbox stopped answering though the engine's stream
+    /// stays open, so that the next request reaches the sandbox afresh.
+    pub(crate) async fn forget_bridge(&self, gone: &Arc<Bridge>) {
+        let mut held = self.bridge.lock().await;
+        if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, gone)) {
+            *held = None;
+        }
+        drop(held);
+        let gone = gone.clone();
+        // A session that stopped reading may never take the disconnect.
+        tokio::spawn(async move {
+            let _ = gone
+                .sshd
+                .disconnect(Disconnect::ByApplication, "", "")
+                .await;
+        });
+    }
+
     /// Since when the connection waits for its sandbox, while it does.
     pub(crate) fn reaching_since(&self) -> Option<Instant> {
         *self.reaching.lock().unwrap_or_else(PoisonError::into_inner)

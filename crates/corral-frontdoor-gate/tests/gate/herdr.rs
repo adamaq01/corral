@@ -13,6 +13,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::fixture::{Fixture, docker_available};
 
+/// A frame that ends a stream channel.
+const CLOSE: u8 = 2;
+
 /// What Herdr's client runs on a machine to reach its core.
 const LINE: &str = "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || { echo \"herdr-core is not installed here\" >&2; exit 127; }; exec \"$p\" connect'";
 
@@ -22,6 +25,8 @@ struct Line {
     to_core: ChildStdin,
     from_core: ChildStdout,
     read: Vec<u8>,
+    /// What came on channel 0 that answered none of the calls waited on.
+    others: Vec<Value>,
 }
 
 impl Line {
@@ -37,6 +42,7 @@ impl Line {
             from_core: ssh.stdout.take().unwrap(),
             _ssh: ssh,
             read: Vec::new(),
+            others: Vec::new(),
         }
     }
 
@@ -66,6 +72,12 @@ impl Line {
 
     /// Calls `method` on channel 0, and returns its answer.
     async fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(id, method, params).await;
+        self.answer(id).await
+    }
+
+    /// Calls `method` on channel 0.
+    async fn send(&mut self, id: u64, method: &str, params: Value) {
         let call = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let payload = call.to_string().into_bytes();
         let mut frame = 0_u32.to_le_bytes().to_vec();
@@ -73,24 +85,36 @@ impl Line {
         frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         frame.extend_from_slice(&payload);
         self.to_core.write_all(&frame).await.unwrap();
+    }
+
+    /// The answer to the call `id`.
+    async fn answer(&mut self, id: u64) -> Value {
         loop {
-            let end = self
-                .until(|read| {
-                    let header = read.get(..9)?;
-                    let len = u32::from_le_bytes(header[5..].try_into().unwrap());
-                    let end = 9 + usize::try_from(len).unwrap();
-                    (read.len() >= end).then_some(end)
-                })
-                .await;
-            let frame: Vec<u8> = self.read.drain(..end).collect();
-            if frame[..4] != [0; 4] {
+            let (channel, _, payload) = self.frame().await;
+            if channel != 0 {
                 continue;
             }
-            let message: Value = serde_json::from_slice(&frame[9..]).unwrap();
+            let message: Value = serde_json::from_slice(&payload).unwrap();
             if message["id"] == id {
                 return message;
             }
+            self.others.push(message);
         }
+    }
+
+    /// The next frame: its channel, kind and payload.
+    async fn frame(&mut self) -> (u32, u8, Vec<u8>) {
+        let end = self
+            .until(|read| {
+                let header = read.get(..9)?;
+                let len = u32::from_le_bytes(header[5..].try_into().unwrap());
+                let end = 9 + usize::try_from(len).unwrap();
+                (read.len() >= end).then_some(end)
+            })
+            .await;
+        let frame: Vec<u8> = self.read.drain(..end).collect();
+        let channel = u32::from_le_bytes(frame[..4].try_into().unwrap());
+        (channel, frame[4], frame[9..].to_vec())
     }
 
     /// Reads until `whole` finds where what is wanted ends in what was read.
@@ -107,7 +131,7 @@ impl Line {
                 }
             }
         };
-        match tokio::time::timeout(Duration::from_secs(60), read).await {
+        match tokio::time::timeout(Duration::from_mins(2), read).await {
             Ok(Some(end)) => end,
             _ => panic!(
                 "nothing more on the line after {:?}",
@@ -115,6 +139,16 @@ impl Line {
             ),
         }
     }
+}
+
+/// Runs `docker <action>` on `main`'s container, as `pause` or `unpause`.
+fn container(f: &Fixture, action: &str) {
+    let name = format!("corral-{}", f.main.id.0);
+    let done = std::process::Command::new("docker")
+        .args([action, &name])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "docker {action}: {done:?}");
 }
 
 async fn status(f: &Fixture) -> SandboxStatus {
@@ -200,4 +234,79 @@ async fn an_unknown_herdr_line_that_does_not_start_with_a_hello_does_not_wake_th
         "{refused}"
     );
     assert_eq!(status(&f).await, SandboxStatus::Sleeping);
+}
+
+// A paused container is a sandbox replaced under the engine's stream that still holds it open: its
+// core takes what the gate sends and says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_herdr_core_that_stops_answering_is_let_go_and_its_sandbox_reached_afresh() {
+    if !docker_available() {
+        return;
+    }
+    let f = Fixture::new(Limits::default()).await;
+    let mut line = Line::open(&f);
+    line.hello().await;
+    let events = line.call(2, "events.subscribe", json!({})).await["result"]["channel"].clone();
+    let held = json!({ "argv": ["sleep", "600"], "name": "held" });
+    line.call(3, "terminal.run", held).await;
+    let attach = json!({ "terminal": "held", "cols": 80, "rows": 24, "history": 0 });
+    let attached = line.call(4, "terminal.attach", attach).await["result"]["channel"].clone();
+
+    container(&f, "pause");
+    let paused = Instant::now();
+    line.send(5, "server.status", json!({})).await;
+    let (mut closed, mut missed) = (false, false);
+    let lost = loop {
+        let (channel, kind, payload) = line.frame().await;
+        let message = serde_json::from_slice::<Value>(&payload).unwrap_or(Value::Null);
+        if json!(channel) == attached && kind == CLOSE {
+            closed = true;
+        } else if json!(channel) == events && message["method"] == "missed" {
+            missed = true;
+        } else if channel == 0 && message["id"] == 5 {
+            break message;
+        }
+    };
+    let silent = paused.elapsed();
+    assert!(silent >= Duration::from_mins(1), "let go after {silent:?}");
+    assert!(closed && missed, "closed {closed}, missed {missed}");
+    assert_eq!(lost["error"]["data"]["kind"], "unavailable", "{lost}");
+    container(&f, "unpause");
+
+    let exec = line
+        .call(6, "machine.exec", json!({ "argv": ["echo", "ok"] }))
+        .await;
+    assert_eq!(
+        (&exec["result"]["code"], &exec["result"]["stdout"]),
+        (&json!(0), &json!("b2sK")),
+        "{exec}"
+    );
+    let listing = line.call(7, "terminal.list", json!({})).await;
+    let names: Vec<&Value> = listing["result"]["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|terminal| &terminal["name"])
+        .collect();
+    assert_eq!(names, [&json!("held")], "{listing}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_herdr_core_that_answers_the_gates_beat_stays_bridged_through_a_long_call() {
+    if !docker_available() {
+        return;
+    }
+    let f = Fixture::new(Limits::default()).await;
+    let mut line = Line::open(&f);
+    line.hello().await;
+    let began = Instant::now();
+    let long = json!({ "argv": ["sleep", "75"], "timeout": 120 });
+    let exec = line.call(2, "machine.exec", long).await;
+    assert!(began.elapsed() >= Duration::from_secs(75));
+    assert_eq!(exec["result"]["code"], 0, "{exec}");
+    assert!(
+        line.others.iter().all(|other| other["id"] != "corral-beat"),
+        "the gate's own call reached the client: {:?}",
+        line.others
+    );
 }

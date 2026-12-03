@@ -12,7 +12,7 @@ mod wire;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use russh::{ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client};
@@ -24,6 +24,7 @@ use self::classify::Sent;
 use self::empty::{EmptyCore, Handled, Identity};
 use self::wire::{CLOSE, DATA, Frame, Garbled, error, take_line};
 use crate::api::ClientState;
+use crate::bridge::Bridge;
 use crate::link::{Link, Looked};
 use crate::relay::FromClient;
 use crate::session::{Carried, REFUSED};
@@ -34,6 +35,13 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
 const HANDSHAKE: Duration = Duration::from_secs(30);
 const HELLO_ID: &str = "corral-hello";
 const SUBSCRIBE_ID: &str = "corral-subscribe";
+/// How long a core may owe an answer before the gate asks for its status, which a live core
+/// answers at once whatever else it holds.
+const ASK_AFTER: Duration = Duration::from_secs(30);
+/// How long a core may owe an answer before the gate lets it go, as one whose sandbox was
+/// replaced under a stream the engine still holds open.
+const GONE_AFTER: Duration = Duration::from_mins(1);
+const BEAT_ID: &str = "corral-beat";
 
 /// Whether `command` is the line Herdr's client runs to reach a machine's core, through its
 /// `sh -c` wrapper.
@@ -85,18 +93,27 @@ impl Hello {
     }
 }
 
-/// The sandbox's core, reached through the bridge.
+/// The sandbox's core, reached through `bridge`.
 struct Core {
+    bridge: Arc<Bridge>,
     write: ChannelWriteHalf<client::Msg>,
     read: ChannelReadHalf,
     buffer: Vec<u8>,
     /// Until the core answers the client's `hello`, it speaks lines.
     greeted: bool,
+    /// Since when the core owes an answer, having sent nothing since a call went to it.
+    owing: Option<Instant>,
 }
 
 impl Core {
     async fn send(&self, bytes: Vec<u8>) -> bool {
         self.write.data_bytes(Bytes::from(bytes)).await.is_ok()
+    }
+
+    /// Sends a call, which the core owes an answer to.
+    async fn call(&mut self, bytes: Vec<u8>) -> bool {
+        self.owing.get_or_insert_with(Instant::now);
+        self.send(bytes).await
     }
 }
 
@@ -216,13 +233,13 @@ pub(crate) async fn run(
     }
     let mode = match hello {
         Ok(hello) => match carried.open_core().await {
-            Some(core) => {
+            Some(mut core) => {
                 carried.hello_params = hello.params.clone();
                 carried.hello_id = hello.id.clone();
                 let mut sent = hello.line;
                 sent.push(b'\n');
                 let framed = hello.framed;
-                core.send(sent).await;
+                core.call(sent).await;
                 if framed {
                     Mode::Bridged(core)
                 } else {
@@ -312,6 +329,7 @@ impl Line {
                 Event::Core(Some(ChannelMsg::Data { data })) => match &mut mode {
                     Mode::Raw(_) => self.send(data.to_vec()).await,
                     Mode::Bridged(core) => {
+                        core.owing = None;
                         core.buffer.extend_from_slice(&data);
                         self.core_bytes(&mut mode).await
                     }
@@ -327,7 +345,8 @@ impl Line {
                         Some(beat) => self.send(beat.encode()).await,
                         None => true,
                     },
-                    Mode::Bridged(_) | Mode::Raw(_) | Mode::Gone => true,
+                    Mode::Bridged(_) => self.beat(&mut mode).await,
+                    Mode::Raw(_) | Mode::Gone => true,
                 },
             };
             if !carried {
@@ -360,11 +379,12 @@ impl Line {
     async fn client_sent(&mut self, mode: &mut Mode, frame: Frame, sent: &Sent) -> bool {
         let handled = match mode {
             Mode::Bridged(core) => {
-                if let Sent::Call { id, method, .. } = sent {
-                    self.pending
-                        .insert(id.to_string(), (id.clone(), method.clone()));
-                }
-                return core.send(frame.encode()).await;
+                let Sent::Call { id, method, .. } = sent else {
+                    return core.send(frame.encode()).await;
+                };
+                self.pending
+                    .insert(id.to_string(), (id.clone(), method.clone()));
+                return core.call(frame.encode()).await;
             }
             Mode::Raw(core) => return core.send(frame.encode()).await,
             Mode::Gone => return false,
@@ -456,6 +476,9 @@ impl Line {
                 Ok(None) => return true,
                 Err(Garbled) => return self.raw(mode).await,
             };
+            if is_beat_answer(&frame) {
+                continue;
+            }
             self.track(&frame);
             if !self.send(frame.encode()).await {
                 return false;
@@ -493,6 +516,33 @@ impl Line {
             }
             _ => {}
         }
+    }
+
+    /// Asks a core that owes an answer for its status, and lets go of one silent too long.
+    async fn beat(&mut self, mode: &mut Mode) -> bool {
+        let Mode::Bridged(core) = mode else {
+            return true;
+        };
+        let Some(silent) = core.owing.map(|since| since.elapsed()) else {
+            return true;
+        };
+        if silent >= GONE_AFTER {
+            let bridge = core.bridge.clone();
+            info!(
+                username = self.link.username,
+                sandbox = bridge.sandbox.0,
+                silent_s = silent.as_secs(),
+                "the sandbox's Herdr core stopped answering; the gate lets go of its bridge"
+            );
+            self.link.forget_bridge(&bridge).await;
+            return self.core_ended(mode).await;
+        }
+        if silent >= ASK_AFTER && core.greeted {
+            let status =
+                json!({ "jsonrpc": "2.0", "id": BEAT_ID, "method": "server.status", "params": {} });
+            core.send(Frame::rpc(&status).encode()).await;
+        }
+        true
     }
 
     /// The core is gone, as when the sandbox went to sleep under the line: the gate tells the
@@ -598,7 +648,7 @@ impl Line {
                 return false;
             }
         }
-        let core = woken.core;
+        let mut core = woken.core;
         for frame in woken.after {
             self.track(&frame);
             if !self.send(frame.encode()).await {
@@ -606,10 +656,14 @@ impl Line {
             }
         }
         for frame in std::mem::take(&mut self.kept).into_iter().chain(held) {
-            if let Ok(Sent::Call { id, method, .. }) = Sent::read(&frame) {
-                self.pending.insert(id.to_string(), (id, method));
-            }
-            if !core.send(frame.encode()).await {
+            let sent = match Sent::read(&frame) {
+                Ok(Sent::Call { id, method, .. }) => {
+                    self.pending.insert(id.to_string(), (id, method));
+                    core.call(frame.encode()).await
+                }
+                _ => core.send(frame.encode()).await,
+            };
+            if !sent {
                 return false;
             }
         }
@@ -646,8 +700,7 @@ impl Line {
 
     /// Opens a channel to the sandbox's core.
     async fn open_core(&self) -> Option<Core> {
-        let bridge = self.link.made()?;
-        open_core(&bridge.sshd, &self.command, &self.env).await
+        open_core(self.link.made()?, &self.command, &self.env).await
     }
 
     /// Keeps the core's identity for when the sandbox sleeps, once it changes.
@@ -710,6 +763,15 @@ fn is_call(frame: &Frame, id: &Value) -> bool {
     matches!(Sent::read(frame), Ok(Sent::Call { id: called, .. }) if called == *id)
 }
 
+/// Whether the core answers the gate's own status call, which the client never made.
+fn is_beat_answer(frame: &Frame) -> bool {
+    frame.channel == 0
+        && frame.kind == DATA
+        && frame
+            .message()
+            .is_ok_and(|message| message.get("method").is_none() && message["id"] == BEAT_ID)
+}
+
 fn chrono_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -719,12 +781,8 @@ fn chrono_millis() -> u64 {
 }
 
 /// Opens a session in the sandbox running Herdr's own line, as the client asked for it.
-async fn open_core(
-    sshd: &client::Handle<crate::bridge::Sandbox>,
-    command: &[u8],
-    env: &[(String, String)],
-) -> Option<Core> {
-    let channel = sshd.channel_open_session().await.ok()?;
+async fn open_core(bridge: Arc<Bridge>, command: &[u8], env: &[(String, String)]) -> Option<Core> {
+    let channel = bridge.sshd.channel_open_session().await.ok()?;
     let (mut read, write) = channel.split();
     for (name, value) in env {
         let _ = write.set_env(false, name.clone(), value.clone()).await;
@@ -738,10 +796,12 @@ async fn open_core(
         }
     }
     Some(Core {
+        bridge,
         write,
         read,
         buffer: Vec::new(),
         greeted: false,
+        owing: None,
     })
 }
 
@@ -755,7 +815,7 @@ async fn wake(
 ) -> Result<Woken, String> {
     let bridge = link.bridge().await?;
     let unreachable = || format!("{}'s Herdr core cannot be reached", link.sandbox());
-    let mut core = open_core(&bridge.sshd, &command, &env)
+    let mut core = open_core(bridge, &command, &env)
         .await
         .ok_or_else(unreachable)?;
     let handshake = async {
