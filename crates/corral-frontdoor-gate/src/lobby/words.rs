@@ -144,12 +144,17 @@ pub(crate) fn allowed_ports(installer: &Installer) -> Option<String> {
     Some(format!("The admin allows {}.", allowed.join(", ")))
 }
 
-pub(crate) fn progress(installer: &Installer, phase: Phase) -> String {
+/// What the installer does in a phase of making, such as "Creating new.adam".
+pub(crate) fn doing(installer: &Installer, phase: Phase) -> String {
     let doing = match phase {
         Phase::Creating => "Creating",
         Phase::Starting => "Starting",
     };
-    format!("{doing} {}... {} s", installer.login(), installer.seconds)
+    format!("{doing} {}", installer.login())
+}
+
+pub(crate) fn progress(doing: &str, seconds: u64) -> String {
+    format!("{doing}... {seconds} s")
 }
 
 pub(crate) fn named_images(installer: &Installer) -> String {

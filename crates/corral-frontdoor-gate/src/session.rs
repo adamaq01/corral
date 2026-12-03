@@ -24,6 +24,7 @@ const CLOSE_PATIENCE: Duration = Duration::from_secs(5);
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// The terminal a client asked for.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Terminal {
     pub(crate) term: String,
     col_width: u32,

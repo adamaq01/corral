@@ -40,6 +40,15 @@ impl FromClient {
             backlog: &self.backlog,
         })
     }
+
+    /// What a test sends on `messages`, as a client would.
+    #[cfg(test)]
+    pub(crate) fn sent(messages: mpsc::UnboundedReceiver<ChannelMsg>) -> Self {
+        Self {
+            messages,
+            backlog: Backlog::new(usize::MAX),
+        }
+    }
 }
 
 /// A message from the client, counted in the backlog until dropped.

@@ -1,6 +1,8 @@
 //! The lobby on a full screen: the alternate screen of the client's terminal, drawn with ratatui
 //! and driven with keys.
 
+use std::marker::PhantomData;
+
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,44 +11,47 @@ use ratatui::{Frame, Terminal};
 
 use super::View;
 use super::backend::ChannelBackend;
-use super::installer::{Event, Field, Installer, Step};
+use super::installer::{Field, Installer, Step};
 use super::keys::keys;
+use super::program::Program;
 use super::words;
 
 const ENTER: &str = "\x1b[?1049h";
 const LEAVE: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
-pub(crate) struct Screen {
+pub(crate) struct Screen<P> {
     terminal: Terminal<ChannelBackend>,
+    program: PhantomData<P>,
 }
 
-impl Screen {
+impl<P: Program> Screen<P> {
     pub(crate) fn new(cols: u16, rows: u16, color: bool) -> Self {
         let backend = ChannelBackend::new(Size::new(cols, rows), color);
         Self {
             terminal: Terminal::new(backend).expect("a channel backend never fails"),
+            program: PhantomData,
         }
     }
 
-    fn draw(&mut self, installer: &Installer) -> String {
-        let _ = self.terminal.draw(|frame| render(installer, frame));
+    fn draw(&mut self, program: &P) -> String {
+        let _ = self.terminal.draw(|frame| program.render(frame));
         self.terminal.backend_mut().take()
     }
 }
 
-impl View for Screen {
-    fn open(&mut self, installer: &Installer) -> String {
+impl<P: Program> View<P> for Screen<P> {
+    fn open(&mut self, program: &P) -> String {
         self.terminal.backend_mut().write(ENTER);
         let _ = self.terminal.clear();
-        self.draw(installer)
+        self.draw(program)
     }
 
-    fn input(&mut self, data: &[u8], _: &mut String) -> Vec<Event> {
-        keys(data).into_iter().map(Event::Key).collect()
+    fn input(&mut self, data: &[u8], _: &mut String) -> Vec<P::Event> {
+        keys(data).into_iter().map(P::key).collect()
     }
 
-    fn show(&mut self, installer: &Installer) -> String {
-        self.draw(installer)
+    fn show(&mut self, program: &P) -> String {
+        self.draw(program)
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -174,7 +179,10 @@ fn body_of(installer: &Installer, frame: &mut Frame, body: Rect) {
             frame,
             body,
             vec![
-                Line::from(words::progress(installer, *phase)),
+                Line::from(words::progress(
+                    &words::doing(installer, *phase),
+                    installer.seconds,
+                )),
                 Line::from(""),
                 Line::from("Its shell opens here once it is up."),
             ],

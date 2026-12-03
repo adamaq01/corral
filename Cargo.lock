@@ -969,6 +969,7 @@ dependencies = [
  "bytes",
  "corral-core",
  "corral-engine-docker",
+ "futures-util",
  "getrandom 0.4.3",
  "ipnet",
  "portable-pty",

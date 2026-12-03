@@ -7,6 +7,7 @@ edition.workspace = true
 axum.workspace = true
 bytes = "1.12.2"
 corral-core = { path = "../corral-core" }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
 ipnet = "2.12.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["std"] }
