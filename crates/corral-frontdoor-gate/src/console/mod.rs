@@ -699,9 +699,10 @@ pub(crate) mod tests {
     use corral_core::fakes::sandbox_name;
     use serde_json::{Value, json};
 
-    use super::{Action, Console, Effect, Event, Loaded, OnSandbox, Outcome, offer};
+    use super::{Action, Console, Effect, Event, Loaded, OnSandbox, Outcome, offer, run};
     use crate::api::{ImageChoice, NamedImages, Offer, ReachOffer, SizeChoice};
     use crate::lobby::{Key, Program, drawn_at};
+    use crate::member;
 
     pub(crate) const UNREACHABLE: &str =
         "Corral cannot be reached right now; try again in a moment";
@@ -1151,6 +1152,20 @@ pub(crate) mod tests {
         assert!(!shown.contains("work is going to sleep."), "{shown}");
         keys(&mut console, &[Key::Up]);
         assert!(!screen(&console).contains(REFUSED));
+    }
+
+    #[test]
+    fn an_action_corral_does_not_answer_in_time_says_so_and_another_may_start() {
+        let mut console = listing(three());
+        keys(&mut console, &[Key::Char('s')]);
+        let timed_out = run::said(member::Error::TimedOut);
+        assert_eq!(console.handle(Event::Acted(Err(timed_out))), None);
+        let shown = screen(&console);
+        assert!(shown.contains("Corral did not answer in time."), "{shown}");
+        assert_eq!(
+            keys(&mut console, &[Key::Char('w')]),
+            [act("main", Action::Wake)]
+        );
     }
 
     #[test]

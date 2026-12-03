@@ -1,6 +1,7 @@
 //! The public API as the member of a login, through a session the server mints for it.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use corral_api::session;
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderValue};
@@ -12,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::api::ConsoleSessionMinted;
 use crate::client::ServerClient;
 
+/// How long a request to the API may take, its answer read in full.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 /// Calls `/api` with the member's session, minted again once when the API no longer takes it.
 /// Clones share the session.
 #[derive(Clone)]
@@ -21,6 +25,7 @@ pub(crate) struct MemberClient {
     cookie: Arc<Mutex<HeaderValue>>,
     /// The web UI's base URL, as people open it.
     pub(crate) web: String,
+    patience: Duration,
 }
 
 #[derive(Debug)]
@@ -29,6 +34,8 @@ pub(crate) enum Error {
     Refused(String),
     /// The API refused a session minted again, or the login has no member any more.
     SessionEnded,
+    /// The API did not answer within the client's patience.
+    TimedOut,
     /// Corral could not be asked, or its answer could not be read.
     Failed(corral_core::Error),
 }
@@ -51,6 +58,7 @@ impl MemberClient {
                 server,
                 username: username.to_owned(),
                 web,
+                patience: PATIENCE,
             }),
             ConsoleSessionMinted::Refused { reason } => Err(Error::Refused(reason)),
         }
@@ -114,11 +122,12 @@ impl MemberClient {
             .server
             .http
             .request(method, format!("{}{path}", self.server.base))
+            .timeout(self.patience)
             .header(COOKIE, cookie);
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
-        request.send().await.map_err(|err| failed(path, err))
+        request.send().await.map_err(|err| unanswered(path, err))
     }
 
     async fn mint_again(&self) -> Result<(), Error> {
@@ -156,7 +165,10 @@ fn json(path: &str, body: &impl Serialize) -> Result<String, Error> {
 
 async fn read<T: DeserializeOwned>(response: Response, path: &str) -> Result<T, Error> {
     let status = response.status();
-    let body = response.bytes().await.map_err(|err| failed(path, err))?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| unanswered(path, err))?;
     if !status.is_success() {
         let sentence = serde_json::from_slice::<ErrorBody>(&body)
             .map_or_else(|_| status.to_string(), |body| body.error);
@@ -164,6 +176,14 @@ async fn read<T: DeserializeOwned>(response: Response, path: &str) -> Result<T, 
     }
     let body: &[u8] = if body.is_empty() { b"null" } else { &body };
     serde_json::from_slice(body).map_err(|err| failed(path, err))
+}
+
+fn unanswered(path: &str, err: reqwest::Error) -> Error {
+    if err.is_timeout() {
+        Error::TimedOut
+    } else {
+        failed(path, err)
+    }
 }
 
 fn failed(path: &str, err: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -208,6 +228,9 @@ mod tests {
     }
 
     type Shared = Arc<(Mock, Mutex<Seen>)>;
+
+    /// Where the API never answers.
+    const SILENT: &str = "/api/silent";
 
     fn ok() -> Response {
         Json(json!({ "ok": true })).into_response()
@@ -261,6 +284,7 @@ mod tests {
         let app = Router::new()
             .route(CONSOLE_SESSION, post(mint))
             .route("/api/{*path}", any(api))
+            .route(SILENT, any(std::future::pending::<Response>))
             .with_state(shared.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -416,5 +440,25 @@ mod tests {
             };
             assert_eq!(sentence, said);
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_corral_never_answers_gives_up_at_the_bound() {
+        let (client, _) = served(Mock {
+            sessions: &["one"],
+            accepted: &["one"],
+            answer: ok,
+        })
+        .await;
+        let mut client = client.unwrap();
+        client.patience = Duration::from_millis(200);
+        let began = std::time::Instant::now();
+        let error = client.get::<Value>(SILENT).await;
+        assert!(matches!(error, Err(Error::TimedOut)), "{error:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
     }
 }

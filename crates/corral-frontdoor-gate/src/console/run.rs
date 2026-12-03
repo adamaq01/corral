@@ -157,6 +157,10 @@ pub(crate) fn said(error: member::Error) -> String {
     match error {
         member::Error::Refused(reason) => reason,
         member::Error::SessionEnded => words::SESSION_ENDED.to_owned(),
+        member::Error::TimedOut => {
+            warn!("Corral did not answer the console in time");
+            words::TIMED_OUT.to_owned()
+        }
         member::Error::Failed(error) => {
             warn!(%error, "could not ask Corral for the console");
             unreachable()

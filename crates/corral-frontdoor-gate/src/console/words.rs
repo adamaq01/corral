@@ -35,6 +35,8 @@ pub(crate) const PROMPT: &str = "> ";
 
 pub(crate) const SESSION_ENDED: &str = "Your session ended. Open the console again.";
 
+pub(crate) const TIMED_OUT: &str = "Corral did not answer in time.";
+
 pub(crate) const STILL_WORKING: &str = "Still working...";
 
 pub(crate) const DELETES: &str =
