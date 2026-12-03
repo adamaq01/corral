@@ -91,12 +91,18 @@ impl Link {
         if let Some(bridge) = held.as_ref().filter(|bridge| !bridge.sshd.is_closed()) {
             return Ok(bridge.clone());
         }
-        self.set_reaching(Some(Instant::now()));
-        let reached = self.reach().await;
-        self.set_reaching(None);
-        let bridge = self.open(reached?).await?;
+        let bridge = self.bridge_to(&self.username).await?;
         *held = Some(bridge.clone());
         Ok(bridge)
+    }
+
+    /// A bridge into the sandbox `login` names, of the connection's member, waking it, or why
+    /// none. The connection keeps it for no other channel.
+    pub(crate) async fn bridge_to(&self, login: &str) -> Result<Arc<Bridge>, String> {
+        self.set_reaching(Some(Instant::now()));
+        let reached = self.reach(login).await;
+        self.set_reaching(None);
+        self.open(reached?).await
     }
 
     /// Where the connection arrives, leaving a sleeping sandbox asleep, with what the client
@@ -183,25 +189,31 @@ impl Link {
         }
     }
 
+    /// The handle of the login's member.
+    pub(crate) fn handle(&self) -> &str {
+        self.username
+            .split_once('.')
+            .map_or(self.username.as_str(), |(_, handle)| handle)
+    }
+
     fn set_reaching(&self, since: Option<Instant>) {
         *self.reaching.lock().unwrap_or_else(PoisonError::into_inner) = since;
     }
 
     /// Wakes the sandbox, and waits until it takes sessions, without opening one.
     pub(crate) async fn wake(&self) -> Result<(), String> {
-        self.reach().await.map(drop)
+        self.reach(&self.username).await.map(drop)
     }
 
-    /// Wakes the sandbox, and waits until it takes sessions.
-    async fn reach(&self) -> Result<(SandboxId, String), String> {
+    /// Wakes the sandbox `username` names, and waits until it takes sessions.
+    async fn reach(&self, username: &str) -> Result<(SandboxId, String), String> {
         let started = Instant::now();
         let mut waking = false;
         let request = Arrive {
-            username: self.username.clone(),
+            username: username.to_owned(),
             wake: true,
             client: None,
         };
-        let username = &self.username;
         loop {
             let arrived = self.server.arrive(&request).await.map_err(|error| {
                 warn!(%error, username, "could not ask Corral for a sandbox");

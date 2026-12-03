@@ -24,6 +24,7 @@ use crate::api::{
     CLIENT_STATE, CONSOLE_SESSION, CREATE, CheckImage, ClientState, ConsoleSession,
     ConsoleSessionMinted, Create, Created, Enter, Entered, EntryKind, ImageChecked, ImageChoice,
     LOBBY, MadeEntry, NamedImages, OfferedEntry, ReachOffer, ReachSpec, RepositorySpec, SizeChoice,
+    SizeResources,
 };
 use crate::{GateConfig, GateSecret};
 
@@ -352,9 +353,11 @@ fn offered(catalog: &Catalog, offer: Offer) -> api::Offer {
             .map(|size| SizeChoice {
                 key: size.key.to_string(),
                 label: size.label.clone(),
-                cpu_millis: size.resources.cpu_millis.limit(),
-                memory_bytes: size.resources.memory_bytes.limit(),
-                home_bytes: size.resources.home_bytes.get(),
+                resources: Some(SizeResources {
+                    cpu_millis: size.resources.cpu_millis.limit(),
+                    memory_bytes: size.resources.memory_bytes.limit(),
+                    home_bytes: size.resources.home_bytes.get(),
+                }),
             })
             .collect(),
         default_image: offer.defaults.image.to_string(),

@@ -161,15 +161,20 @@ impl Drop for Container {
 impl Fixture {
     /// Adam, with a registered key and a sandbox `main` running in a real container.
     pub async fn new(limits: Limits) -> Self {
-        Self::with(limits, true).await
+        Self::with(limits, true, CONSOLE_SESSION_SECS).await
     }
 
     /// Adam, as `new`, with `main` known only to the fakes.
     pub async fn without_container(limits: Limits) -> Self {
-        Self::with(limits, false).await
+        Self::with(limits, false, CONSOLE_SESSION_SECS).await
     }
 
-    async fn with(limits: Limits, container: bool) -> Self {
+    /// As `without_container`, with console sessions that last `secs`.
+    pub async fn with_console_sessions_of(secs: u64) -> Self {
+        Self::with(Limits::default(), false, secs).await
+    }
+
+    async fn with(limits: Limits, container: bool, console_session_secs: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let world = World::new();
         let adam = world.member("adam").await;
@@ -185,7 +190,7 @@ impl Fixture {
         let internal = format!("http://{}", listener.local_addr().unwrap());
         let api = corral_api::testing::api(&world);
         let settings = GateConfig {
-            console_session_secs: NonZeroU64::new(CONSOLE_SESSION_SECS).unwrap(),
+            console_session_secs: NonZeroU64::new(console_session_secs).unwrap(),
             ..GateConfig::default()
         };
         let app = router(

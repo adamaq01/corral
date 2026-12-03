@@ -1,24 +1,39 @@
-//! The console on lines: the sandboxes as numbered rows under their headings, and on `?` what
-//! can be typed.
+//! The console on lines: the sandboxes as numbered rows under their headings, what the last
+//! action did above them and a refusal under its row, on `?` what can be typed, and the questions
+//! of a deletion or of the installer while one runs.
 
 use std::fmt::Write as _;
 
 use corral_core::domain::SandboxStatus;
 
-use super::{Console, words};
-use crate::lobby::Shown;
+use super::{Console, Deletion, Mode, words};
+use crate::lobby::{Program, Shown};
 
 pub(crate) fn intro() -> String {
     format!("{}\r\n", words::INTRO)
 }
 
-/// The sandboxes, or what can be typed, then the prompt; only what is happening while the first
-/// load runs.
+/// The installer's question while it runs, the name before a deletion, the seconds of an action
+/// under way, or else the sandboxes or what can be typed, then the prompt; only what is happening
+/// while the first load runs.
 pub(crate) fn shown(console: &Console) -> Shown {
+    match &console.mode {
+        Mode::Creating(installer) => return installer.shown(),
+        Mode::Deleting(deletion) => return Shown::Asking(deleting(deletion)),
+        Mode::List => {}
+    }
+    if let Some((doing, seconds)) = words::underway(console) {
+        return Shown::Working { doing, seconds };
+    }
     let mut out = String::new();
     if console.help {
-        let _ = write!(out, "{}\r\n", words::HELP);
+        for line in words::HELP {
+            let _ = write!(out, "{line}\r\n");
+        }
     } else {
+        if let Some((said, _)) = &console.status {
+            let _ = write!(out, "{said}\r\n");
+        }
         if let Some(problem) = words::problem(console) {
             let _ = write!(out, "{problem}\r\n");
         }
@@ -37,7 +52,8 @@ pub(crate) fn shown(console: &Console) -> Shown {
     Shown::Asking(out)
 }
 
-/// The sandboxes numbered from 1 under their headings, a failed one with why under it.
+/// The sandboxes numbered from 1 under their headings, a failed one with why under it, and the
+/// one an action was refused on with the refusal.
 fn rows(out: &mut String, console: &Console) {
     let rows: Vec<[String; 5]> = console.sandboxes.iter().map(words::cells).collect();
     let widths = words::widths(&rows);
@@ -47,6 +63,11 @@ fn rows(out: &mut String, console: &Console) {
         let _ = write!(out, "{:>3}) {}\r\n", n + 1, padded(row, &widths));
         if let SandboxStatus::Failed(why) = &sandbox.status {
             let _ = write!(out, "     {}\r\n", words::failed(why));
+        }
+        if let Some((refused, reason)) = &console.refusal
+            && *refused == sandbox.name
+        {
+            let _ = write!(out, "     {reason}\r\n");
         }
     }
 }
@@ -60,12 +81,30 @@ fn padded(row: &[String; 5], widths: &[usize; 5]) -> String {
     cells.join("  ").trim_end().to_owned()
 }
 
+/// The name asked for before the sandbox is deleted, after the rule's problem when the one typed
+/// is not its name.
+fn deleting(deletion: &Deletion) -> String {
+    let name = &deletion.name;
+    let mut out = String::new();
+    if deletion.wrong {
+        let _ = write!(out, "Problem: {}\r\n", words::not_it(name));
+    }
+    let _ = write!(
+        out,
+        "{} {}\r\n{}, or press Enter to keep it: ",
+        words::delete(name),
+        words::DELETES,
+        words::rule(name)
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use crate::console::tests::{listing, loaded, sandbox, three};
-    use crate::console::{Console, Effect, Event};
+    use crate::console::tests::{REFUSED, act, listing, loaded, sandbox, three};
+    use crate::console::{Action, Console, Effect, Event};
     use crate::lobby::{Lines, View};
 
     const ROWS: &str = "     Name     State     Default  Reach address  Public\r\n  1) main     \
@@ -90,7 +129,7 @@ mod tests {
 
     #[test]
     fn the_sandboxes_are_numbered_under_their_headings_and_each_answer_is_asked_again() {
-        let mut console = Console::new();
+        let mut console = Console::new("adam");
         let mut lines = Lines::new();
         assert_eq!(
             lines.open(&console),
@@ -103,7 +142,10 @@ mod tests {
         console.handle(Event::Seconds(1));
         assert_eq!(lines.show(&console), "");
 
-        let help = "?\r\nPress Enter to list your sandboxes again, or type q to leave.\r\n> ";
+        let help = "?\r\nType a sandbox's number to open a shell in it, or a letter and its \
+                    number:\r\n  w 2  wake it    s 2  put it to sleep    r 2  restart it\r\n  * 2  \
+                    make it the default    x 2  delete it\r\nType n to make a sandbox, Enter to \
+                    list your sandboxes again, or q to leave.\r\n> ";
         assert_eq!(
             typed(&mut lines, &mut console, "?\r"),
             (help.to_owned(), vec![])
@@ -152,7 +194,7 @@ mod tests {
                 .open(&console)
                 .ends_with("\r\nNo sandbox yet. Press n to make one.\r\n> "),
         );
-        let mut console = Console::new();
+        let mut console = Console::new("adam");
         let mut lines = Lines::new();
         lines.open(&console);
         console.handle(Event::Seconds(0));
@@ -171,6 +213,128 @@ mod tests {
                 "Could not refresh: not signed in. This is the last state Corral reported.\r\n     \
                  Name"
             ),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_letter_and_a_number_act_on_that_sandbox_and_say_what_they_did() {
+        let mut console = listing(three());
+        let mut lines = Lines::new();
+        lines.open(&console);
+        let cases = [
+            ("w 2", act("work", Action::Wake)),
+            ("s 1", act("main", Action::Sleep)),
+            ("r 3", act("scratch", Action::Restart)),
+            ("* 2", act("work", Action::MakeDefault)),
+            ("2", act("work", Action::Enter)),
+            ("enter 1", act("main", Action::Enter)),
+        ];
+        for (answer, effect) in cases {
+            let (_, effects) = typed(&mut lines, &mut console, &format!("{answer}\r"));
+            assert_eq!(effects, [effect], "{answer}");
+            console.handle(Event::Acted(Err(REFUSED.to_owned())));
+        }
+        for wrong in ["s 9", "s", "w two", "z 1"] {
+            let (out, effects) = typed(&mut lines, &mut console, &format!("{wrong}\r"));
+            assert_eq!(effects, [], "{wrong}");
+            assert!(out.contains("Type a sandbox's number"), "{wrong}: {out:?}");
+        }
+
+        typed(&mut lines, &mut console, "w 2\r");
+        console.handle(Event::Acted(Ok(())));
+        let shown = lines.show(&console);
+        assert!(
+            shown.starts_with("\r\nwork is waking.\r\n     Name"),
+            "{shown:?}"
+        );
+        typed(&mut lines, &mut console, "s 2\r");
+        console.handle(Event::Acted(Err(REFUSED.to_owned())));
+        let shown = lines.show(&console);
+        assert!(
+            shown.contains(
+                "  2) work     sleeping           pending        0\r\n     conflict: a session \
+                 holds work awake\r\n  3) scratch"
+            ),
+            "{shown:?}"
+        );
+        assert!(!shown.contains("work is waking."), "{shown:?}");
+    }
+
+    #[test]
+    fn an_action_under_way_counts_its_seconds_then_the_list_comes_back() {
+        let mut console = listing(three());
+        let mut lines = Lines::new();
+        lines.open(&console);
+        let (out, effects) = typed(&mut lines, &mut console, "2\r");
+        assert_eq!(effects, [act("work", Action::Enter)]);
+        assert_eq!(out, "2\r\nWaking work... 0 s");
+        console.handle(Event::Seconds(13));
+        assert_eq!(lines.show(&console), "\rWaking work... 12 s");
+        let (out, effects) = typed(&mut lines, &mut console, "w 1\r");
+        assert_eq!(effects, []);
+        assert_eq!(out, "w 1\r\nWaking work... 12 s");
+        let refused = "cannot wake sandbox work: one sandbox runs at a time";
+        console.handle(Event::Acted(Err(refused.to_owned())));
+        let shown = lines.show(&console);
+        assert!(shown.starts_with("\r\n     Name"), "{shown:?}");
+        assert!(
+            shown.contains(&format!(
+                "  2) work     sleeping           pending        0\r\n     {refused}\r\n"
+            )),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn x_and_a_number_ask_for_the_name_and_enter_alone_keeps_the_sandbox() {
+        let mut console = listing(three());
+        let mut lines = Lines::new();
+        lines.open(&console);
+        let ask = "Delete scratch? This deletes the sandbox and everything in its home directory. \
+                   It cannot be undone.\r\nType scratch to delete it, or press Enter to keep it: ";
+        assert_eq!(
+            typed(&mut lines, &mut console, "x 3\r"),
+            (format!("x 3\r\n{ask}"), vec![])
+        );
+        assert_eq!(
+            typed(&mut lines, &mut console, "main\r"),
+            (
+                format!("main\r\nProblem: that is not scratch\r\n{ask}"),
+                vec![]
+            )
+        );
+        let (out, effects) = typed(&mut lines, &mut console, "\r");
+        assert_eq!(effects, []);
+        assert!(out.starts_with("\r\n     Name"), "{out:?}");
+        typed(&mut lines, &mut console, "x 3\r");
+        let (_, effects) = typed(&mut lines, &mut console, "scratch\r");
+        assert_eq!(effects, [act("scratch", Action::Delete)]);
+    }
+
+    #[test]
+    fn n_asks_the_installers_own_questions_then_comes_back_to_the_list() {
+        let mut console = listing(three());
+        let mut lines = Lines::new();
+        lines.open(&console);
+        let (out, _) = typed(&mut lines, &mut console, "n\r");
+        assert_eq!(out, "n\r\nName the sandbox (a-z, 0-9 and -, up to 32): ");
+        let mut out = String::new();
+        for answer in ["fresh", "", "2", "", ""] {
+            out = typed(&mut lines, &mut console, &format!("{answer}\r")).0;
+        }
+        assert!(out.contains("Size         Large (large)\r\n"), "{out:?}");
+        assert!(out.ends_with("Create it? [Y/n]: "), "{out:?}");
+        let (out, effects) = typed(&mut lines, &mut console, "\r");
+        assert!(
+            matches!(effects.as_slice(), [Effect::Act(Action::Create(_))]),
+            "{effects:?}"
+        );
+        assert_eq!(out, "\r\nCreating fresh.adam... 0 s");
+        console.handle(Event::Acted(Ok(())));
+        let shown = lines.show(&console);
+        assert!(
+            shown.starts_with("\r\nfresh is made.\r\n     Name"),
             "{shown:?}"
         );
     }

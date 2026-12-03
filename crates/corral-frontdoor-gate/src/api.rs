@@ -141,6 +141,15 @@ pub struct NamedImages {
 pub struct SizeChoice {
     pub key: String,
     pub label: String,
+    /// Absent where the offer comes from the public API's catalog, which does not say them.
+    #[serde(flatten)]
+    pub resources: Option<SizeResources>,
+}
+
+/// What a size gives a sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeResources {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     pub home_bytes: u64,

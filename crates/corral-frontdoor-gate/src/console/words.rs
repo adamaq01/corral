@@ -1,9 +1,10 @@
 //! How the console words what it shows, the same on a full screen and on lines.
 
 use corral_api::dto::{CatalogDto, Choice, ExposedPort, ReachDto, SandboxDto};
-use corral_core::domain::SandboxStatus;
+use corral_core::domain::{SandboxName, SandboxStatus};
 
-use super::Console;
+use super::{Action, Console, Mode, SHOWN};
+use crate::lobby::progress;
 
 pub(crate) const TITLE: &str = " Corral: your sandboxes ";
 
@@ -15,11 +16,96 @@ pub(crate) const EMPTY: &str = "No sandbox yet. Press n to make one.";
 
 pub(crate) const KEYS: &str = "Up/Down: move  Esc or q: leave";
 
-pub(crate) const HELP: &str = "Press Enter to list your sandboxes again, or type q to leave.";
+const ACTIONS: &str = "Enter: shell  w: wake  s: sleep  r: restart  *: default  x: delete  n: new";
+
+const NEW: &str = "n: new";
+
+pub(crate) const DELETE_KEYS: &str = "Enter: delete it  Esc: keep it";
+
+pub(crate) const HELP: [&str; 4] = [
+    "Type a sandbox's number to open a shell in it, or a letter and its number:",
+    "  w 2  wake it    s 2  put it to sleep    r 2  restart it",
+    "  * 2  make it the default    x 2  delete it",
+    "Type n to make a sandbox, Enter to list your sandboxes again, or q to leave.",
+];
 
 pub(crate) const PROMPT: &str = "> ";
 
 pub(crate) const SESSION_ENDED: &str = "Your session ended. Open the console again.";
+
+pub(crate) const STILL_WORKING: &str = "Still working...";
+
+pub(crate) const DELETES: &str =
+    "This deletes the sandbox and everything in its home directory. It cannot be undone.";
+
+/// The keys that act, where the console is.
+pub(crate) fn actions(console: &Console) -> &'static str {
+    match (&console.mode, console.selection(), &console.catalog) {
+        (Mode::Deleting(_), _, _) | (_, None, None) => "",
+        (_, None, Some(_)) => NEW,
+        (_, Some(_), _) => ACTIONS,
+    }
+}
+
+/// What an action is doing while it runs, such as "Waking main".
+pub(crate) fn doing(action: &Action) -> String {
+    let name = action.sandbox();
+    match action {
+        Action::Enter(_) | Action::Wake(_) => format!("Waking {name}"),
+        Action::Sleep(_) => format!("Putting {name} to sleep"),
+        Action::Restart(_) => format!("Restarting {name}"),
+        Action::MakeDefault(_) => format!("Making {name} the default"),
+        Action::Delete(_) => format!("Deleting {name}"),
+        Action::Create(_) => format!("Creating {name}"),
+    }
+}
+
+/// What an action did, once the API took it.
+pub(crate) fn done(action: &Action) -> String {
+    let name = action.sandbox();
+    match action {
+        Action::Enter(_) | Action::Wake(_) => format!("{name} is waking."),
+        Action::Sleep(_) => format!("{name} is going to sleep."),
+        Action::Restart(_) => format!("{name} is restarting."),
+        Action::MakeDefault(_) => format!("{name} is now the default."),
+        Action::Delete(_) => format!("{name} is being deleted."),
+        Action::Create(_) => format!("{name} is made."),
+    }
+}
+
+/// The action under way, as what it does and for how many seconds.
+pub(crate) fn underway(console: &Console) -> Option<(String, u64)> {
+    let pending = console.pending.as_ref()?;
+    Some((
+        doing(&pending.action),
+        console.now.saturating_sub(pending.since),
+    ))
+}
+
+/// The status line: what the last action did, for five seconds, or else how long the one under
+/// way has lasted, from its first second.
+pub(crate) fn status(console: &Console) -> Option<String> {
+    let said = console.status.as_ref();
+    match said.filter(|&&(_, at)| console.now < at + SHOWN) {
+        Some((said, _)) => Some(said.clone()),
+        None => underway(console)
+            .filter(|&(_, seconds)| seconds > 0)
+            .map(|(doing, seconds)| progress(&doing, seconds)),
+    }
+}
+
+pub(crate) fn delete(name: &SandboxName) -> String {
+    format!("Delete {name}?")
+}
+
+/// The rule a deletion's prompt says before the API is asked.
+pub(crate) fn rule(name: &SandboxName) -> String {
+    format!("Type {name} to delete it")
+}
+
+pub(crate) fn not_it(name: &SandboxName) -> String {
+    format!("that is not {name}")
+}
 
 pub(crate) const HEADINGS: [&str; 5] = ["Name", "State", "Default", "Reach address", "Public"];
 

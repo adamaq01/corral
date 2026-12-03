@@ -59,10 +59,10 @@ pub struct Choice {
 #[serde(rename_all = "camelCase")]
 pub struct NamedImages {
     /// Registries, or repository paths in one, that a named image must come from.
-    registries: Vec<String>,
+    pub registries: Vec<String>,
     /// The most a named image may take to download, its layers compressed.
     #[ts(type = "number")]
-    max_bytes: u64,
+    pub max_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -92,8 +92,8 @@ pub struct CatalogDto {
 #[derive(Serialize, Deserialize, TS)]
 #[ts(rename = "ReachOffer")]
 pub struct ReachOfferDto {
-    offered: bool,
-    ports: OfferedPorts,
+    pub offered: bool,
+    pub ports: OfferedPorts,
 }
 
 /// `"any"`, or the only ports the admin allows.

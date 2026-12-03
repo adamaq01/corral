@@ -1,5 +1,5 @@
 //! The Sandboxes screen: the member's sandboxes in a table, with the selected one's detail under
-//! it, or beside it on a wide terminal.
+//! it, or beside it on a wide terminal, and the keys that act on them.
 
 use corral_core::domain::SandboxStatus;
 use ratatui::Frame;
@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Padding, Paragraph, Row, Table, TableState, Wrap};
 
-use super::{Console, words};
+use super::{Console, Deletion, Mode, words};
 use crate::lobby::picked;
 
 /// The narrowest terminal that shows the detail beside the table.
@@ -37,12 +37,19 @@ pub(crate) fn render(console: &Console, frame: &mut Frame) {
     frame.render_widget(block, frame.area());
     let problem = words::problem(console);
     let under = console.refreshed.is_some() && problem.is_some();
-    let [body, problem_area, footer] = Layout::vertical([
+    let [body, problem_area, status, actions, footer] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(if under { 3 } else { 0 }),
         Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .areas(inner);
+    if let Some(said) = words::status(console) {
+        frame.render_widget(Line::from(Span::styled(said, bold())), status);
+    }
+    let keys = Span::styled(words::actions(console), dim());
+    frame.render_widget(Line::from(keys), actions);
     footer_of(console, frame, footer);
     let problem = problem.map(|problem| Line::from(Span::styled(problem, failure())));
     match (console.refreshed, problem) {
@@ -68,7 +75,11 @@ pub(crate) fn render(console: &Console, frame: &mut Frame) {
 }
 
 fn footer_of(console: &Console, frame: &mut Frame, area: Rect) {
-    frame.render_widget(Line::from(Span::styled(words::KEYS, dim())), area);
+    let keys = match console.mode {
+        Mode::Deleting(_) => words::DELETE_KEYS,
+        Mode::List | Mode::Creating(_) => words::KEYS,
+    };
+    frame.render_widget(Line::from(Span::styled(keys, dim())), area);
     if let Some(refreshed) = console.refreshed {
         let updated = words::updated(console.now.saturating_sub(refreshed));
         frame.render_widget(
@@ -78,21 +89,25 @@ fn footer_of(console: &Console, frame: &mut Frame, area: Rect) {
     }
 }
 
-/// The table, and the selected sandbox's detail under it, or beside it on a wide terminal.
+/// The table, with a refusal under its sandbox's row, and the selected sandbox's detail or the
+/// deletion's prompt under it, or beside it on a wide terminal.
 fn listed(console: &Console, frame: &mut Frame, area: Rect) {
     let rows: Vec<[String; 5]> = console.sandboxes.iter().map(words::cells).collect();
     let widths = words::widths(&rows).map(|width| u16::try_from(width).unwrap_or(u16::MAX));
-    let (table_area, detail_area) = if area.width >= WIDE {
-        let width = widths.iter().sum::<u16>() + SPACING * 4 + SYMBOL_WIDTH;
+    let wide = area.width >= WIDE;
+    let table_width = widths.iter().sum::<u16>() + SPACING * 4 + SYMBOL_WIDTH;
+    let refused = refused(console, if wide { table_width } else { area.width });
+    let under_row = refused.as_ref().map_or(0, |(_, lines)| lines.len());
+    let (table_area, detail_area) = if wide {
         let [table, _, detail] = Layout::horizontal([
-            Constraint::Length(width),
+            Constraint::Length(table_width),
             Constraint::Length(3),
             Constraint::Min(1),
         ])
         .areas(area);
         (table, detail)
     } else {
-        let height = u16::try_from(rows.len() + 1).unwrap_or(u16::MAX);
+        let height = u16::try_from(rows.len() + 1 + under_row).unwrap_or(u16::MAX);
         let [table, _, detail] = Layout::vertical([
             Constraint::Length(height),
             Constraint::Length(1),
@@ -104,7 +119,8 @@ fn listed(console: &Console, frame: &mut Frame, area: Rect) {
     let table = Table::new(
         rows.into_iter()
             .zip(&console.sandboxes)
-            .map(|(row, sandbox)| {
+            .enumerate()
+            .map(|(at, (row, sandbox))| {
                 let [name, state, default, reach, public] = row;
                 let color = match sandbox.status {
                     SandboxStatus::Running => Color::Green,
@@ -112,13 +128,18 @@ fn listed(console: &Console, frame: &mut Frame, area: Rect) {
                     _ => Color::Reset,
                 };
                 let state = Cell::new(state).style(Style::new().fg(color));
-                Row::new([
+                let cells = [
                     Cell::new(name),
                     state,
                     default.into(),
                     reach.into(),
                     public.into(),
-                ])
+                ];
+                let height = match &refused {
+                    Some((refused_at, lines)) if *refused_at == at => 1 + lines.len(),
+                    _ => 1,
+                };
+                Row::new(cells).height(u16::try_from(height).unwrap_or(1))
             }),
         widths.map(Constraint::Length),
     )
@@ -128,26 +149,99 @@ fn listed(console: &Console, frame: &mut Frame, area: Rect) {
     .row_highlight_style(picked());
     let mut state = TableState::default().with_selected(Some(console.selected));
     frame.render_stateful_widget(table, table_area, &mut state);
-    if let Some(sandbox) = console.selection() {
-        let mut lines = vec![Line::from(Span::styled(sandbox.name.to_string(), bold()))];
-        let detail = words::detail(sandbox, console.catalog.as_ref());
-        lines.extend(
-            detail
-                .into_iter()
-                .map(|(label, value)| Line::from(format!("{label:<8} {value}"))),
-        );
-        frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
-            detail_area,
-        );
+    if let Some((at, lines)) = refused {
+        beside(frame, table_area, at.checked_sub(state.offset()), lines);
     }
+    match &console.mode {
+        Mode::Deleting(deletion) => deleting(deletion, frame, detail_area),
+        Mode::List | Mode::Creating(_) => detail(console, frame, detail_area),
+    }
+}
+
+/// The refused sandbox's place in the table, and the refusal in lines that fit beside the
+/// selection's symbol in `width`.
+fn refused(console: &Console, width: u16) -> Option<(usize, Vec<String>)> {
+    let (name, reason) = console.refusal.as_ref()?;
+    let at = console
+        .sandboxes
+        .iter()
+        .position(|sandbox| &sandbox.name == name)?;
+    let width = usize::from(width.saturating_sub(SYMBOL_WIDTH)).max(1);
+    Some((at, wrapped(reason, width)))
+}
+
+/// The refusal on the lines its row keeps under itself, `shown` rows below the first one the
+/// table shows, if it shows that row.
+fn beside(frame: &mut Frame, table: Rect, shown: Option<usize>, lines: Vec<String>) {
+    let Some(shown) = shown else {
+        return;
+    };
+    let below_header_and_row = u16::try_from(shown + 2).unwrap_or(u16::MAX);
+    let area = Rect {
+        x: table.x.saturating_add(SYMBOL_WIDTH),
+        y: table.y.saturating_add(below_header_and_row),
+        width: table.width.saturating_sub(SYMBOL_WIDTH),
+        height: u16::try_from(lines.len()).unwrap_or(u16::MAX),
+    }
+    .intersection(table);
+    let lines: Vec<Line> = lines.into_iter().map(Line::from).collect();
+    let style = failure().remove_modifier(Modifier::REVERSED);
+    frame.render_widget(Paragraph::new(lines).style(style), area);
+}
+
+/// `text` in lines of at most `width` characters, broken between words.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
+fn detail(console: &Console, frame: &mut Frame, area: Rect) {
+    let Some(sandbox) = console.selection() else {
+        return;
+    };
+    let mut lines = vec![Line::from(Span::styled(sandbox.name.to_string(), bold()))];
+    let detail = words::detail(sandbox, console.catalog.as_ref());
+    lines.extend(
+        detail
+            .into_iter()
+            .map(|(label, value)| Line::from(format!("{label:<8} {value}"))),
+    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+/// The name asked for before the sandbox is deleted, and the rule again when the one typed is
+/// not its name.
+fn deleting(deletion: &Deletion, frame: &mut Frame, area: Rect) {
+    let mut lines = vec![
+        Line::from(Span::styled(words::delete(&deletion.name), bold())),
+        Line::from(words::DELETES),
+        Line::from(""),
+        Line::from(format!(
+            "{}, or press Esc to keep it:",
+            words::rule(&deletion.name)
+        )),
+        Line::from(format!("> {}", deletion.typed)),
+    ];
+    if deletion.wrong {
+        let problem = format!("Problem: {}", words::not_it(&deletion.name));
+        lines.extend([Line::from(""), Line::from(Span::styled(problem, failure()))]);
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::console::Console;
-    use crate::console::Event;
-    use crate::console::tests::{listing, three};
+    use crate::console::tests::{REFUSED, listing, three};
+    use crate::console::{Console, Event};
     use crate::lobby::{Key, drawn_at};
 
     fn at(cols: u16, rows: u16, console: &Console) -> String {
@@ -162,12 +256,23 @@ mod tests {
             .unwrap_or_else(|| panic!("no {wanted:?} in\n{screen}"))
     }
 
+    /// A line without the frame and the space inside it.
+    fn inside(line: &str) -> &str {
+        line.trim_matches(|c: char| c == '│' || c.is_whitespace())
+    }
+
     /// The index of the first line that is `wanted` alone inside the frame.
     fn alone(screen: &str, wanted: &str) -> usize {
         screen
             .lines()
-            .position(|line| line.trim_matches(|c: char| c == '│' || c.is_whitespace()) == wanted)
+            .position(|line| inside(line) == wanted)
             .unwrap_or_else(|| panic!("no {wanted:?} alone in\n{screen}"))
+    }
+
+    fn keys(console: &mut Console, keys: &[Key]) {
+        for &key in keys {
+            console.handle(Event::Key(key));
+        }
     }
 
     const TABLE: [&str; 4] = [
@@ -187,6 +292,9 @@ mod tests {
         "         8080/tcp  https://adam.corral.example",
     ];
 
+    const ACTIONS: &str =
+        "Enter: shell  w: wake  s: sleep  r: restart  *: default  x: delete  n: new";
+
     #[test]
     fn at_80_by_24_the_selected_sandboxs_detail_is_under_the_table() {
         let mut console = listing(three());
@@ -202,7 +310,9 @@ mod tests {
         for line in &MAIN[1..] {
             assert!(row(&screen, line) > detail, "{screen}");
         }
-        let footer = screen.lines().nth(22).unwrap();
+        let lines: Vec<&str> = screen.lines().collect();
+        assert_eq!(inside(lines[21]), ACTIONS, "{screen}");
+        let footer = lines[22];
         assert!(
             footer.starts_with("│ Up/Down: move  Esc or q: leave "),
             "{screen}"
@@ -259,12 +369,14 @@ mod tests {
                 "{screen}"
             );
             assert!(!screen.contains("Name     State"), "{screen}");
+            assert!(!screen.contains("Enter: shell"), "{screen}");
+            assert!(screen.contains("n: new"), "{screen}");
         }
     }
 
     #[test]
     fn loading_then_a_failed_load_show_what_happened() {
-        let mut console = Console::new();
+        let mut console = Console::new("adam");
         assert!(at(80, 24, &console).contains("Loading your sandboxes..."));
         console.handle(Event::Seconds(0));
         console.handle(Event::Loaded(Err("not signed in".to_owned())));
@@ -285,16 +397,116 @@ mod tests {
     }
 
     #[test]
+    fn what_an_action_did_shows_on_the_status_line_above_the_keys() {
+        let mut console = listing(three());
+        keys(&mut console, &[Key::Char('s')]);
+        console.handle(Event::Acted(Ok(())));
+        let screen = at(80, 24, &console);
+        let lines: Vec<&str> = screen.lines().collect();
+        assert_eq!(inside(lines[20]), "main is going to sleep.", "{screen}");
+        assert_eq!(inside(lines[21]), ACTIONS, "{screen}");
+    }
+
+    #[test]
+    fn a_refusal_shows_under_its_row_in_lines_that_fit_the_table() {
+        let long = "cannot wake sandbox work: at most 1 sandbox may run at a time; put another to \
+                    sleep first";
+        let mut console = listing(three());
+        keys(&mut console, &[Key::Down, Key::Enter]);
+        console.handle(Event::Acted(Err(long.to_owned())));
+        for (cols, rows, said) in [
+            (
+                80,
+                24,
+                [
+                    "cannot wake sandbox work: at most 1 sandbox may run at a time; put another",
+                    "to sleep first",
+                ],
+            ),
+            (
+                120,
+                40,
+                [
+                    "cannot wake sandbox work: at most 1 sandbox may",
+                    "run at a time; put another to sleep first",
+                ],
+            ),
+        ] {
+            let screen = at(cols, rows, &console);
+            let work = row(&screen, "> work     sleeping");
+            assert_eq!(row(&screen, said[0]), work + 1, "{screen}");
+            assert_eq!(row(&screen, said[1]), work + 2, "{screen}");
+            assert_eq!(row(&screen, "scratch  failed"), work + 3, "{screen}");
+            assert!(screen.contains("Image    ghcr.io/acme/tools:1"), "{screen}");
+        }
+
+        keys(&mut console, &[Key::Char('s')]);
+        console.handle(Event::Acted(Err(REFUSED.to_owned())));
+        let screen = at(80, 24, &console);
+        assert_eq!(
+            row(&screen, REFUSED),
+            row(&screen, "> work") + 1,
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_deletion_prompt_takes_the_details_place_with_its_rule() {
+        let mut console = listing(three());
+        keys(
+            &mut console,
+            &[Key::Down, Key::Down, Key::Char('x'), Key::Char('s')],
+        );
+        let screen = at(80, 24, &console);
+        for wanted in [
+            "Delete scratch?",
+            "This deletes the sandbox and everything in its home directory.",
+            "Type scratch to delete it, or press Esc to keep it:",
+            "> s",
+            "Enter: delete it  Esc: keep it",
+        ] {
+            assert!(screen.contains(wanted), "no {wanted:?} in\n{screen}");
+        }
+        for unwanted in ["Problem:", "Image    ", "Enter: shell"] {
+            assert!(!screen.contains(unwanted), "{unwanted:?} in\n{screen}");
+        }
+        keys(&mut console, &[Key::Enter]);
+        let screen = at(80, 24, &console);
+        assert!(screen.contains("Problem: that is not scratch"), "{screen}");
+    }
+
+    #[test]
     #[ignore = "prints each screen, for a person to look at"]
     fn print_every_screen() {
         let mut failing = listing(three());
         failing.handle(Event::Seconds(6));
         failing.handle(Event::Loaded(Err("not signed in".to_owned())));
+        let mut refused = listing(three());
+        keys(&mut refused, &[Key::Down, Key::Enter]);
+        refused.handle(Event::Seconds(4));
+        refused.handle(Event::Acted(Err(
+            "cannot wake sandbox work: at most 1 sandbox may run at a time".to_owned(),
+        )));
+        let mut slept = listing(three());
+        keys(&mut slept, &[Key::Char('s')]);
+        slept.handle(Event::Acted(Ok(())));
+        let mut deleting = listing(three());
+        keys(
+            &mut deleting,
+            &[Key::Down, Key::Char('x'), Key::Char('w'), Key::Enter],
+        );
+        let mut waking = listing(three());
+        keys(&mut waking, &[Key::Down, Key::Enter]);
+        waking.handle(Event::Seconds(13));
         for console in [
             listing(three()),
             failing,
+            refused,
+            slept,
+            deleting,
+            waking,
             listing(Vec::new()),
-            Console::new(),
+            Console::new("adam"),
         ] {
             for (cols, rows) in [(80, 24), (120, 40)] {
                 println!("{}\n", at(cols, rows, &console));

@@ -4,7 +4,7 @@
 //! too.
 
 mod backend;
-mod installer;
+pub(crate) mod installer;
 mod keys;
 mod lines;
 mod program;
@@ -27,7 +27,7 @@ pub(crate) use self::screen::picked;
 #[cfg(test)]
 pub(crate) use self::screen::tests::drawn_at;
 pub(crate) use script::{is_console, is_script, run as script};
-pub(crate) use words::LEFT;
+pub(crate) use words::{LEFT, progress};
 
 use self::installer::{Installer, InstallerRun};
 use self::screen::Screen;
@@ -114,7 +114,7 @@ pub(crate) async fn on_terminal<P: Program, R: Run<P>>(
     terminal: &mut Terminal,
     env: &[(String, String)],
     from_client: &mut FromClient,
-) -> Option<Outcome> {
+) -> Option<P::Outcome> {
     let send = move |out: String| async move {
         if !out.is_empty() {
             let _ = link.client.data(id, out).await;
@@ -141,7 +141,7 @@ async fn run<P: Program, R: Run<P>, F: Future<Output = ()>>(
     terminal: &mut Terminal,
     from_client: &mut FromClient,
     send: impl Fn(String) -> F,
-) -> Option<Outcome> {
+) -> Option<P::Outcome> {
     send(view.open(program)).await;
     let mut running = FuturesUnordered::new();
     let mut tick = tokio::time::interval(TICK);
@@ -217,6 +217,7 @@ mod tests {
     impl Program for Waiting {
         type Event = Event;
         type Effect = (&'static str, Duration);
+        type Outcome = Outcome;
 
         fn handle(&mut self, event: Event) -> Vec<(&'static str, Duration)> {
             match event {

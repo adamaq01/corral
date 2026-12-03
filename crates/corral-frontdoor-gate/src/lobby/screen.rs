@@ -11,7 +11,7 @@ use ratatui::{Frame, Terminal};
 
 use super::View;
 use super::backend::ChannelBackend;
-use super::installer::{Field, Installer, Step};
+use super::installer::{Field, Installer, Step, Then};
 use super::keys::keys;
 use super::program::Program;
 use super::words;
@@ -114,19 +114,17 @@ pub(crate) fn render(installer: &Installer, frame: &mut Frame) {
 
 fn body_of(installer: &Installer, frame: &mut Frame, body: Rect) {
     match &installer.step {
-        Step::Name => text_field(
-            installer,
-            frame,
-            body,
-            vec![
-                Line::from(format!(
+        Step::Name => {
+            let ask = match installer.then {
+                Then::Enter => format!(
                     "{} has no sandbox yet. Name the first one (a-z, 0-9 and -, up to 32):",
                     installer.offer.handle
-                )),
-                Line::from(""),
-            ],
-            &installer.name,
-        ),
+                ),
+                Then::Return => "Name the new sandbox (a-z, 0-9 and -, up to 32):".to_owned(),
+            };
+            let above = vec![Line::from(ask), Line::from("")];
+            text_field(installer, frame, body, above, &installer.name);
+        }
         Step::Reference => {
             let mut above = vec![
                 Line::from("Name the image to make the sandbox from:"),
@@ -175,18 +173,19 @@ fn body_of(installer: &Installer, frame: &mut Frame, body: Rect) {
             text_field(installer, frame, body, above, &installer.ports);
         }
         Step::Summary => paragraph(frame, body, summary(installer, "Create it?")),
-        Step::Making(phase) => paragraph(
-            frame,
-            body,
-            vec![
-                Line::from(words::progress(
-                    &words::doing(installer, *phase),
-                    installer.seconds,
-                )),
-                Line::from(""),
-                Line::from("Its shell opens here once it is up."),
-            ],
-        ),
+        Step::Making(phase) => {
+            let mut lines = vec![Line::from(words::progress(
+                &words::doing(installer, *phase),
+                installer.seconds,
+            ))];
+            if installer.then == Then::Enter {
+                lines.extend([
+                    Line::from(""),
+                    Line::from("Its shell opens here once it is up."),
+                ]);
+            }
+            paragraph(frame, body, lines);
+        }
         Step::Failed(reason) => paragraph(
             frame,
             body,

@@ -54,6 +54,15 @@ pub(crate) enum Phase {
     Starting,
 }
 
+/// Where the installer goes once the sandbox is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Into its shell, on the connection that made it.
+    Enter,
+    /// Back to the console's list.
+    Return,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     Key(Key),
@@ -99,6 +108,7 @@ pub(crate) struct Installer {
     pub(crate) problem: Option<String>,
     pub(crate) checking: bool,
     pub(crate) seconds: u64,
+    pub(crate) then: Then,
     ended: Option<Outcome>,
 }
 
@@ -145,8 +155,17 @@ impl Installer {
             problem: None,
             checking: false,
             seconds: 0,
+            then: Then::Enter,
             ended: None,
             offer,
+        }
+    }
+
+    /// As `new`, for the console, which it goes back to once the sandbox is made.
+    pub(crate) fn returning(offer: Offer) -> Self {
+        Self {
+            then: Then::Return,
+            ..Self::new(offer)
         }
     }
 
@@ -278,11 +297,17 @@ impl Installer {
                 }
                 None
             }
-            Event::Made(Ok(())) => {
-                self.step = Step::Making(Phase::Starting);
-                self.seconds = 0;
-                Some(Effect::Enter)
-            }
+            Event::Made(Ok(())) => match self.then {
+                Then::Enter => {
+                    self.step = Step::Making(Phase::Starting);
+                    self.seconds = 0;
+                    Some(Effect::Enter)
+                }
+                Then::Return => {
+                    self.ended = Some(Outcome::Made);
+                    None
+                }
+            },
             Event::Made(Err(reason)) => {
                 self.step = Step::Failed(reason);
                 None
@@ -673,6 +698,7 @@ impl Installer {
 impl Program for Installer {
     type Event = Event;
     type Effect = Effect;
+    type Outcome = Outcome;
 
     fn handle(&mut self, event: Event) -> Vec<Effect> {
         Installer::handle(self, event).into_iter().collect()
@@ -766,7 +792,8 @@ impl Run<Installer> for InstallerRun {
     }
 }
 
-async fn check(link: Arc<Link>, reference: String) -> Option<String> {
+/// Why no sandbox can be made from the image `reference`, if none can.
+pub(crate) async fn check(link: Arc<Link>, reference: String) -> Option<String> {
     link.server()
         .check_image(&reference)
         .await
@@ -799,9 +826,11 @@ pub(crate) mod tests {
     use super::{Effect, Event, Field, Installer, Phase, Step};
     use crate::api::{
         Create, EntryKind, ImageChoice, NamedImages, Offer, OfferedEntry, ReachOffer, ReachSpec,
-        RepositorySpec, SizeChoice, Spec,
+        RepositorySpec, SizeChoice, SizeResources, Spec,
     };
+    use crate::lobby::Outcome;
     use crate::lobby::keys::Key;
+    use crate::lobby::program::Program;
     use crate::lobby::words;
 
     pub(crate) fn offer(name: Option<&str>) -> Offer {
@@ -812,9 +841,11 @@ pub(crate) mod tests {
         let size = |key: &str, label: &str, cpu_millis: u64, gib: u64| SizeChoice {
             key: key.to_owned(),
             label: label.to_owned(),
-            cpu_millis,
-            memory_bytes: gib << 30,
-            home_bytes: 10 << 30,
+            resources: Some(SizeResources {
+                cpu_millis,
+                memory_bytes: gib << 30,
+                home_bytes: 10 << 30,
+            }),
         };
         let entry = |id: &str, kind, name: &str, secret, apply_to_new| OfferedEntry {
             id: id.to_owned(),
@@ -1300,6 +1331,23 @@ pub(crate) mod tests {
             (&installer.step, installer.seconds),
             (&Step::Making(Phase::Starting), 4)
         );
+    }
+
+    #[test]
+    fn a_returning_installer_ends_made_without_entering_the_sandbox() {
+        let mut installer = Installer::returning(offer(None));
+        assert_eq!(installer.step, Step::Name);
+        keys(&mut installer, &typed("new"));
+        assert_eq!(
+            keys(&mut installer, &[Key::Enter; 6]),
+            [make("tools", "small", &["id-1"])]
+        );
+        installer.handle(Event::Made(Err("at most 3 sandboxes per user".to_owned())));
+        assert_eq!(installer.done(), None);
+        keys(&mut installer, &[Key::Enter]);
+        keys(&mut installer, &[Key::Enter]);
+        assert_eq!(installer.handle(Event::Made(Ok(()))), None);
+        assert_eq!(installer.done(), Some(Outcome::Made));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use ratatui::Frame;
 use super::keys::Key;
 use super::lines::Shown;
 
-/// How a program ended.
+/// How the installer ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// The person left, with nothing made.
@@ -23,6 +23,8 @@ pub(crate) type Running<E> = Pin<Box<dyn Future<Output = E> + Send>>;
 pub(crate) trait Program {
     type Event;
     type Effect;
+    /// How it ends.
+    type Outcome;
 
     /// Takes an event, and asks for the effects it makes.
     fn handle(&mut self, event: Self::Event) -> Vec<Self::Effect>;
@@ -39,7 +41,7 @@ pub(crate) trait Program {
     /// Whether it wants a tick each second.
     fn tick(&self) -> bool;
     /// How it ended, once it has: the effects it asked for last then never start.
-    fn done(&self) -> Option<Outcome>;
+    fn done(&self) -> Option<Self::Outcome>;
 }
 
 /// Runs the effects of a program.

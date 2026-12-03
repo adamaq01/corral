@@ -20,20 +20,27 @@ pub(crate) fn image(image: &ImageChoice) -> String {
     format!("{} ({})", image.label, image.key)
 }
 
+/// A size by its label and key, with what it gives where the offer says.
 pub(crate) fn size(size: &SizeChoice) -> String {
-    let (whole, part) = (size.cpu_millis / 1000, size.cpu_millis % 1000);
+    let named = format!("{} ({})", size.label, size.key);
+    let Some(resources) = &size.resources else {
+        return named;
+    };
+    let (whole, part) = (resources.cpu_millis / 1000, resources.cpu_millis % 1000);
     let cpus = if part == 0 {
         whole.to_string()
     } else {
         format!("{whole}.{}", format!("{part:03}").trim_end_matches('0'))
     };
     format!(
-        "{} ({}): {cpus} CPU{}, {} memory, {} home",
-        size.label,
-        size.key,
-        if size.cpu_millis == 1000 { "" } else { "s" },
-        bytes(size.memory_bytes),
-        bytes(size.home_bytes)
+        "{named}: {cpus} CPU{}, {} memory, {} home",
+        if resources.cpu_millis == 1000 {
+            ""
+        } else {
+            "s"
+        },
+        bytes(resources.memory_bytes),
+        bytes(resources.home_bytes)
     )
 }
 
@@ -173,16 +180,18 @@ pub(crate) const LEFT: &str = "left the lobby, and nothing was made";
 #[cfg(test)]
 mod tests {
     use super::{bytes, size};
-    use crate::api::SizeChoice;
+    use crate::api::{SizeChoice, SizeResources};
 
     #[test]
     fn sizes_read_in_cpus_and_binary_units() {
         let choice = |cpu_millis, memory_bytes| SizeChoice {
             key: "small".to_owned(),
             label: "Small".to_owned(),
-            cpu_millis,
-            memory_bytes,
-            home_bytes: 10 << 30,
+            resources: Some(SizeResources {
+                cpu_millis,
+                memory_bytes,
+                home_bytes: 10 << 30,
+            }),
         };
         assert_eq!(
             size(&choice(1000, 4 << 30)),
@@ -193,5 +202,10 @@ mod tests {
             "Small (small): 0.5 CPUs, 1536 MiB memory, 10 GiB home"
         );
         assert_eq!(bytes(500 << 20), "500 MiB");
+        let unsaid = SizeChoice {
+            resources: None,
+            ..choice(1000, 4 << 30)
+        };
+        assert_eq!(size(&unsaid), "Small (small)");
     }
 }

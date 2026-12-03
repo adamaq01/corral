@@ -28,12 +28,37 @@ fn size(rows: u16, cols: u16) -> PtySize {
 impl Pty {
     /// Runs `ssh` with `args` on a terminal of `rows` by `cols` that calls itself `term`.
     pub fn ssh(args: &[String], term: &str, rows: u16, cols: u16, home: &std::path::Path) -> Self {
+        Self::run(args, term, (rows, cols), home, None)
+    }
+
+    /// As `ssh`, with the agent at `socket` for `-A` to forward.
+    pub fn ssh_with_agent(
+        args: &[String],
+        term: &str,
+        rows: u16,
+        cols: u16,
+        home: &std::path::Path,
+        socket: &str,
+    ) -> Self {
+        Self::run(args, term, (rows, cols), home, Some(socket))
+    }
+
+    fn run(
+        args: &[String],
+        term: &str,
+        (rows, cols): (u16, u16),
+        home: &std::path::Path,
+        agent: Option<&str>,
+    ) -> Self {
         let pair = native_pty_system().openpty(size(rows, cols)).unwrap();
         let mut command = CommandBuilder::new("ssh");
         command.args(args);
         command.env("TERM", term);
         command.env("HOME", home);
-        command.env_remove("SSH_AUTH_SOCK");
+        match agent {
+            Some(socket) => command.env("SSH_AUTH_SOCK", socket),
+            None => command.env_remove("SSH_AUTH_SOCK"),
+        }
         command.env_remove("NO_COLOR");
         let child = pair.slave.spawn_command(command).unwrap();
         drop(pair.slave);

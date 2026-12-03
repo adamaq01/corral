@@ -4,14 +4,16 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use corral_core::fakes::sandbox_name;
+use corral_core::domain::{SandboxId, SandboxStatus};
+use corral_core::fakes::{EngineCall, admin_proof, sandbox_name};
 use corral_frontdoor_gate::Limits;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::fixture::{CONSOLE_SESSION_SECS, Fixture};
+use crate::fixture::{CONSOLE_SESSION_SECS, Container, Fixture, docker_available, eventually};
 use crate::pty::Pty;
+use crate::pty::keys::{DOWN, ENTER};
 
 const CONSOLE_SESSION: &str = "/gate/console-session";
 
@@ -147,7 +149,7 @@ async fn on_a_dumb_terminal_or_without_one_the_console_lists_the_sandboxes_on_li
     assert!(screen.contains("  1) main     running   yes"), "{screen}");
     assert!(screen.contains("  2) work     sleeping"), "{screen}");
     pty.send(b"?\r");
-    pty.until("Press Enter to list your sandboxes again, or type q to leave.")
+    pty.until("Type n to make a sandbox, Enter to list your sandboxes again, or q to leave.")
         .await;
     pty.send(b"q\r");
     assert_eq!(pty.exited().await, 0);
@@ -186,4 +188,286 @@ async fn on_a_dumb_terminal_or_without_one_the_console_lists_the_sandboxes_on_li
         .expect("ssh finished")
         .unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+async fn names(f: &Fixture) -> Vec<String> {
+    let views = f.world.sandboxes.list(&f.adam).await.unwrap();
+    views
+        .into_iter()
+        .map(|view| view.sandbox.name.to_string())
+        .collect()
+}
+
+async fn status_of(f: &Fixture, name: &str) -> SandboxStatus {
+    let view = f.world.sandboxes.get(&f.adam, &sandbox_name(name)).await;
+    view.unwrap().status
+}
+
+/// The stops the engine was asked for of sandbox `id`.
+fn stops(f: &Fixture, id: &SandboxId) -> usize {
+    let calls = f.world.engine.calls();
+    let stopped = |call: &&EngineCall| matches!(call, EngineCall::Stop(stopped) if stopped == id);
+    calls.iter().filter(stopped).count()
+}
+
+/// Whether the console lists sandbox `name` in a row of its table.
+fn listed(screen: &str, name: &str) -> bool {
+    let row = format!("{name}  ");
+    framed(screen)
+        .iter()
+        .any(|line| line.trim_start_matches("> ").starts_with(&row))
+}
+
+/// Waits for `wanted` within one refresh of the list.
+async fn within_a_refresh(pty: &Pty, wanted: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(6), pty.until(wanted))
+        .await
+        .unwrap_or_else(|_| panic!("no {wanted:?} within a refresh:\n{}", pty.screen()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sleep_shows_the_apis_refusal_or_the_row_follows_and_is_asked_for_once() {
+    let f = Fixture::without_container(Limits::default()).await;
+    three(&f).await;
+    let mut pty = console(&f, "adam", "xterm-256color");
+    pty.until(" s ago").await;
+
+    f.world
+        .engine
+        .refuse_stops(Some("a session holds main awake"));
+    pty.send(b"s");
+    let refused = "conflict: a session holds main awake";
+    let screen = pty.until(refused).await;
+    let lines = framed(&screen);
+    let row = lines
+        .iter()
+        .position(|line| line.starts_with("> main     running"))
+        .unwrap_or_else(|| panic!("no main row\n{screen}"));
+    assert_eq!(lines[row + 1], refused, "not beside its row\n{screen}");
+    pty.send(b"j");
+    eventually("the refusal to go", Duration::from_secs(10), || {
+        !pty.screen().contains(refused)
+    })
+    .await;
+    pty.send(b"k");
+
+    f.world.engine.refuse_stops(None);
+    let held = f.world.engine.hold_stops().await;
+    pty.send(b"s");
+    eventually("the second stop", Duration::from_secs(10), || {
+        stops(&f, &f.main.id) == 2
+    })
+    .await;
+    pty.send(b"s");
+    pty.until("Still working...").await;
+    drop(held);
+    pty.until("main is going to sleep.").await;
+    within_a_refresh(&pty, "> main     sleeping").await;
+    assert_eq!(stops(&f, &f.main.id), 2, "a sleep asked for twice");
+    assert_eq!(status_of(&f, "main").await, SandboxStatus::Sleeping);
+    pty.send(b"q");
+    assert_eq!(pty.exited().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_session_is_minted_again_and_one_that_cannot_be_ends_the_console() {
+    let f = Fixture::with_console_sessions_of(1).await;
+    three(&f).await;
+    let mut pty = console(&f, "adam", "xterm-256color");
+    pty.until(" s ago").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    pty.send(DOWN);
+    pty.send(b"w");
+    pty.until("work is waking.").await;
+    assert_eq!(status_of(&f, "work").await, SandboxStatus::Running);
+
+    let root = admin_proof(&f.world.admin("root").await);
+    f.world
+        .accounts
+        .set_enabled(&root, f.adam.id, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    pty.send(b"r");
+    pty.until("corral: Your session ended. Open the console again.")
+        .await;
+    assert!(!pty.full_screen(), "the screen is not given back");
+    assert_eq!(pty.exited().await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_takes_the_typed_name_and_refuses_another_before_asking_the_api() {
+    let f = Fixture::without_container(Limits::default()).await;
+    three(&f).await;
+    let mut pty = console(&f, "adam", "xterm-256color");
+    pty.until(" s ago").await;
+    pty.send(DOWN);
+    pty.send(DOWN);
+    pty.send(b"x");
+    pty.until("Type scratch to delete it, or press Esc to keep it:")
+        .await;
+    pty.send(b"scratc");
+    pty.send(ENTER);
+    pty.until("Problem: that is not scratch").await;
+    assert_eq!(names(&f).await, ["main", "work", "scratch"]);
+    let deleted = |call: &EngineCall| matches!(call, EngineCall::Delete(_));
+    assert!(!f.world.engine.calls().iter().any(deleted));
+
+    pty.send(b"h");
+    pty.send(ENTER);
+    pty.until("scratch is being deleted.").await;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while listed(&pty.screen(), "scratch") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the row stays past a refresh:\n{}", pty.screen()));
+    assert_eq!(names(&f).await, ["main", "work"]);
+    pty.send(b"q");
+    assert_eq!(pty.exited().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_lines_an_action_takes_the_sandboxs_number_with_the_same_confirmations() {
+    let f = Fixture::without_container(Limits::default()).await;
+    three(&f).await;
+    let mut pty = console(&f, "main.adam", "dumb");
+    pty.until("  3) scratch").await;
+    pty.send(b"w 2\r");
+    pty.until("work is waking.").await;
+    assert_eq!(status_of(&f, "work").await, SandboxStatus::Running);
+    pty.send(b"x 3\r");
+    pty.until("Type scratch to delete it, or press Enter to keep it: ")
+        .await;
+    pty.send(b"main\r");
+    pty.until("Problem: that is not scratch").await;
+    assert_eq!(names(&f).await, ["main", "work", "scratch"]);
+    pty.send(b"scratch\r");
+    pty.until("scratch is being deleted.").await;
+    assert_eq!(names(&f).await, ["main", "work"]);
+    pty.send(b"q\r");
+    assert_eq!(pty.exited().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n_makes_a_sandbox_through_the_installer_and_comes_back_with_it_selected() {
+    let f = Fixture::without_container(Limits::default()).await;
+    let mut pty = console(&f, "adam", "xterm-256color");
+    pty.until(" s ago").await;
+    pty.send(b"n");
+    pty.until("Name the new sandbox").await;
+    pty.send(b"fresh");
+    pty.send(ENTER);
+    pty.until("Choose the image:").await;
+    pty.send(ENTER);
+    pty.until("Choose the size:").await;
+    pty.send(DOWN);
+    pty.send(ENTER);
+    pty.until("Clone a repository into the new sandbox?").await;
+    pty.send(ENTER);
+    let screen = pty.until("Create it?").await;
+    for wanted in ["Sandbox      fresh.adam", "Size         LARGE (large)"] {
+        assert!(screen.contains(wanted), "no {wanted:?} in\n{screen}");
+    }
+    pty.send(ENTER);
+    pty.until("fresh is made.").await;
+    let screen = within_a_refresh(&pty, "> fresh").await;
+    assert!(pty.full_screen(), "the console left\n{screen}");
+    let fresh = f.world.sandboxes.get(&f.adam, &sandbox_name("fresh")).await;
+    assert_eq!(fresh.unwrap().sandbox.size.as_str(), "large");
+    pty.send(b"q");
+    assert_eq!(pty.exited().await, 0);
+}
+
+/// An agent holding the fixture's key, as `SSH_AUTH_SOCK` and its pid.
+async fn agent(f: &Fixture) -> (String, String) {
+    let started = tokio::process::Command::new("ssh-agent")
+        .arg("-s")
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8(started.stdout).unwrap();
+    let variable = |name: &str| {
+        let start = said.find(&format!("{name}=")).unwrap() + name.len() + 1;
+        said[start..].split(';').next().unwrap().to_owned()
+    };
+    let (socket, pid) = (variable("SSH_AUTH_SOCK"), variable("SSH_AGENT_PID"));
+    let added = tokio::process::Command::new("ssh-add")
+        .arg(f.key())
+        .env("SSH_AUTH_SOCK", &socket)
+        .output()
+        .await
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+    (socket, pid)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enter_opens_a_shell_in_the_chosen_sandbox_waking_it_or_says_why_it_cannot() {
+    if !docker_available() {
+        return;
+    }
+    let f = Fixture::new(Limits::default()).await;
+    let work = f.world.sandbox(&f.adam, "work").await.id;
+    let container = tokio::task::spawn_blocking(move || Container::start(&work))
+        .await
+        .unwrap();
+    f.inside("echo inside-main > /tmp/where");
+    container.exec("echo inside-work > /tmp/where");
+    let (socket, pid) = agent(&f).await;
+    let args = f.ssh_args(
+        "adam",
+        &["-o", "SetEnv=LANG=C.UTF-8", "-A", "-t", "corral-console"],
+    );
+    let open = || Pty::ssh_with_agent(&args, "xterm-256color", 24, 80, f.dir.path(), &socket);
+
+    let mut pty = open();
+    pty.until(" s ago").await;
+    pty.send(DOWN);
+    pty.until("> work  running").await;
+    pty.send(ENTER);
+    eventually("the shell", Duration::from_secs(30), || !pty.full_screen()).await;
+    pty.send(b"echo \"$(cat /tmp/where) $(stty size) $TERM $LANG $(ssh-add -L | cut -c40-60)\"\r");
+    let key: String = f.public_key.chars().skip(39).take(21).collect();
+    pty.until(&format!("inside-work 24 80 xterm-256color C.UTF-8 {key}"))
+        .await;
+    pty.send(b"exit 3\r");
+    assert_eq!(pty.exited().await, 3);
+
+    f.world
+        .sandboxes
+        .stop(&f.adam, &sandbox_name("work"))
+        .await
+        .unwrap();
+    f.world
+        .engine
+        .set_running_limit(Some("one sandbox runs at a time"));
+    let mut pty = open();
+    pty.until(" s ago").await;
+    pty.send(DOWN);
+    pty.until("> work  sleeping").await;
+    pty.send(ENTER);
+    pty.until("cannot wake sandbox work: one sandbox runs at a time")
+        .await;
+    assert!(pty.full_screen(), "the console left");
+    pty.send(b"q");
+    assert_eq!(pty.exited().await, 0);
+
+    f.world.engine.set_running_limit(None);
+    f.world.engine.set_waking(true);
+    let mut pty = open();
+    pty.until(" s ago").await;
+    pty.send(DOWN);
+    pty.send(ENTER);
+    pty.until("Waking work... 1 s").await;
+    f.world.engine.set_waking(false);
+    eventually("the shell", Duration::from_secs(30), || !pty.full_screen()).await;
+    pty.send(b"cat /tmp/where\r");
+    pty.until("inside-work").await;
+    pty.send(b"exit\r");
+    assert_eq!(pty.exited().await, 0);
+
+    let _ = tokio::process::Command::new("kill").arg(pid).status().await;
+    drop(container);
 }
