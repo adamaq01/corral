@@ -10,6 +10,8 @@ use russh::{Channel, ChannelId, ChannelMsg, Disconnect, Pty, server};
 use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
+use crate::bridge::Bridge;
+use crate::console;
 use crate::herdr;
 use crate::link::Link;
 use crate::lobby::{self, Passed};
@@ -24,6 +26,7 @@ const CLOSE_PATIENCE: Duration = Duration::from_secs(5);
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// The terminal a client asked for.
+#[derive(Default)]
 pub(crate) struct Terminal {
     pub(crate) term: String,
     col_width: u32,
@@ -170,20 +173,34 @@ pub(crate) async fn run(link: Arc<Link>, outer: Channel<server::Msg>) {
         let _ = link.client.close(id).await;
         return;
     };
-    if let Request::Exec(command) = &request
-        && asked.terminal.is_none()
-        && herdr::is_line(command)
-    {
-        return herdr::run(link, id, from_client, command.clone(), asked.env).await;
-    }
-    if let Request::Exec(command) = &request
-        && lobby::is_script(command)
-    {
-        return lobby::script(link, id, from_client).await;
+    if let Request::Exec(command) = &request {
+        if asked.terminal.is_none() && herdr::is_line(command) {
+            return herdr::run(link, id, from_client, command.clone(), asked.env).await;
+        }
+        if lobby::is_script(command) {
+            return lobby::script(link, id, from_client).await;
+        }
     }
     let on_terminal = asked.terminal.is_some();
-    let mut made = None;
-    if let (Request::Shell, Some(terminal)) = (&request, &mut asked.terminal) {
+    let (request, mut made) = match request {
+        Request::Exec(command) if lobby::is_console(&command) => {
+            match run_console(&link, id, &mut asked, &mut from_client).await {
+                Passed::Reached(bridge) => (Request::Shell, Some(bridge)),
+                Passed::Left => return end(&link, id).await,
+                Passed::Refused(reason) => {
+                    return refuse(&link, id, on_terminal, &reason, from_client).await;
+                }
+                Passed::Through | Passed::Gone => {
+                    let _ = link.client.close(id).await;
+                    return;
+                }
+            }
+        }
+        request => (request, None),
+    };
+    if made.is_none()
+        && let (Request::Shell, Some(terminal)) = (&request, &mut asked.terminal)
+    {
         match lobby::interactive(&link, id, terminal, &asked.env, &mut from_client).await {
             Passed::Through => {}
             Passed::Reached(bridge) => made = Some(bridge),
@@ -205,15 +222,28 @@ pub(crate) async fn run(link: Arc<Link>, outer: Channel<server::Msg>) {
         }
         bridged
     };
-    let bridge = match bridged {
-        Ok(bridge) => bridge,
-        Err(reason) => return refuse(&link, id, on_terminal, &reason, from_client).await,
-    };
+    match bridged {
+        Ok(bridge) => carry(&link, id, bridge, request, asked, from_client).await,
+        Err(reason) => refuse(&link, id, on_terminal, &reason, from_client).await,
+    }
+}
+
+/// Carries the session into its sandbox over `bridge`: what the client asked before `request`
+/// replayed on a channel of the sandbox's sshd, then `request`, then both ways until either ends.
+async fn carry(
+    link: &Link,
+    id: ChannelId,
+    bridge: Arc<Bridge>,
+    request: Request,
+    asked: Asked,
+    mut from_client: FromClient,
+) {
     let Ok(inner) = bridge.sshd.channel_open_session().await else {
         let reason = "the sandbox's sshd refused another session".to_owned();
-        return refuse(&link, id, on_terminal, &reason, from_client).await;
+        let on_terminal = asked.terminal.is_some();
+        return refuse(link, id, on_terminal, &reason, from_client).await;
     };
-    let _session = Carried::open(&link, &bridge.sandbox, request.kind());
+    let _session = Carried::open(link, &bridge.sandbox, request.kind());
     let (inner_read, inner_write) = inner.split();
     let (replies, mut reply) = mpsc::unbounded_channel();
     let back = tokio::spawn(relay::to_client(
@@ -258,6 +288,30 @@ pub(crate) async fn run(link: Arc<Link>, outer: Channel<server::Msg>) {
     }
     let _ = inner_write.close().await;
     let _ = back.await;
+}
+
+/// Runs the console on the session, on the terminal it asked for if any, which keeps the size it
+/// has when the console ends.
+async fn run_console(
+    link: &Arc<Link>,
+    id: ChannelId,
+    asked: &mut Asked,
+    from_client: &mut FromClient,
+) -> Passed {
+    let on_terminal = asked.terminal.is_some();
+    let mut terminal = asked.terminal.take().unwrap_or_default();
+    let passed = console::open(link, id, &mut terminal, &asked.env, from_client).await;
+    asked.terminal = on_terminal.then_some(terminal);
+    passed
+}
+
+/// Ends a session the gate ran itself, as a command that succeeded.
+async fn end(link: &Link, id: ChannelId) {
+    let client = &link.client;
+    let _ = client.channel_success(id).await;
+    let _ = client.exit_status_request(id, 0).await;
+    let _ = client.eof(id).await;
+    let _ = client.close(id).await;
 }
 
 /// Tells the client why its session reaches no sandbox, as a command's error and exit status or

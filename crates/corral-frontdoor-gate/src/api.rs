@@ -4,7 +4,8 @@
 use std::net::SocketAddr;
 
 use corral_core::domain::Shared;
-use serde::{Deserialize, Serialize};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize, Serializer};
 
 pub(crate) const AUTHENTICATE: &str = "/gate/authenticate";
 pub(crate) const ARRIVE: &str = "/gate/arrive";
@@ -12,6 +13,7 @@ pub(crate) const CLIENT_STATE: &str = "/gate/client-state";
 pub(crate) const LOBBY: &str = "/gate/lobby";
 pub(crate) const CHECK_IMAGE: &str = "/gate/check-image";
 pub(crate) const CREATE: &str = "/gate/create";
+pub(crate) const CONSOLE_SESSION: &str = "/gate/console-session";
 
 /// A credential presented for a login. Unproven, it is a key offered before its signature, which
 /// only says whether the client may go on to prove it.
@@ -139,6 +141,15 @@ pub struct NamedImages {
 pub struct SizeChoice {
     pub key: String,
     pub label: String,
+    /// Absent where the offer comes from the public API's catalog, which does not say them.
+    #[serde(flatten)]
+    pub resources: Option<SizeResources>,
+}
+
+/// What a size gives a sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeResources {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     pub home_bytes: u64,
@@ -269,4 +280,32 @@ pub struct MadeEntry {
     pub id: String,
     pub kind: EntryKind,
     pub name: String,
+}
+
+/// A login asking to call the public API as its member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleSession {
+    pub username: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ConsoleSessionMinted {
+    /// The value of the API's session cookie for the member, how long it lasts, and the web UI's
+    /// base URL, where the member does what the console does not.
+    #[serde(rename_all = "camelCase")]
+    Minted {
+        #[serde(serialize_with = "exposed")]
+        cookie: SecretString,
+        expires_in_secs: u64,
+        web: String,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+fn exposed<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(secret.expose_secret())
 }

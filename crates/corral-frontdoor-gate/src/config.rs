@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use corral_core::app::Network;
@@ -18,6 +19,8 @@ pub struct GateConfig {
     pub server_url: String,
     /// Networks whose connections are never locked out by address.
     pub lockout_exempt_networks: Vec<Cidr>,
+    /// How long a session the server mints for the member of a login lasts.
+    pub console_session_secs: NonZeroU64,
 }
 
 impl Default for GateConfig {
@@ -27,6 +30,7 @@ impl Default for GateConfig {
             host_key_file: PathBuf::from("/etc/corral/ssh_host_key"),
             server_url: "http://corral:8081".to_owned(),
             lockout_exempt_networks: Vec::new(),
+            console_session_secs: NonZeroU64::new(3600).unwrap(),
         }
     }
 }

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum EntryKind {
+pub enum EntryKind {
     Variable,
     File,
 }
@@ -155,7 +155,7 @@ impl SharedEntryChangeDto {
 }
 
 /// What may be shown of a value: a plain one in full, a secret one only in part.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(tag = "shown", rename_all = "lowercase")]
 pub(crate) enum Shown {
     /// A plain value that is text.
@@ -174,7 +174,7 @@ pub(crate) enum Shown {
     Hidden,
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "StoredValue")]
 pub(crate) struct StoredValueDto {
@@ -227,20 +227,20 @@ impl From<&StoredValue> for StoredValueDto {
 }
 
 /// What a member and the admin alike see of an entry.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::struct_excessive_bools)]
-struct EntryFields {
-    id: Uuid,
-    kind: EntryKind,
+pub struct EntryFields {
+    pub id: Uuid,
+    pub kind: EntryKind,
     /// The variable's name, or the file's path relative to the home.
-    target: String,
-    secret: bool,
+    pub target: String,
+    pub secret: bool,
     /// For a text file: each `{{ NAME }}` takes the value of the variable `NAME` attached to
     /// the same sandbox.
-    template: bool,
+    pub template: bool,
     /// For a file: whether it is written executable.
-    executable: bool,
+    pub executable: bool,
     /// Whether each new sandbox is attached to it.
     apply_to_new: bool,
     value: StoredValueDto,
@@ -272,25 +272,25 @@ impl EntryFields {
 
 /// An entry as a member sees it: their own, or one the admin shares, whose secret value shows
 /// nothing but its size.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "SetupEntry")]
-pub(crate) struct EntryDto {
+pub struct EntryDto {
     #[serde(flatten)]
     #[ts(flatten)]
-    entry: EntryFields,
+    pub entry: EntryFields,
     /// How the admin shares it, for an entry that is not the member's own.
-    shared: Option<Shared>,
+    pub shared: Option<Shared>,
     /// The sandboxes it reaches, by name: those attached to it, or every one for a required
     /// entry.
-    sandboxes: Vec<EntryUseDto>,
+    pub sandboxes: Vec<EntryUseDto>,
     /// Whether an entry made earlier has the same target, as only entries made before targets
     /// were unique can.
     duplicate: bool,
     /// For the member's own entry: whether it takes the place of an offered one.
-    shadows: bool,
+    pub shadows: bool,
     /// For an offered entry: whether an entry of the member's takes its place.
-    shadowed: bool,
+    pub shadowed: bool,
 }
 
 /// A shared entry as the admin sees it.
@@ -309,13 +309,13 @@ pub(crate) struct SharedEntryDto {
 }
 
 /// An entry's attachment to one sandbox.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "EntryUse")]
-pub(crate) struct EntryUseDto {
-    sandbox: SandboxName,
+pub struct EntryUseDto {
+    pub sandbox: SandboxName,
     /// Whether the sandbox has a value of its own in place of the entry's.
-    overridden: bool,
+    pub overridden: bool,
     /// For a template: the variables it refers to there that are not attached to the sandbox,
     /// which keep the sandbox from starting.
     unresolved: Vec<VariableName>,

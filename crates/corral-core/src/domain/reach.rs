@@ -122,7 +122,7 @@ pub(crate) fn refuse_repeated(ports: &[Port]) -> Result<()> {
 }
 
 /// The ports a sandbox asks to be reached on, at an address of the home network.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(try_from = "ReachInput")]
 pub struct ReachRequest {
     ports: Vec<Port>,

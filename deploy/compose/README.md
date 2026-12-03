@@ -95,6 +95,11 @@ block, and wakes, puts to sleep, restarts or deletes the sandbox.
   `ssh ... <sandbox>.<name>@<public_host> corral-new` makes it from a JSON spec on stdin, for
   scripts; any other command makes it from your defaults. [docs/lobby.md](../../docs/lobby.md)
   has the installer and the spec.
+- `ssh -t -p 48291 <name>@<public_host> corral-console` opens the console, whatever sandbox the
+  login names: your sandboxes and their setup on the terminal, to wake, put to sleep, restart,
+  make default, delete or make sandboxes and to attach or detach entries, through the same API as
+  the web UI. The gate runs it, so it needs nothing installed beyond an SSH client.
+  [docs/lobby.md](../../docs/lobby.md) has its keys and its commands on lines.
 - Admins set what Corral offers under **Settings**: the catalog of images and sizes and its
   defaults, the limits on sandboxes per member (5 by default) and sandboxes running at once (6),
   and registry logins. What `config.toml` sets under `[catalog]`, `[limits]` and `[[registries]]`
@@ -346,8 +351,11 @@ Cloudflare in full, and what each template function gives.
 - The gate holds no state and no key to any sandbox. For each connection it makes a key, starts
   the overlay's OpenSSH in the sandbox as the sandbox user with that key alone allowed, and talks
   to it over the exec's standard input and output: sandboxes listen on no port.
-- Corral's internal listener (port 8081) answers only requests carrying `CORRAL_GATE_SECRET`,
-  which Corral and the gate share. It is on the `corral` network alone.
+- Corral's internal listener (port 8081) is not published and is on the `corral` network alone.
+  Its `/gate` routes answer only requests carrying `CORRAL_GATE_SECRET`, which Corral and the
+  gate share. Beside them it serves the same API as port 8080, for the gate to call as the member
+  of an SSH login with a session Corral mints for it that lasts `console_session_secs` under
+  `[frontdoor]` (3600 by default).
 - Sandboxes join the `corral-sandboxes` network, which Corral creates when it is missing; neither
   Corral nor the gate is on it. Every sandbox on it can reach every other sandbox's ports. Users
   have passwordless sudo inside their own sandbox. Both are accepted for a group of trusted users.

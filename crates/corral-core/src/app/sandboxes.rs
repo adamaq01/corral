@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 use ts_rs::TS;
 
@@ -28,7 +28,7 @@ pub struct Timeouts {
 
 /// Without an image or a size, the owner's default. An image reference names an image of the
 /// owner's choosing in place of a catalog image, where the catalog lets users name images.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSandbox {
     pub name: SandboxName,

@@ -8,11 +8,14 @@ mod bridge;
 mod client;
 mod config;
 mod connection;
+mod console;
 mod herdr;
 pub mod host_key;
 mod limits;
 mod link;
 mod lobby;
+#[expect(dead_code)]
+mod member;
 mod relay;
 mod routes;
 mod secret;

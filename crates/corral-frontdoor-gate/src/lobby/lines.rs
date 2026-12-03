@@ -1,53 +1,49 @@
 //! The lobby as questions on lines, for a terminal that cannot draw a full screen, such as one
-//! with `TERM=dumb`. The client's terminal is raw, so the lobby echoes what is typed itself.
+//! with `TERM=dumb`. The client's terminal is raw, so the lobby echoes what is typed itself. It
+//! asks again after each answer, and a question that changes meanwhile, as a list refreshed,
+//! starts on a line of its own with what was typed so far.
 
 use std::fmt::Write as _;
+use std::marker::PhantomData;
 
 use super::View;
-use super::installer::{Event, Field, Installer, Step};
+use super::installer::{Field, Installer, Step};
 use super::keys::{Key, keys};
+use super::program::Program;
 use super::words;
 
-pub(crate) struct Lines {
+pub(crate) struct Lines<P> {
     line: String,
     shown: Option<Shown>,
+    program: PhantomData<P>,
 }
 
-/// What the last question printed was about.
+/// What a program says on lines.
 #[derive(Clone, PartialEq, Eq)]
-struct Shown {
-    step: Step,
-    problem: Option<String>,
-    checking: bool,
+pub(crate) enum Shown {
+    /// A question with what goes with it, said again only once it changes.
+    Asking(String),
+    /// What it is doing, such as "Creating new.adam", counted in seconds over itself while the
+    /// same thing lasts.
+    Working { doing: String, seconds: u64 },
 }
 
-impl Lines {
+impl<P> Lines<P> {
     pub(crate) fn new() -> Self {
         Self {
             line: String::new(),
             shown: None,
+            program: PhantomData,
         }
     }
 }
 
-impl View for Lines {
-    fn open(&mut self, installer: &Installer) -> String {
-        let intro = match &installer.offer.name {
-            Some(_) => format!(
-                "Corral: there is no sandbox {} yet. Answer each question to make it, or press \
-                 Esc to leave.\r\n",
-                installer.login()
-            ),
-            None => format!(
-                "Corral: {} has no sandbox yet. Answer each question to make one, or press Esc \
-                 to leave.\r\n",
-                installer.offer.handle
-            ),
-        };
-        intro + &self.show(installer)
+impl<P: Program> View<P> for Lines<P> {
+    fn open(&mut self, program: &P) -> String {
+        program.intro() + &self.show(program)
     }
 
-    fn input(&mut self, data: &[u8], echo: &mut String) -> Vec<Event> {
+    fn input(&mut self, data: &[u8], echo: &mut String) -> Vec<P::Event> {
         let mut events = Vec::new();
         for key in keys(data) {
             match key {
@@ -62,69 +58,84 @@ impl View for Lines {
                 }
                 Key::Enter => {
                     echo.push_str("\r\n");
-                    events.push(Event::Answer(std::mem::take(&mut self.line)));
+                    events.push(P::answer(std::mem::take(&mut self.line)));
+                    self.shown = None;
                 }
-                Key::Esc | Key::Interrupt => events.push(Event::Key(Key::Esc)),
-                Key::End if self.line.is_empty() => events.push(Event::Key(Key::Esc)),
+                Key::Esc | Key::Interrupt => events.push(P::key(Key::Esc)),
+                Key::End if self.line.is_empty() => events.push(P::key(Key::Esc)),
                 _ => {}
             }
         }
         events
     }
 
-    fn show(&mut self, installer: &Installer) -> String {
-        let now = Shown {
-            step: installer.step.clone(),
-            problem: installer.problem.clone(),
-            checking: installer.checking,
-        };
+    fn show(&mut self, program: &P) -> String {
+        let now = program.shown();
         let before = self.shown.replace(now.clone());
-        if let Step::Making(phase) = &installer.step {
-            let progress = words::progress(installer, *phase);
-            return match before {
-                Some(before) if before.step == now.step => format!("\r{progress}"),
-                Some(Shown {
-                    step: Step::Making(_),
-                    ..
-                }) => format!("\r\n{progress}"),
-                _ => progress,
-            };
+        match (before, now) {
+            (Some(Shown::Working { doing: was, .. }), Shown::Working { doing, seconds }) => {
+                let progress = words::progress(&doing, seconds);
+                if was == doing {
+                    format!("\r{progress}")
+                } else {
+                    format!("\r\n{progress}")
+                }
+            }
+            (_, Shown::Working { doing, seconds }) => words::progress(&doing, seconds),
+            (Some(Shown::Working { .. }), Shown::Asking(asking)) => format!("\r\n{asking}"),
+            (before, now) if before.as_ref() == Some(&now) => String::new(),
+            (Some(Shown::Asking(was)), Shown::Asking(asking))
+                if !was.ends_with('\n') || !self.line.is_empty() =>
+            {
+                format!("\r\n{asking}{}", self.line)
+            }
+            (_, Shown::Asking(asking)) => asking,
         }
-        let mut out = String::new();
-        if matches!(
-            before,
-            Some(Shown {
-                step: Step::Making(_),
-                ..
-            })
-        ) {
-            out.push_str("\r\n");
-        }
-        if before.as_ref() == Some(&now) {
-            return out;
-        }
-        if now.checking {
-            out.push_str("Checking it with its registry...\r\n");
-            return out;
-        }
-        if let Some(problem) = &now.problem {
-            let _ = write!(out, "Problem: {problem}\r\n");
-        }
-        out.push_str(&question(installer));
-        out
     }
 
     fn resize(&mut self, _: u16, _: u16) {}
 
     fn close(&mut self) -> String {
         match self.shown {
-            Some(Shown {
-                step: Step::Making(_),
-                ..
-            }) => "\r\n".to_owned(),
+            Some(Shown::Working { .. }) => "\r\n".to_owned(),
             _ => String::new(),
         }
     }
+}
+
+/// What the installer opens with on lines.
+pub(crate) fn intro(installer: &Installer) -> String {
+    match &installer.offer.name {
+        Some(_) => format!(
+            "Corral: there is no sandbox {} yet. Answer each question to make it, or press Esc \
+             to leave.\r\n",
+            installer.login()
+        ),
+        None => format!(
+            "Corral: {} has no sandbox yet. Answer each question to make one, or press Esc to \
+             leave.\r\n",
+            installer.offer.handle
+        ),
+    }
+}
+
+/// What the installer says on lines at its step.
+pub(crate) fn shown(installer: &Installer) -> Shown {
+    if let Step::Making(phase) = installer.step {
+        return Shown::Working {
+            doing: words::doing(installer, phase),
+            seconds: installer.seconds,
+        };
+    }
+    if installer.checking {
+        return Shown::Asking("Checking it with its registry...\r\n".to_owned());
+    }
+    let mut asking = String::new();
+    if let Some(problem) = &installer.problem {
+        let _ = write!(asking, "Problem: {problem}\r\n");
+    }
+    asking.push_str(&question(installer));
+    Shown::Asking(asking)
 }
 
 fn numbered(out: &mut String, items: impl IntoIterator<Item = String>) {
@@ -241,7 +252,11 @@ mod tests {
     use crate::lobby::installer::{Effect, Event, Installer};
 
     /// Types `text` into the view, applies what it makes, and returns what the terminal shows.
-    fn typed(lines: &mut Lines, installer: &mut Installer, text: &str) -> (String, Vec<Effect>) {
+    fn typed(
+        lines: &mut Lines<Installer>,
+        installer: &mut Installer,
+        text: &str,
+    ) -> (String, Vec<Effect>) {
         let mut out = String::new();
         let mut effects = Vec::new();
         for event in lines.input(text.as_bytes(), &mut out) {

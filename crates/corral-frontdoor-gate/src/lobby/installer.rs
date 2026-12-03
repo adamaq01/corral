@@ -1,11 +1,21 @@
 //! The lobby's choices and the steps through them, whichever way the terminal shows them: keys
-//! on a full screen, or answers typed on a line.
+//! on a full screen, or answers typed on a line; and the runner of what they ask of Corral.
+
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use corral_core::Error;
 use corral_core::domain::{Port, ReachRequest, Repository, SandboxName};
+use ratatui::Frame;
+use tracing::{info, warn};
 
 use super::keys::Key;
-use crate::api::{Create, Offer, OfferedEntry, ReachSpec, RepositorySpec, Spec};
+use super::lines::{self, Shown};
+use super::program::{Outcome, Program, Run, Running};
+use super::screen;
+use crate::api::{Create, Created, Offer, OfferedEntry, ReachSpec, RepositorySpec, Spec};
+use crate::bridge::Bridge;
+use crate::link::{Link, unreachable};
 
 const MAX_NAME: usize = 32;
 const MAX_REFERENCE: usize = 512;
@@ -44,6 +54,15 @@ pub(crate) enum Phase {
     Starting,
 }
 
+/// Where the installer goes once the sandbox is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Into its shell, on the connection that made it.
+    Enter,
+    /// Back to the console's list.
+    Return,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     Key(Key),
@@ -53,6 +72,8 @@ pub(crate) enum Event {
     ImageChecked(Option<String>),
     /// Made, or why not.
     Made(Result<(), String>),
+    /// Into the sandbox made, or refused it.
+    Entered,
     /// Seconds into the phase of making.
     Seconds(u64),
 }
@@ -61,6 +82,8 @@ pub(crate) enum Event {
 pub(crate) enum Effect {
     CheckImage(String),
     Make(Create),
+    /// The connection goes into the sandbox made, waking it.
+    Enter,
     /// The person leaves, with nothing made.
     Leave,
 }
@@ -85,6 +108,8 @@ pub(crate) struct Installer {
     pub(crate) problem: Option<String>,
     pub(crate) checking: bool,
     pub(crate) seconds: u64,
+    pub(crate) then: Then,
+    ended: Option<Outcome>,
 }
 
 impl Installer {
@@ -130,7 +155,17 @@ impl Installer {
             problem: None,
             checking: false,
             seconds: 0,
+            then: Then::Enter,
+            ended: None,
             offer,
+        }
+    }
+
+    /// As `new`, for the console, which it goes back to once the sandbox is made.
+    pub(crate) fn returning(offer: Offer) -> Self {
+        Self {
+            then: Then::Return,
+            ..Self::new(offer)
         }
     }
 
@@ -262,13 +297,23 @@ impl Installer {
                 }
                 None
             }
-            Event::Made(Ok(())) => {
-                self.step = Step::Making(Phase::Starting);
-                self.seconds = 0;
-                None
-            }
+            Event::Made(Ok(())) => match self.then {
+                Then::Enter => {
+                    self.step = Step::Making(Phase::Starting);
+                    self.seconds = 0;
+                    Some(Effect::Enter)
+                }
+                Then::Return => {
+                    self.ended = Some(Outcome::Made);
+                    None
+                }
+            },
             Event::Made(Err(reason)) => {
                 self.step = Step::Failed(reason);
+                None
+            }
+            Event::Entered => {
+                self.ended = Some(Outcome::Made);
                 None
             }
             Event::Seconds(seconds) => {
@@ -283,7 +328,7 @@ impl Installer {
             return None;
         }
         if matches!(key, Key::Esc | Key::Interrupt) {
-            return Some(Effect::Leave);
+            return Some(self.leave());
         }
         if self.checking {
             return None;
@@ -338,7 +383,7 @@ impl Installer {
                 self.step = Step::Summary;
                 None
             }
-            (_, Key::Char('q') | Key::End) => Some(Effect::Leave),
+            (_, Key::Char('q') | Key::End) => Some(self.leave()),
             (_, Key::Up | Key::Char('k')) => {
                 self.move_cursor(false);
                 None
@@ -363,6 +408,11 @@ impl Installer {
             (_, Key::Enter | Key::Right) => self.next(),
             _ => None,
         }
+    }
+
+    fn leave(&mut self) -> Effect {
+        self.ended = Some(Outcome::Left);
+        Effect::Leave
     }
 
     /// Types `key` into a text field, saying whether it was a key that edits.
@@ -645,6 +695,130 @@ impl Installer {
     }
 }
 
+impl Program for Installer {
+    type Event = Event;
+    type Effect = Effect;
+    type Outcome = Outcome;
+
+    fn handle(&mut self, event: Event) -> Vec<Effect> {
+        Installer::handle(self, event).into_iter().collect()
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key(key)
+    }
+
+    fn answer(line: String) -> Event {
+        Event::Answer(line)
+    }
+
+    fn render(&self, frame: &mut Frame) {
+        screen::render(self, frame);
+    }
+
+    fn intro(&self) -> String {
+        lines::intro(self)
+    }
+
+    fn shown(&self) -> Shown {
+        lines::shown(self)
+    }
+
+    fn tick(&self) -> bool {
+        matches!(self.step, Step::Making(_))
+    }
+
+    fn done(&self) -> Option<Outcome> {
+        self.ended
+    }
+}
+
+/// Runs the installer's effects against Corral, and keeps the way into the sandbox made.
+pub(crate) struct InstallerRun {
+    link: Arc<Link>,
+    /// When the phase of making began, which its seconds count from.
+    began: Mutex<Instant>,
+    entered: Arc<OnceLock<Result<Arc<Bridge>, String>>>,
+}
+
+impl InstallerRun {
+    pub(crate) fn new(link: Arc<Link>) -> Self {
+        Self {
+            link,
+            began: Mutex::new(Instant::now()),
+            entered: Arc::default(),
+        }
+    }
+
+    /// The bridge into the sandbox made, or why the connection reaches none.
+    pub(crate) fn entered(&self) -> Result<Arc<Bridge>, String> {
+        self.entered
+            .get()
+            .cloned()
+            .expect("the installer is made only once it entered")
+    }
+
+    fn begin_phase(&self) {
+        *self.began.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+}
+
+impl Run<Installer> for InstallerRun {
+    fn start(&self, effect: Effect) -> Running<Event> {
+        let link = self.link.clone();
+        match effect {
+            Effect::CheckImage(reference) => {
+                Box::pin(async move { Event::ImageChecked(check(link, reference).await) })
+            }
+            Effect::Make(create) => {
+                self.begin_phase();
+                Box::pin(async move { Event::Made(make(link, create).await) })
+            }
+            Effect::Enter => {
+                self.begin_phase();
+                let entered = self.entered.clone();
+                Box::pin(async move {
+                    let _ = entered.set(link.bridge().await);
+                    Event::Entered
+                })
+            }
+            Effect::Leave => unreachable!("the lobby starts no effect of a program that is done"),
+        }
+    }
+
+    fn ticked(&self) -> Event {
+        let began = *self.began.lock().unwrap_or_else(PoisonError::into_inner);
+        Event::Seconds(began.elapsed().as_secs())
+    }
+}
+
+/// Why no sandbox can be made from the image `reference`, if none can.
+pub(crate) async fn check(link: Arc<Link>, reference: String) -> Option<String> {
+    link.server()
+        .check_image(&reference)
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "could not ask Corral to check an image");
+            Some(unreachable())
+        })
+}
+
+async fn make(link: Arc<Link>, create: Create) -> Result<(), String> {
+    match link.server().create(&create).await {
+        Ok(Created::Made { made }) => {
+            let Create { username, .. } = &create;
+            let (name, image, size) = (&made.name, &made.image, &made.size);
+            info!(username, %name, %image, %size, "made a sandbox from the installer");
+            Ok(())
+        }
+        Ok(Created::Refused { reason }) => Err(reason),
+        Err(error) => {
+            warn!(%error, username = create.username, "could not ask Corral to make a sandbox");
+            Err(unreachable())
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use corral_core::domain::Shared;
@@ -652,9 +826,11 @@ pub(crate) mod tests {
     use super::{Effect, Event, Field, Installer, Phase, Step};
     use crate::api::{
         Create, EntryKind, ImageChoice, NamedImages, Offer, OfferedEntry, ReachOffer, ReachSpec,
-        RepositorySpec, SizeChoice, Spec,
+        RepositorySpec, SizeChoice, SizeResources, Spec,
     };
+    use crate::lobby::Outcome;
     use crate::lobby::keys::Key;
+    use crate::lobby::program::Program;
     use crate::lobby::words;
 
     pub(crate) fn offer(name: Option<&str>) -> Offer {
@@ -665,9 +841,11 @@ pub(crate) mod tests {
         let size = |key: &str, label: &str, cpu_millis: u64, gib: u64| SizeChoice {
             key: key.to_owned(),
             label: label.to_owned(),
-            cpu_millis,
-            memory_bytes: gib << 30,
-            home_bytes: 10 << 30,
+            resources: Some(SizeResources {
+                cpu_millis,
+                memory_bytes: gib << 30,
+                home_bytes: 10 << 30,
+            }),
         };
         let entry = |id: &str, kind, name: &str, secret, apply_to_new| OfferedEntry {
             id: id.to_owned(),
@@ -1153,6 +1331,23 @@ pub(crate) mod tests {
             (&installer.step, installer.seconds),
             (&Step::Making(Phase::Starting), 4)
         );
+    }
+
+    #[test]
+    fn a_returning_installer_ends_made_without_entering_the_sandbox() {
+        let mut installer = Installer::returning(offer(None));
+        assert_eq!(installer.step, Step::Name);
+        keys(&mut installer, &typed("new"));
+        assert_eq!(
+            keys(&mut installer, &[Key::Enter; 6]),
+            [make("tools", "small", &["id-1"])]
+        );
+        installer.handle(Event::Made(Err("at most 3 sandboxes per user".to_owned())));
+        assert_eq!(installer.done(), None);
+        keys(&mut installer, &[Key::Enter]);
+        keys(&mut installer, &[Key::Enter]);
+        assert_eq!(installer.handle(Event::Made(Ok(()))), None);
+        assert_eq!(installer.done(), Some(Outcome::Made));
     }
 
     #[test]

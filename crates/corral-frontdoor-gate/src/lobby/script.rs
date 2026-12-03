@@ -12,10 +12,16 @@ use crate::relay::FromClient;
 use crate::session::REFUSED;
 
 const COMMAND: &[u8] = b"corral-new";
+const CONSOLE: &[u8] = b"corral-console";
 const MAX_SPEC: usize = 64 * 1024;
 
 pub(crate) fn is_script(command: &[u8]) -> bool {
     command.trim_ascii() == COMMAND
+}
+
+/// Whether `command` opens the console, whatever sandbox the login names.
+pub(crate) fn is_console(command: &[u8]) -> bool {
+    command.trim_ascii() == CONSOLE
 }
 
 pub(crate) async fn run(link: Arc<Link>, id: ChannelId, mut from_client: FromClient) {
@@ -78,7 +84,7 @@ async fn spec(from_client: &mut FromClient) -> Result<Spec, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_script;
+    use super::{is_console, is_script};
     use crate::api::{ReachSpec, RepositorySpec, Spec};
 
     #[test]
@@ -87,6 +93,15 @@ mod tests {
         assert!(is_script(b" corral-new\n"));
         assert!(!is_script(b"corral-new --help"));
         assert!(!is_script(b"corral new"));
+    }
+
+    #[test]
+    fn only_corral_console_itself_opens_the_console() {
+        assert!(is_console(b"corral-console"));
+        assert!(is_console(b" corral-console\n"));
+        assert!(!is_console(b"corral-console --help"));
+        assert!(!is_console(b"corral-new"));
+        assert!(!is_console(b"corral console"));
     }
 
     #[test]

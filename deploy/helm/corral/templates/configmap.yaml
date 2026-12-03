@@ -74,7 +74,8 @@
   "kind" "gate"
   "listen_addr" "0.0.0.0:2222"
   "host_key_file" "/etc/corral-gate/host_key"
-  "server_url" (printf "http://%s:8081" (include "corral.internalName" .)) }}
+  "server_url" (printf "http://%s:8081" (include "corral.internalName" .))
+  "console_session_secs" (int .Values.ssh.consoleSessionSecs) }}
 {{- with .Values.ssh.lockoutExemptNetworks }}
 {{- $_ := set $frontdoor "lockout_exempt_networks" . }}
 {{- end }}

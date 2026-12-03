@@ -21,13 +21,13 @@ use crate::state::SshEndpoint;
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct NewKey {
+pub struct NewKey {
     pub label: String,
     pub public_key: String,
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct Me {
+pub struct Me {
     handle: Handle,
     email: Option<String>,
     picture: Option<PictureUrl>,
@@ -48,58 +48,58 @@ impl From<&User> for Me {
     }
 }
 
-#[derive(Serialize, TS)]
-pub(crate) struct Choice {
-    key: String,
-    label: String,
+#[derive(Serialize, Deserialize, TS)]
+pub struct Choice {
+    pub key: String,
+    pub label: String,
 }
 
 /// Images users may name themselves, beside the catalog's.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct NamedImages {
+pub struct NamedImages {
     /// Registries, or repository paths in one, that a named image must come from.
-    registries: Vec<String>,
+    pub registries: Vec<String>,
     /// The most a named image may take to download, its layers compressed.
     #[ts(type = "number")]
-    max_bytes: u64,
+    pub max_bytes: u64,
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Catalog")]
-pub(crate) struct CatalogDto {
-    images: Vec<Choice>,
-    sizes: Vec<Choice>,
+pub struct CatalogDto {
+    pub images: Vec<Choice>,
+    pub sizes: Vec<Choice>,
     /// Absent when users run only the catalog's images.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    named_images: Option<NamedImages>,
+    pub named_images: Option<NamedImages>,
     /// The signed-in user's default image.
-    default_image: ImageKey,
+    pub default_image: ImageKey,
     /// The signed-in user's default size.
-    default_size: SizeKey,
+    pub default_size: SizeKey,
     /// The signed-in user picked an image or a size the catalog no longer offers, and its first
     /// stands in for it in their defaults.
-    defaults_withdrawn: bool,
-    max_sandboxes: usize,
-    ssh: SshEndpoint,
-    reach: ReachOfferDto,
-    public: PublicOfferDto,
+    pub defaults_withdrawn: bool,
+    pub max_sandboxes: usize,
+    pub ssh: SshEndpoint,
+    pub reach: ReachOfferDto,
+    pub public: PublicOfferDto,
 }
 
 /// Whether members may ask for reach, and on which ports.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[ts(rename = "ReachOffer")]
-pub(crate) struct ReachOfferDto {
-    offered: bool,
-    ports: OfferedPorts,
+pub struct ReachOfferDto {
+    pub offered: bool,
+    pub ports: OfferedPorts,
 }
 
 /// `"any"`, or the only ports the admin allows.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(untagged)]
-pub(crate) enum OfferedPorts {
+pub enum OfferedPorts {
     Any(#[ts(type = "\"any\"")] String),
     Only(Vec<Port>),
 }
@@ -117,10 +117,10 @@ impl From<&ReachSettings> for ReachOfferDto {
 }
 
 /// Whether members may expose ports outside the home network.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "PublicOffer")]
-pub(crate) struct PublicOfferDto {
+pub struct PublicOfferDto {
     offered: bool,
 }
 
@@ -171,36 +171,36 @@ impl CatalogDto {
     }
 }
 
-#[derive(Serialize, TS)]
-pub(crate) struct SandboxSsh {
-    username: SshUsername,
+#[derive(Serialize, Deserialize, TS)]
+pub struct SandboxSsh {
+    pub username: SshUsername,
     #[serde(flatten)]
-    endpoint: SshEndpoint,
+    pub endpoint: SshEndpoint,
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Sandbox")]
-pub(crate) struct SandboxDto {
-    name: SandboxName,
+pub struct SandboxDto {
+    pub name: SandboxName,
     /// A catalog image's key, or the image its owner named, written out in full.
-    image: String,
-    size: SizeKey,
-    is_default: bool,
+    pub image: String,
+    pub size: SizeKey,
+    pub is_default: bool,
     #[serde(flatten)]
-    status: SandboxStatus,
-    ssh: SandboxSsh,
-    created_at: DateTime<Utc>,
+    pub status: SandboxStatus,
+    pub ssh: SandboxSsh,
+    pub created_at: DateTime<Utc>,
     /// Runs without the latest change to its setup, which a restart applies.
-    stale_setup: bool,
+    pub stale_setup: bool,
     /// When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
-    delete_at: Option<DateTime<Utc>>,
+    pub delete_at: Option<DateTime<Utc>>,
     /// What its first start clones into its home.
-    repository: Option<Repository>,
+    pub repository: Option<Repository>,
     /// Where the home network reaches it, when it asks to be.
-    reach: Option<ReachDto>,
+    pub reach: Option<ReachDto>,
     /// What it exposes outside the home network.
-    exposures: ExposuresDto,
+    pub exposures: ExposuresDto,
 }
 
 impl SandboxDto {
@@ -238,15 +238,15 @@ impl SandboxDto {
 }
 
 /// The ports a sandbox exposes outside the home network.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Exposures")]
-pub(crate) struct ExposuresDto {
-    ports: Vec<ExposedPort>,
+pub struct ExposuresDto {
+    pub ports: Vec<ExposedPort>,
     /// Where the private network reaches it, through WARP.
-    private_address: Option<String>,
+    pub private_address: Option<String>,
     /// Runs without the connector that public reach gives every sandbox, which a restart adds.
-    needs_restart: bool,
+    pub needs_restart: bool,
 }
 
 impl ExposuresDto {
@@ -259,19 +259,19 @@ impl ExposuresDto {
     }
 }
 
-#[derive(Serialize, TS)]
-pub(crate) struct ExposedPort {
-    port: Port,
-    kind: ExposureKind,
-    hostname: Option<String>,
-    origin: Option<OriginDto>,
+#[derive(Serialize, Deserialize, TS)]
+pub struct ExposedPort {
+    pub port: Port,
+    pub kind: ExposureKind,
+    pub hostname: Option<String>,
+    pub origin: Option<OriginDto>,
     /// An HTTPS origin whose certificate goes unchecked.
-    insecure: bool,
-    audience: Option<AudienceDto>,
+    pub insecure: bool,
+    pub audience: Option<AudienceDto>,
     /// Not set up on the tunnel yet, or not yet taken off it.
-    pending: bool,
+    pub pending: bool,
     /// Being taken off the tunnel.
-    removing: bool,
+    pub removing: bool,
 }
 
 impl From<&Exposure> for ExposedPort {
@@ -321,7 +321,7 @@ impl From<&Exposure> for ExposedPort {
 /// At a public hostname, or at the sandbox's private address.
 #[derive(Clone, Copy, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ExposureKind {
+pub enum ExposureKind {
     Hostname,
     Private,
 }
@@ -330,7 +330,7 @@ pub(crate) enum ExposureKind {
 #[derive(Clone, Copy, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(rename = "Origin")]
-pub(crate) enum OriginDto {
+pub enum OriginDto {
     Http,
     Https,
 }
@@ -339,7 +339,7 @@ pub(crate) enum OriginDto {
 #[derive(Clone, Copy, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 #[ts(rename = "Audience")]
-pub(crate) enum AudienceDto {
+pub enum AudienceDto {
     OnlyMe,
     Anyone,
 }
@@ -347,7 +347,7 @@ pub(crate) enum AudienceDto {
 /// A port to expose: at a public hostname, over HTTP to "Only me" unless it says otherwise, or
 /// at the sandbox's private address.
 #[derive(Deserialize, TS)]
-pub(crate) struct ExposeChange {
+pub struct ExposeChange {
     port: Port,
     kind: ExposureKind,
     #[ts(optional)]
@@ -391,7 +391,7 @@ impl ExposeChange {
 }
 
 /// A port in a path, written such as `8080-tcp`.
-pub(crate) struct PathPort(pub Port);
+pub struct PathPort(pub Port);
 
 impl<'de> Deserialize<'de> for PathPort {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -407,7 +407,7 @@ impl<'de> Deserialize<'de> for PathPort {
 /// What the connector beside a sandbox runs.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ConnectorDto {
+pub struct ConnectorDto {
     token: Option<String>,
     private_address: Option<String>,
     ingress_version: u64,
@@ -424,18 +424,18 @@ impl From<ConnectorState> for ConnectorDto {
 }
 
 /// The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[ts(rename = "Reach")]
-pub(crate) struct ReachDto {
+pub struct ReachDto {
     /// What its next start applies; `null` once removed, while the reach in force lasts until then.
-    requested: Option<Vec<Port>>,
+    pub requested: Option<Vec<Port>>,
     /// The ports the home network reaches it on now.
-    ports: Vec<Port>,
-    address: Option<String>,
+    pub ports: Vec<Port>,
+    pub address: Option<String>,
     /// Asked for, with no address yet.
-    pending: bool,
+    pub pending: bool,
     /// Runs without the latest change to its reach, which a restart applies.
-    stale: bool,
+    pub stale: bool,
 }
 
 impl From<SandboxReach> for ReachDto {
@@ -456,13 +456,13 @@ impl From<SandboxReach> for ReachDto {
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct Owner {
+pub struct Owner {
     handle: Handle,
     picture: Option<PictureUrl>,
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct OwnedSandbox {
+pub struct OwnedSandbox {
     owner: Owner,
     #[serde(flatten)]
     sandbox: SandboxDto,
@@ -483,7 +483,7 @@ impl OwnedSandbox {
 /// A sandbox with what its engine reports about how it runs, for admins.
 #[derive(Serialize, TS)]
 #[ts(rename = "SandboxDetails")]
-pub(crate) struct SandboxDetailsDto {
+pub struct SandboxDetailsDto {
     sandbox: OwnedSandbox,
     facts: Vec<FactDto>,
     /// The most recent first.
@@ -507,7 +507,7 @@ impl SandboxDetailsDto {
 
 #[derive(Serialize, TS)]
 #[ts(rename = "Fact")]
-pub(crate) struct FactDto {
+pub struct FactDto {
     label: String,
     /// Null for what does not exist right now, such as the pod of a sleeping sandbox.
     value: Option<String>,
@@ -525,14 +525,14 @@ impl From<Fact> for FactDto {
 #[derive(Serialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(rename = "EventKind")]
-pub(crate) enum EventKindDto {
+pub enum EventKindDto {
     Normal,
     Warning,
 }
 
 #[derive(Serialize, TS)]
 #[ts(rename = "EngineEvent")]
-pub(crate) struct EngineEventDto {
+pub struct EngineEventDto {
     at: Option<DateTime<Utc>>,
     kind: EventKindDto,
     /// What the event is about, such as `Pod sbx-0123456789ab`.
@@ -557,32 +557,32 @@ impl From<EngineEvent> for EngineEventDto {
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct Wake {
+pub struct Wake {
     pub ready: bool,
 }
 
 /// What `corral delete` sends: the sandbox's name, typed to confirm.
 #[derive(Deserialize, TS)]
-pub(crate) struct ConfirmDeletion {
+pub struct ConfirmDeletion {
     pub confirm: String,
 }
 
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ScheduledDeletion {
+pub struct ScheduledDeletion {
     pub delete_at: DateTime<Utc>,
 }
 
 /// Whether `corral delete` inside the user's sandboxes may schedule their deletion.
 #[derive(Serialize, Deserialize, TS)]
-pub(crate) struct DeleteFromInside {
+pub struct DeleteFromInside {
     pub enabled: bool,
 }
 
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "SshKey")]
-pub(crate) struct KeyDto {
+pub struct KeyDto {
     id: Uuid,
     label: String,
     public_key: String,
@@ -605,7 +605,7 @@ impl From<SshKey> for KeyDto {
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "User")]
-pub(crate) struct UserDto {
+pub struct UserDto {
     id: Uuid,
     handle: Handle,
     email: Option<String>,
@@ -645,7 +645,7 @@ impl UserDto {
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Allowance")]
-pub(crate) struct AllowanceDto {
+pub struct AllowanceDto {
     max_sandboxes: usize,
 }
 
@@ -660,13 +660,13 @@ impl From<Allowance> for AllowanceDto {
 /// A member's allowance, or `null` for the limit.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AllowanceChange {
+pub struct AllowanceChange {
     max_sandboxes: Option<usize>,
 }
 
 /// A member's own hostname templates, or `null` for the settings'.
 #[derive(Deserialize, TS)]
-pub(crate) struct HostnameTemplatesChange {
+pub struct HostnameTemplatesChange {
     templates: Option<Vec<String>>,
 }
 
@@ -680,7 +680,7 @@ impl TryFrom<HostnameTemplatesChange> for Option<HostnameTemplates> {
 
 /// Hostname templates to preview for a member, or with `null` for the admin asking.
 #[derive(Deserialize, TS)]
-pub(crate) struct HostnamePreviewRequest {
+pub struct HostnamePreviewRequest {
     pub(crate) templates: Vec<String>,
     pub(crate) user: Option<Handle>,
 }
@@ -688,14 +688,14 @@ pub(crate) struct HostnamePreviewRequest {
 /// What each template gives on its own, in the order asked.
 #[derive(Serialize, TS)]
 #[ts(rename = "HostnamePreviews")]
-pub(crate) struct HostnamePreviewsDto {
+pub struct HostnamePreviewsDto {
     previews: Vec<HostnamePreviewDto>,
 }
 
 /// The hostname a template gives, or the sentence that refuses it.
 #[derive(Serialize, TS)]
 #[ts(rename = "HostnamePreview")]
-pub(crate) struct HostnamePreviewDto {
+pub struct HostnamePreviewDto {
     template: String,
     hostname: Option<String>,
     refusal: Option<String>,
@@ -733,7 +733,7 @@ impl From<AllowanceChange> for Option<Allowance> {
 /// The catalog the config and the database make together, for the admin.
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CatalogSettings {
+pub struct CatalogSettings {
     images: Vec<ImageSetting>,
     sizes: Vec<SizeSetting>,
     named_images: Option<NamedImagesSetting>,
@@ -775,7 +775,7 @@ impl From<CatalogView> for CatalogSettings {
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct ImageSetting {
+pub struct ImageSetting {
     #[serde(flatten)]
     #[ts(flatten)]
     image: ImageChange,
@@ -798,7 +798,7 @@ impl From<&ImageOption> for ImageSetting {
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct SizeSetting {
+pub struct SizeSetting {
     #[serde(flatten)]
     #[ts(flatten)]
     size: SizeChange,
@@ -831,7 +831,7 @@ impl From<&SizePreset> for SizeSetting {
 /// Images members may name themselves, beside the catalog's.
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct NamedImagesSetting {
+pub struct NamedImagesSetting {
     /// Registries, or repository paths in one, that a named image must come from.
     registries: Vec<String>,
     /// The most a named image may take to download, its layers compressed, such as `2Gi`.
@@ -862,7 +862,7 @@ impl TryFrom<NamedImagesSetting> for app::NamedImages {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "CatalogChange")]
-pub(crate) struct CatalogChangeDto {
+pub struct CatalogChangeDto {
     #[ts(inline)]
     images: Vec<ImageChange>,
     #[ts(inline)]
@@ -980,7 +980,7 @@ impl From<DefaultsChange> for CatalogDefaults {
 
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LimitsSettings {
+pub struct LimitsSettings {
     max_sandboxes_per_member: LockedNumber,
     max_running: LockedNumber,
 }
@@ -996,7 +996,7 @@ impl From<LimitsView> for LimitsSettings {
 
 /// A value and who owns it: the admin changes only what the database owns.
 #[derive(Serialize, TS)]
-pub(crate) struct LockedNumber {
+pub struct LockedNumber {
     value: usize,
     source: Source,
 }
@@ -1014,7 +1014,7 @@ impl From<Locked<usize>> for LockedNumber {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "LimitsChange")]
-pub(crate) struct LimitsChangeDto {
+pub struct LimitsChangeDto {
     max_sandboxes_per_member: Option<usize>,
     max_running: Option<usize>,
 }
@@ -1031,7 +1031,7 @@ impl From<LimitsChangeDto> for LimitsChange {
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "ReachSettings")]
-pub(crate) struct ReachSettingsDto {
+pub struct ReachSettingsDto {
     enabled: LockedBool,
     max_per_member: LockedNumber,
     ports: LockedPorts,
@@ -1055,14 +1055,14 @@ impl From<ReachView> for ReachSettingsDto {
 
 /// A value and who owns it: the admin changes only what the database owns.
 #[derive(Serialize, TS)]
-pub(crate) struct LockedBool {
+pub struct LockedBool {
     value: bool,
     source: Source,
 }
 
 /// Ports and who owns them: the admin changes only what the database owns.
 #[derive(Serialize, TS)]
-pub(crate) struct LockedPorts {
+pub struct LockedPorts {
     value: AllowedPortsDto,
     source: Source,
 }
@@ -1071,7 +1071,7 @@ pub(crate) struct LockedPorts {
 #[derive(Serialize, Deserialize, TS)]
 #[serde(untagged)]
 #[ts(rename = "AllowedPorts")]
-pub(crate) enum AllowedPortsDto {
+pub enum AllowedPortsDto {
     Word(#[ts(type = "\"any\"")] String),
     List(Vec<String>),
 }
@@ -1112,7 +1112,7 @@ impl TryFrom<AllowedPortsDto> for AllowedPorts {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "ReachSettingsChange")]
-pub(crate) struct ReachSettingsChangeDto {
+pub struct ReachSettingsChangeDto {
     enabled: Option<bool>,
     max_per_member: Option<usize>,
     ports: Option<AllowedPortsDto>,
@@ -1133,7 +1133,7 @@ impl TryFrom<ReachSettingsChangeDto> for ReachChange {
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "PublicSettings")]
-pub(crate) struct PublicSettingsDto {
+pub struct PublicSettingsDto {
     /// The config sets a tunnel, which turning exposing on needs.
     tunnel_available: bool,
     enabled: LockedBool,
@@ -1160,7 +1160,7 @@ impl From<PublicView> for PublicSettingsDto {
 
 /// Hostname templates and who owns them: the admin changes only what the database owns.
 #[derive(Serialize, TS)]
-pub(crate) struct LockedTemplates {
+pub struct LockedTemplates {
     value: Vec<String>,
     source: Source,
 }
@@ -1169,7 +1169,7 @@ pub(crate) struct LockedTemplates {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "PublicSettingsChange")]
-pub(crate) struct PublicSettingsChangeDto {
+pub struct PublicSettingsChangeDto {
     enabled: Option<bool>,
     max_per_member: Option<usize>,
     templates: Option<Vec<String>>,
@@ -1188,7 +1188,7 @@ impl TryFrom<PublicSettingsChangeDto> for PublicChange {
 }
 
 #[derive(Serialize, TS)]
-pub(crate) struct RegistriesSettings {
+pub struct RegistriesSettings {
     registries: Vec<RegistrySetting>,
     /// Hosts of saved registries the config also sets.
     shadowed: Vec<String>,
@@ -1216,7 +1216,7 @@ impl RegistriesSettings {
 
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RegistrySetting {
+pub struct RegistrySetting {
     #[serde(flatten)]
     #[ts(flatten)]
     registry: RegistryChangeDto,
@@ -1229,7 +1229,7 @@ pub(crate) struct RegistrySetting {
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "RegistryChange")]
-pub(crate) struct RegistryChangeDto {
+pub struct RegistryChangeDto {
     /// The registry's host, with its port if it has one, such as `registry.example.lan:5000`.
     registry: String,
     username: Option<String>,

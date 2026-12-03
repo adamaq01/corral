@@ -1,6 +1,8 @@
 //! The lobby on a full screen: the alternate screen of the client's terminal, drawn with ratatui
 //! and driven with keys.
 
+use std::marker::PhantomData;
+
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,44 +11,47 @@ use ratatui::{Frame, Terminal};
 
 use super::View;
 use super::backend::ChannelBackend;
-use super::installer::{Event, Field, Installer, Step};
+use super::installer::{Field, Installer, Step, Then};
 use super::keys::keys;
+use super::program::Program;
 use super::words;
 
 const ENTER: &str = "\x1b[?1049h";
 const LEAVE: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
-pub(crate) struct Screen {
+pub(crate) struct Screen<P> {
     terminal: Terminal<ChannelBackend>,
+    program: PhantomData<P>,
 }
 
-impl Screen {
+impl<P: Program> Screen<P> {
     pub(crate) fn new(cols: u16, rows: u16, color: bool) -> Self {
         let backend = ChannelBackend::new(Size::new(cols, rows), color);
         Self {
             terminal: Terminal::new(backend).expect("a channel backend never fails"),
+            program: PhantomData,
         }
     }
 
-    fn draw(&mut self, installer: &Installer) -> String {
-        let _ = self.terminal.draw(|frame| render(installer, frame));
+    fn draw(&mut self, program: &P) -> String {
+        let _ = self.terminal.draw(|frame| program.render(frame));
         self.terminal.backend_mut().take()
     }
 }
 
-impl View for Screen {
-    fn open(&mut self, installer: &Installer) -> String {
+impl<P: Program> View<P> for Screen<P> {
+    fn open(&mut self, program: &P) -> String {
         self.terminal.backend_mut().write(ENTER);
         let _ = self.terminal.clear();
-        self.draw(installer)
+        self.draw(program)
     }
 
-    fn input(&mut self, data: &[u8], _: &mut String) -> Vec<Event> {
-        keys(data).into_iter().map(Event::Key).collect()
+    fn input(&mut self, data: &[u8], _: &mut String) -> Vec<P::Event> {
+        keys(data).into_iter().map(P::key).collect()
     }
 
-    fn show(&mut self, installer: &Installer) -> String {
-        self.draw(installer)
+    fn show(&mut self, program: &P) -> String {
+        self.draw(program)
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -62,7 +67,7 @@ impl View for Screen {
     }
 }
 
-fn picked() -> Style {
+pub(crate) fn picked() -> Style {
     Style::new()
         .add_modifier(Modifier::REVERSED | Modifier::BOLD)
         .fg(Color::Cyan)
@@ -109,19 +114,17 @@ pub(crate) fn render(installer: &Installer, frame: &mut Frame) {
 
 fn body_of(installer: &Installer, frame: &mut Frame, body: Rect) {
     match &installer.step {
-        Step::Name => text_field(
-            installer,
-            frame,
-            body,
-            vec![
-                Line::from(format!(
+        Step::Name => {
+            let ask = match installer.then {
+                Then::Enter => format!(
                     "{} has no sandbox yet. Name the first one (a-z, 0-9 and -, up to 32):",
                     installer.offer.handle
-                )),
-                Line::from(""),
-            ],
-            &installer.name,
-        ),
+                ),
+                Then::Return => "Name the new sandbox (a-z, 0-9 and -, up to 32):".to_owned(),
+            };
+            let above = vec![Line::from(ask), Line::from("")];
+            text_field(installer, frame, body, above, &installer.name);
+        }
         Step::Reference => {
             let mut above = vec![
                 Line::from("Name the image to make the sandbox from:"),
@@ -170,15 +173,19 @@ fn body_of(installer: &Installer, frame: &mut Frame, body: Rect) {
             text_field(installer, frame, body, above, &installer.ports);
         }
         Step::Summary => paragraph(frame, body, summary(installer, "Create it?")),
-        Step::Making(phase) => paragraph(
-            frame,
-            body,
-            vec![
-                Line::from(words::progress(installer, *phase)),
-                Line::from(""),
-                Line::from("Its shell opens here once it is up."),
-            ],
-        ),
+        Step::Making(phase) => {
+            let mut lines = vec![Line::from(words::progress(
+                &words::doing(installer, *phase),
+                installer.seconds,
+            ))];
+            if installer.then == Then::Enter {
+                lines.extend([
+                    Line::from(""),
+                    Line::from("Its shell opens here once it is up."),
+                ]);
+            }
+            paragraph(frame, body, lines);
+        }
         Step::Failed(reason) => paragraph(
             frame,
             body,
@@ -357,19 +364,24 @@ pub(crate) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use super::render;
     use crate::lobby::installer::tests::{offer, reaching};
     use crate::lobby::installer::{Event, Field, Installer, Phase, Step};
     use crate::lobby::keys::Key;
+    use crate::lobby::program::Program;
 
     /// The screen at 80x24, line by line.
     pub(crate) fn drawn(installer: &Installer) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| render(installer, frame)).unwrap();
+        drawn_at(installer, 80, 24)
+    }
+
+    /// A program's screen at `cols` by `rows`, line by line.
+    pub(crate) fn drawn_at<P: Program>(program: &P, cols: u16, rows: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        terminal.draw(|frame| program.render(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        (0..24)
+        (0..rows)
             .map(|y| {
-                (0..80)
+                (0..cols)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
                     .trim_end()

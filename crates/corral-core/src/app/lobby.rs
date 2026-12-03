@@ -6,7 +6,7 @@ use super::ssh_access::active_login;
 use super::{Catalog, CreateSandbox, EntryView, ReachSettings, SandboxView, Sandboxes, Setup};
 use crate::domain::{
     Entry, EntryId, Handle, HomePath, ImageKey, ReachRequest, Repository, SandboxDefaults,
-    SandboxName, SizeKey, Target,
+    SandboxName, SizeKey, Target, User,
 };
 use crate::ports::UserRepo;
 use crate::{Error, Result};
@@ -101,6 +101,15 @@ impl Lobby {
             owner: owner.handle,
             name,
         }))
+    }
+
+    /// The active user the login names, whatever sandbox it names. Refuses with `Invalid` and
+    /// the reason entering gives.
+    pub async fn member(&self, username: &str) -> Result<User> {
+        let (user, _) = active_login(self.users.as_ref(), username)
+            .await?
+            .map_err(Error::Invalid)?;
+        Ok(user)
     }
 
     /// Refuses an image reference the catalog would not make a sandbox from.
@@ -354,6 +363,28 @@ mod tests {
                 Entrance::Refused(why.to_owned()),
                 "{login}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_names_its_member_whatever_sandbox_it_names_and_is_refused_as_entering_is() {
+        let (w, adam, _) = adam().await;
+        let root = w.admin("root").await;
+        let eve = w.member("eve").await;
+        w.accounts
+            .set_enabled(&admin_proof(&root), eve.id, false)
+            .await
+            .unwrap();
+        for login in ["adam", "main.adam", "new.adam"] {
+            assert_eq!(w.lobby.member(login).await.unwrap().id, adam.id, "{login}");
+        }
+        for (login, why) in [
+            ("eve", "this account is disabled"),
+            ("main.nobody", "there is no user nobody"),
+            ("main+adam", "\"main+adam\" is not a Corral login"),
+        ] {
+            let error = w.lobby.member(login).await.unwrap_err();
+            assert_eq!(refusal(error), why, "{login}");
         }
     }
 

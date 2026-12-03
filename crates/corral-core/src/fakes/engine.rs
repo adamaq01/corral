@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::lock::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::lock;
 use crate::domain::{HomeFiles, Port, ReachRequest, Reached, SandboxId, SandboxStatus};
@@ -34,12 +35,15 @@ pub enum EngineCall {
 #[derive(Default)]
 pub struct FakeEngine {
     state: Mutex<State>,
+    /// Locked while stops wait.
+    stops: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Default)]
 struct State {
     waking: bool,
     failing_creates: bool,
+    refusing_stops: Option<String>,
     deletes_before_failing: Option<usize>,
     running_limit: Option<String>,
     reach_pending: bool,
@@ -86,6 +90,16 @@ impl FakeEngine {
 
     pub fn fail_creates(&self) {
         lock(&self.state).failing_creates = true;
+    }
+
+    /// With `Some(why)`, a stop is refused with `Conflict(why)`.
+    pub fn refuse_stops(&self, why: Option<&str>) {
+        lock(&self.state).refusing_stops = why.map(str::to_owned);
+    }
+
+    /// Every stop, once recorded, waits until the guard is dropped.
+    pub async fn hold_stops(&self) -> OwnedMutexGuard<()> {
+        self.stops.clone().lock_owned().await
     }
 
     /// With `Some(n)`, the next `n` deletes succeed and every later one fails; `None` stops that.
@@ -197,8 +211,12 @@ impl SandboxEngine for FakeEngine {
     }
 
     async fn stop(&self, id: &SandboxId) -> Result<()> {
+        lock(&self.state).calls.push(EngineCall::Stop(id.clone()));
+        drop(self.stops.lock().await);
         let mut state = lock(&self.state);
-        state.calls.push(EngineCall::Stop(id.clone()));
+        if let Some(why) = &state.refusing_stops {
+            return Err(Error::Conflict(why.clone()));
+        }
         state.sandbox(id)?.status = SandboxStatus::Sleeping;
         Ok(())
     }
