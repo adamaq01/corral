@@ -276,6 +276,10 @@ mod tests {
             panic!("the connector never posts, here to {path}");
         }
 
+        fn put(&self, path: &str, _: &Value) -> Result<Reply, String> {
+            panic!("the connector never puts, here to {path}");
+        }
+
         fn delete(&self, path: &str) -> Result<Reply, String> {
             panic!("the connector never deletes, here {path}");
         }

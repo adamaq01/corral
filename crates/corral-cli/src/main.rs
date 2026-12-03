@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 use crate::client::{Client, Corral};
-use crate::command::{Command, ExposeHow, Origin, Port, USAGE};
+use crate::command::{Audience, Command, ExposeHow, Origin, Port, USAGE};
 use crate::sandbox_file::{Repository, SandboxFile};
 
 fn main() -> ExitCode {
@@ -119,20 +119,41 @@ fn run(command: &Command, file: &SandboxFile, corral: &impl Corral) -> Result<St
                 lines.join("\n")
             })
         }
-        Command::Expose(port, how) => {
-            let change = expose_change(*port, *how);
-            let reply = expect(corral.post("/api/sandbox/expose", &change)?, 200)?;
-            Ok(exposed(&reply, *port, *how))
-        }
+        Command::Expose(port, how) => expose(corral, *port, how),
         Command::Unexpose(port) => {
-            let path = format!("/api/sandbox/expose/{}", port.to_string().replace('/', "-"));
-            expect(corral.delete(&path)?, 200)?;
+            expect(corral.delete(&exposed_path(*port))?, 200)?;
             Ok(format!("Unexposed {port}"))
         }
         Command::Help | Command::FirstStart(_) | Command::AgentsApply | Command::Connector => {
             Ok(USAGE.to_owned())
         }
     }
+}
+
+/// Exposes `port`, or changes who may open it when it is already at a public hostname and `how`
+/// names an audience.
+fn expose(corral: &impl Corral, port: Port, how: &ExposeHow) -> Result<String, String> {
+    if let ExposeHow::Hostname {
+        audience: Some(audience),
+        ..
+    } = how
+    {
+        let sandbox = expect(corral.get("/api/sandbox")?, 200)?;
+        if exposure_of(&sandbox, port)["kind"] == "hostname" {
+            let path = format!("{}/audience", exposed_path(port));
+            expect(corral.put(&path, &json!(audience))?, 200)?;
+            return Ok(format!("{port} is now open to {}", audience.who()));
+        }
+    }
+    let reply = expect(
+        corral.post("/api/sandbox/expose", &expose_change(port, how))?,
+        200,
+    )?;
+    Ok(exposed(&reply, port, how))
+}
+
+fn exposed_path(port: Port) -> String {
+    format!("/api/sandbox/expose/{}", port.to_string().replace('/', "-"))
 }
 
 /// The status, then what the last start has to tell, such as a home file it could not write.
@@ -215,10 +236,17 @@ fn reached(sandbox: &Value) -> Vec<String> {
             let port = written(&exposure["port"]);
             let at = match exposure["hostname"].as_str() {
                 Some(hostname) => {
-                    let audience = if exposure["audience"] == "anyone" {
-                        "Anyone"
-                    } else {
-                        "Only me"
+                    let audience = match exposure["audience"].as_str() {
+                        Some("anyone") => "Anyone".to_owned(),
+                        Some("people") => {
+                            let share = &exposure["share"];
+                            let count = ["emails", "groups", "members"]
+                                .iter()
+                                .map(|kind| items(&share[kind]).count())
+                                .sum::<usize>();
+                            format!("People ({count})")
+                        }
+                        _ => "Only me".to_owned(),
                     };
                     format!("https://{hostname}, port {port}, {audience}")
                 }
@@ -232,33 +260,40 @@ fn reached(sandbox: &Value) -> Vec<String> {
 }
 
 /// Where the port just exposed is reached, as Corral answered the exposing.
-fn exposed(sandbox: &Value, port: Port, how: ExposeHow) -> String {
-    let exposures = &sandbox["exposures"];
-    let exposure = items(&exposures["ports"])
-        .find(|exposure| exposure["port"] == json!(port))
-        .unwrap_or(&Value::Null);
+fn exposed(sandbox: &Value, port: Port, how: &ExposeHow) -> String {
+    let exposure = exposure_of(sandbox, port);
     let at = match (how, exposure["hostname"].as_str()) {
-        (ExposeHow::Private, _) => privately(&exposures["privateAddress"], &port.to_string()),
+        (ExposeHow::Private, _) => {
+            privately(&sandbox["exposures"]["privateAddress"], &port.to_string())
+        }
         (ExposeHow::Hostname { .. }, Some(hostname)) => format!("https://{hostname}"),
         (ExposeHow::Hostname { .. }, None) => format!("{port} at a public hostname"),
     };
     until_set_up(at, exposure)
 }
 
+/// What the sandbox Corral answered says of `port`, or `null` when it does not expose it.
+fn exposure_of(sandbox: &Value, port: Port) -> &Value {
+    items(&sandbox["exposures"]["ports"])
+        .find(|exposure| exposure["port"] == json!(port))
+        .unwrap_or(&Value::Null)
+}
+
 /// The body of `POST /api/sandbox/expose`.
-fn expose_change(port: Port, how: ExposeHow) -> Value {
+fn expose_change(port: Port, how: &ExposeHow) -> Value {
     match how {
         ExposeHow::Private => json!({ "port": port, "kind": "private" }),
-        ExposeHow::Hostname { origin, anyone } => json!({
-            "port": port,
-            "kind": "hostname",
-            "origin": match origin {
+        ExposeHow::Hostname { origin, audience } => {
+            let mut change = json!(audience.as_ref().unwrap_or(&Audience::OnlyMe));
+            change["port"] = json!(port);
+            change["kind"] = json!("hostname");
+            change["origin"] = json!(match origin {
                 Origin::Http => "http",
                 Origin::Https { .. } => "https",
-            },
-            "insecure": matches!(origin, Origin::Https { insecure: true }),
-            "audience": if anyone { "anyone" } else { "only-me" },
-        }),
+            });
+            change["insecure"] = json!(matches!(origin, Origin::Https { insecure: true }));
+            change
+        }
     }
 }
 
@@ -299,31 +334,33 @@ mod tests {
 
     use super::{run, with_notices};
     use crate::client::{Corral, Reply};
-    use crate::command::{Command, ExposeHow, Origin, Port, Protocol};
+    use crate::command::{Audience, Command, ExposeHow, Origin, Port, Protocol, Share};
     use crate::sandbox_file::{Repository, SandboxFile};
 
-    /// Answers every call with one reply and records the calls.
+    /// Answers each call with the next of its replies, and every call after the last with the
+    /// last, and records the calls.
     struct Fake {
-        status: u16,
-        body: Value,
+        replies: Vec<(u16, Value)>,
         calls: RefCell<Vec<String>>,
     }
 
     impl Fake {
         fn answering(status: u16, body: Value) -> Self {
+            Self::in_turn(vec![(status, body)])
+        }
+
+        fn in_turn(replies: Vec<(u16, Value)>) -> Self {
             Self {
-                status,
-                body,
+                replies,
                 calls: RefCell::default(),
             }
         }
 
         fn reply(&self, call: String) -> Reply {
-            self.calls.borrow_mut().push(call);
-            Reply {
-                status: self.status,
-                body: self.body.clone(),
-            }
+            let mut calls = self.calls.borrow_mut();
+            let (status, body) = self.replies[calls.len().min(self.replies.len() - 1)].clone();
+            calls.push(call);
+            Reply { status, body }
         }
     }
 
@@ -334,6 +371,10 @@ mod tests {
 
         fn post(&self, path: &str, body: &Value) -> Result<Reply, String> {
             Ok(self.reply(format!("POST {path} {body}")))
+        }
+
+        fn put(&self, path: &str, body: &Value) -> Result<Reply, String> {
+            Ok(self.reply(format!("PUT {path} {body}")))
         }
 
         fn delete(&self, path: &str) -> Result<Reply, String> {
@@ -574,16 +615,19 @@ mod tests {
         }
     }
 
+    fn http_to(audience: Option<Audience>) -> ExposeHow {
+        ExposeHow::Hostname {
+            origin: Origin::Http,
+            audience,
+        }
+    }
+
     #[test]
     fn expose_prints_the_hostname() {
-        let only_me = ExposeHow::Hostname {
-            origin: Origin::Http,
-            anyone: false,
-        };
         let web = at_hostname(8080, "adam.corral.example", "only-me", false);
         let answer = exposing(running(), json!([web.clone()]), Value::Null);
         let (outcome, calls) = ran(
-            &Command::Expose(tcp(8080), only_me),
+            &Command::Expose(tcp(8080), http_to(None)),
             &Fake::answering(200, answer),
         );
         assert_eq!(outcome.unwrap(), "https://adam.corral.example");
@@ -596,13 +640,14 @@ mod tests {
 
         let anyone = ExposeHow::Hostname {
             origin: Origin::Https { insecure: true },
-            anyone: true,
+            audience: Some(Audience::Anyone),
         };
         let https = at_hostname(8443, "k3x9-adam.corral.example", "anyone", true);
+        let before = exposing(running(), json!([web.clone()]), Value::Null);
         let answer = exposing(running(), json!([web, https]), Value::Null);
         let (outcome, calls) = ran(
             &Command::Expose(tcp(8443), anyone),
-            &Fake::answering(200, answer),
+            &Fake::in_turn(vec![(200, before), (200, answer)]),
         );
         assert_eq!(
             outcome.unwrap(),
@@ -611,13 +656,14 @@ mod tests {
         assert_eq!(
             calls,
             [
+                "GET /api/sandbox",
                 r#"POST /api/sandbox/expose {"audience":"anyone","insecure":true,"kind":"hostname","origin":"https","port":{"number":8443,"protocol":"tcp"}}"#
             ]
         );
 
         let unlisted = exposing(running(), json!([]), Value::Null);
         let (outcome, _) = ran(
-            &Command::Expose(tcp(8080), only_me),
+            &Command::Expose(tcp(8080), http_to(None)),
             &Fake::answering(200, unlisted),
         );
         assert_eq!(
@@ -629,10 +675,138 @@ mod tests {
             400,
             json!({"error": "invalid: port 8080/tcp is already exposed"}),
         );
-        let (outcome, _) = ran(&Command::Expose(tcp(8080), only_me), &twice);
+        let (outcome, calls) = ran(&Command::Expose(tcp(8080), http_to(None)), &twice);
         assert_eq!(
             outcome,
             Err("invalid: port 8080/tcp is already exposed".to_owned())
+        );
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    fn family() -> Share {
+        Share {
+            emails: vec!["bob@example.com".to_owned()],
+            groups: vec!["family".to_owned()],
+            members: vec!["eve".to_owned()],
+        }
+    }
+
+    const FAMILY: &str = r#"{"emails":["bob@example.com"],"groups":["family"],"members":["eve"]}"#;
+
+    #[test]
+    fn expose_changes_the_audience_of_an_exposed_port() {
+        let exposed = exposing(
+            running(),
+            json!([at_hostname(8080, "adam.corral.example", "only-me", false)]),
+            Value::Null,
+        );
+        for (audience, body, said) in [
+            (
+                Audience::Anyone,
+                r#"{"audience":"anyone"}"#.to_owned(),
+                "8080/tcp is now open to anyone",
+            ),
+            (
+                Audience::People(family()),
+                format!(r#"{{"audience":"people","share":{FAMILY}}}"#),
+                "8080/tcp is now open to the people you named",
+            ),
+            (
+                Audience::OnlyMe,
+                r#"{"audience":"only-me"}"#.to_owned(),
+                "8080/tcp is now open to you",
+            ),
+        ] {
+            let corral = Fake::in_turn(vec![(200, exposed.clone()), (200, exposed.clone())]);
+            let (outcome, calls) = ran(
+                &Command::Expose(tcp(8080), http_to(Some(audience))),
+                &corral,
+            );
+            assert_eq!(outcome.unwrap(), said);
+            assert_eq!(
+                calls,
+                [
+                    "GET /api/sandbox".to_owned(),
+                    format!("PUT /api/sandbox/expose/8080-tcp/audience {body}"),
+                ]
+            );
+        }
+
+        let shared = exposing(
+            running(),
+            json!([at_hostname(8080, "adam.corral.example", "people", false)]),
+            Value::Null,
+        );
+        for before in [
+            exposing(running(), json!([]), Value::Null),
+            exposing(
+                running(),
+                json!([at_private(8080, "tcp", false)]),
+                json!("100.64.0.1"),
+            ),
+        ] {
+            let corral = Fake::in_turn(vec![(200, before), (200, shared.clone())]);
+            let people = http_to(Some(Audience::People(family())));
+            let (outcome, calls) = ran(&Command::Expose(tcp(8080), people), &corral);
+            assert_eq!(outcome.unwrap(), "https://adam.corral.example");
+            assert_eq!(
+                calls,
+                [
+                    "GET /api/sandbox".to_owned(),
+                    format!(
+                        r#"POST /api/sandbox/expose {{"audience":"people","insecure":false,"kind":"hostname","origin":"http","port":{{"number":8080,"protocol":"tcp"}},"share":{FAMILY}}}"#
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn expose_says_why_corral_refuses_an_audience() {
+        let exposed = exposing(
+            running(),
+            json!([at_hostname(8080, "adam.corral.example", "only-me", false)]),
+            Value::Null,
+        );
+        let alice = Audience::People(Share {
+            members: vec!["alice".to_owned()],
+            ..Share::default()
+        });
+        for refusal in [
+            "invalid: no member is called alice",
+            "invalid: alice has no email address on their account",
+        ] {
+            let corral = Fake::in_turn(vec![
+                (200, exposed.clone()),
+                (400, json!({ "error": refusal })),
+            ]);
+            let expose = Command::Expose(tcp(8080), http_to(Some(alice.clone())));
+            assert_eq!(ran(&expose, &corral).0, Err(refusal.to_owned()));
+        }
+
+        let unknown = Fake::answering(401, json!({"error": "not the token of a running sandbox"}));
+        let anyone = Command::Expose(tcp(8080), http_to(Some(Audience::Anyone)));
+        let (outcome, calls) = ran(&anyone, &unknown);
+        assert_eq!(
+            outcome,
+            Err("not the token of a running sandbox".to_owned())
+        );
+        assert_eq!(calls, ["GET /api/sandbox"]);
+    }
+
+    #[test]
+    fn status_shows_people_with_the_count() {
+        let mut web = at_hostname(8080, "adam.corral.example", "people", false);
+        web["share"] = serde_json::from_str(FAMILY).unwrap();
+        let mut docs = at_hostname(8443, "docs-adam.corral.example", "people", false);
+        docs["share"] = json!({"emails": [], "groups": [], "members": ["eve"]});
+        let sandbox = exposing(running(), json!([web, docs]), Value::Null);
+        let (outcome, _) = ran(&Command::Status, &Fake::answering(200, sandbox));
+        assert_eq!(
+            outcome.unwrap(),
+            "Sandbox     main.adam\nState       running\nImage       ubuntu\nSize        small\n\
+             Public      https://adam.corral.example, port 8080/tcp, People (3)\n\
+             \x20           https://docs-adam.corral.example, port 8443/tcp, People (1)"
         );
     }
 

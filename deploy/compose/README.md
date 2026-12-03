@@ -193,12 +193,17 @@ it. [docs/images.md](../../docs/images.md) has what each start does.
 
 The `corral` command acts on the sandbox it runs in:
 
-- `corral status` shows the sandbox, its state, its reach and the ports it exposes.
+- `corral status` shows the sandbox, its state, its reach and the ports it exposes, each public
+  hostname with who may open it: `Only me`, `Anyone`, or `People (3)` when it is shared with
+  three email addresses, groups or members.
 - `corral reach` shows the sandbox's address on the home network and its ports, then each port it
   exposes, or `No reach` when it has neither. An interactive login prints the same lines when
   there are any.
 - `corral expose <port>` exposes a port at a public hostname that only you may open, and prints
-  the hostname. `--anyone` lets anyone open it, `--https` says the port serves HTTPS, with
+  the hostname. `--anyone` lets anyone open it, and `--share <who>[,<who>...]` lets you and the
+  people it names open it, each an email address, `group:<name>` for a group or `@<handle>` for
+  a member. On a port already at a public hostname, `--only-me`, `--anyone` and `--share` change
+  who may open it, and it keeps its hostname. `--https` says the port serves HTTPS, with
   `--insecure` when its certificate is self-signed, and `--private` exposes the port at the
   sandbox's private address instead. A port is TCP unless it says `/udp`, such as `53/udp`.
   `corral unexpose <port>` unexposes it. [Public reach](#public-reach) has what each needs.

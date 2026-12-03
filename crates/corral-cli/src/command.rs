@@ -11,12 +11,15 @@ Usage:
   corral status                   Show this sandbox and its state
   corral reach                    Show this sandbox's address on the home network and its ports,
                                   and what it exposes
-  corral expose <port>[/tcp|/udp] [--private] [--https [--insecure]] [--anyone]
+  corral expose <port>[/tcp|/udp] [--private] [--https [--insecure]] [--only-me | --anyone | --share <who>[,<who>...]]
                                   Expose a port at a public hostname that only you may open, or
-                                  anyone with --anyone; --https when the port serves HTTPS, with
-                                  --insecure when its certificate is self-signed. With --private,
-                                  expose it at this sandbox's private address instead, which you
-                                  reach through WARP. A port is tcp unless it says /udp
+                                  anyone with --anyone, or you and the people --share names, each
+                                  an email address, group:<name> or @<handle> for a member. On a
+                                  port already at a public hostname, --only-me, --anyone and
+                                  --share change who may open it. --https when the port serves
+                                  HTTPS, with --insecure when its certificate is self-signed. With
+                                  --private, expose it at this sandbox's private address instead,
+                                  which you reach through WARP. A port is tcp unless it says /udp
   corral unexpose <port>[/tcp|/udp]
                                   Unexpose a port
   corral restart                  Restart this sandbox, which ends this session
@@ -46,12 +49,17 @@ pub enum Command {
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
+    let unknown = || format!("unknown arguments: {}", args.join(" "));
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["status"] => Ok(Command::Status),
         ["reach"] => Ok(Command::Reach),
-        ["expose", port, flags @ ..] if flags.iter().all(|flag| EXPOSE_FLAGS.contains(flag)) => {
-            Ok(Command::Expose(Port::parse(port)?, expose_how(flags)?))
+        ["expose", port, rest @ ..] => {
+            let (flags, shared) = expose_flags(rest).ok_or_else(unknown)?;
+            Ok(Command::Expose(
+                Port::parse(port)?,
+                expose_how(&flags, &shared)?,
+            ))
         }
         ["unexpose", port] => Ok(Command::Unexpose(Port::parse(port)?)),
         ["restart"] => Ok(Command::Restart),
@@ -66,17 +74,50 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             confirm.trim_start_matches("--confirm=").to_owned(),
         ))),
         [] | ["help" | "--help" | "-h"] => Ok(Command::Help),
-        _ => Err(format!("unknown arguments: {}", args.join(" "))),
+        _ => Err(unknown()),
     }
 }
 
-const EXPOSE_FLAGS: [&str; 4] = ["--private", "--https", "--insecure", "--anyone"];
+const EXPOSE_FLAGS: [&str; 5] = [
+    "--private",
+    "--https",
+    "--insecure",
+    "--only-me",
+    "--anyone",
+];
 
-fn expose_how(flags: &[&str]) -> Result<ExposeHow, String> {
+/// The flags of `corral expose`, and the lists each `--share` names, or `None` for a word it
+/// does not take.
+fn expose_flags<'a>(words: &[&'a str]) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    let mut flags = Vec::new();
+    let mut shared = Vec::new();
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        if word == "--share" {
+            shared.push(words.next()?);
+        } else if let Some(listed) = word.strip_prefix("--share=") {
+            shared.push(listed);
+        } else if EXPOSE_FLAGS.contains(&word) {
+            flags.push(word);
+        } else {
+            return None;
+        }
+    }
+    Some((flags, shared))
+}
+
+fn expose_how(flags: &[&str], shared: &[&str]) -> Result<ExposeHow, String> {
     let given = |flag: &str| flags.contains(&flag);
     if given("--private") {
-        return if ["--https", "--insecure", "--anyone"].into_iter().any(given) {
-            Err("a private port takes no --https, --insecure or --anyone".to_owned())
+        return if ["--https", "--insecure", "--only-me", "--anyone"]
+            .into_iter()
+            .any(given)
+            || !shared.is_empty()
+        {
+            Err(
+                "a private port takes no --https, --insecure, --only-me, --anyone or --share"
+                    .to_owned(),
+            )
         } else {
             Ok(ExposeHow::Private)
         };
@@ -91,19 +132,76 @@ fn expose_how(flags: &[&str]) -> Result<ExposeHow, String> {
             );
         }
     };
-    Ok(ExposeHow::Hostname {
-        origin,
-        anyone: given("--anyone"),
-    })
+    let audience = match (given("--only-me"), given("--anyone"), !shared.is_empty()) {
+        (false, false, false) => None,
+        (true, false, false) => Some(Audience::OnlyMe),
+        (false, true, false) => Some(Audience::Anyone),
+        (false, false, true) => Some(Audience::People(Share::parse(shared)?)),
+        _ => return Err("give only one of --only-me, --anyone and --share".to_owned()),
+    };
+    Ok(ExposeHow::Hostname { origin, audience })
 }
 
 /// How `corral expose` exposes a port.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExposeHow {
-    /// At a public hostname, which only the sandbox's owner may open unless `anyone`.
-    Hostname { origin: Origin, anyone: bool },
+    /// At a public hostname, to the audience a flag names, or to "Only me" at a first exposure
+    /// when none does.
+    Hostname {
+        origin: Origin,
+        audience: Option<Audience>,
+    },
     /// At the sandbox's private address, through WARP.
     Private,
+}
+
+/// Who may open a public hostname, in the shape Corral's API takes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "audience", content = "share", rename_all = "kebab-case")]
+pub enum Audience {
+    OnlyMe,
+    People(Share),
+    Anyone,
+}
+
+impl Audience {
+    /// Who may open the hostname, as `corral expose` says it.
+    pub fn who(&self) -> &'static str {
+        match self {
+            Self::OnlyMe => "you",
+            Self::People(_) => "the people you named",
+            Self::Anyone => "anyone",
+        }
+    }
+}
+
+/// Who a "People" hostname is shared with besides its owner, as `--share` names them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Share {
+    pub emails: Vec<String>,
+    pub groups: Vec<String>,
+    pub members: Vec<String>,
+}
+
+impl Share {
+    /// Reads lists such as `bob@example.com,group:family,@eve`, leaving the rules of each address,
+    /// group and handle to Corral.
+    fn parse(lists: &[&str]) -> Result<Self, String> {
+        let mut share = Self::default();
+        for who in lists.iter().flat_map(|list| list.split(',')) {
+            match (who.strip_prefix("group:"), who.strip_prefix('@')) {
+                (Some(group), _) if !group.is_empty() => share.groups.push(group.to_owned()),
+                (None, Some(handle)) if !handle.is_empty() => share.members.push(handle.to_owned()),
+                (None, None) if who.contains('@') => share.emails.push(who.to_owned()),
+                _ => {
+                    return Err(format!(
+                        "--share takes an email address, group:<name> or @<handle>, not {who:?}"
+                    ));
+                }
+            }
+        }
+        Ok(share)
+    }
 }
 
 /// What a port at a public hostname serves.
@@ -163,7 +261,7 @@ impl fmt::Display for Port {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, ExposeHow, Origin, Port, Protocol, USAGE, parse};
+    use super::{Audience, Command, ExposeHow, Origin, Port, Protocol, Share, USAGE, parse};
     use crate::first_start::Part;
 
     fn tcp(number: u16) -> Port {
@@ -180,23 +278,30 @@ mod tests {
         }
     }
 
+    fn http_to(audience: Option<Audience>) -> ExposeHow {
+        ExposeHow::Hostname {
+            origin: Origin::Http,
+            audience,
+        }
+    }
+
     #[test]
     fn expose_and_unexpose_take_a_port_that_is_tcp_unless_it_says_udp() {
-        let only_me = ExposeHow::Hostname {
-            origin: Origin::Http,
-            anyone: false,
-        };
+        let unsaid = http_to(None);
         for (line, command) in [
-            ("expose 8080", Command::Expose(tcp(8080), only_me)),
-            ("expose 8080/tcp", Command::Expose(tcp(8080), only_me)),
-            ("expose 53/udp", Command::Expose(udp(53), only_me)),
+            ("expose 8080", Command::Expose(tcp(8080), unsaid.clone())),
+            (
+                "expose 8080/tcp",
+                Command::Expose(tcp(8080), unsaid.clone()),
+            ),
+            ("expose 53/udp", Command::Expose(udp(53), unsaid)),
             (
                 "expose 8443 --https",
                 Command::Expose(
                     tcp(8443),
                     ExposeHow::Hostname {
                         origin: Origin::Https { insecure: false },
-                        anyone: false,
+                        audience: None,
                     },
                 ),
             ),
@@ -206,19 +311,17 @@ mod tests {
                     tcp(8443),
                     ExposeHow::Hostname {
                         origin: Origin::Https { insecure: true },
-                        anyone: true,
+                        audience: Some(Audience::Anyone),
                     },
                 ),
             ),
             (
                 "expose 3000 --anyone",
-                Command::Expose(
-                    tcp(3000),
-                    ExposeHow::Hostname {
-                        origin: Origin::Http,
-                        anyone: true,
-                    },
-                ),
+                Command::Expose(tcp(3000), http_to(Some(Audience::Anyone))),
+            ),
+            (
+                "expose 3000 --only-me",
+                Command::Expose(tcp(3000), http_to(Some(Audience::OnlyMe))),
             ),
             (
                 "expose 5432 --private",
@@ -234,7 +337,8 @@ mod tests {
             assert_eq!(parsed(line), Ok(command), "{line}");
         }
         for usage in [
-            "corral expose <port>[/tcp|/udp] [--private] [--https [--insecure]] [--anyone]\n",
+            "corral expose <port>[/tcp|/udp] [--private] [--https [--insecure]] \
+             [--only-me | --anyone | --share <who>[,<who>...]]\n",
             "corral unexpose <port>[/tcp|/udp]\n",
         ] {
             assert!(USAGE.contains(usage), "{usage}");
@@ -242,11 +346,84 @@ mod tests {
     }
 
     #[test]
-    fn expose_refuses_what_does_not_go_together() {
-        for flag in ["--https", "--insecure", "--anyone"] {
+    fn share_parses_emails_groups_and_members() {
+        let family = Share {
+            emails: vec!["bob@example.com".to_owned()],
+            groups: vec!["family".to_owned()],
+            members: vec!["eve".to_owned()],
+        };
+        for line in [
+            "expose 8080 --share bob@example.com,group:family,@eve",
+            "expose 8080 --share=@eve,group:family,bob@example.com",
+            "expose 8080 --share group:family --share @eve,bob@example.com",
+        ] {
+            let people = http_to(Some(Audience::People(family.clone())));
             assert_eq!(
-                parsed(&format!("expose 5432 --private {flag}")),
-                Err("a private port takes no --https, --insecure or --anyone".to_owned())
+                parsed(line),
+                Ok(Command::Expose(tcp(8080), people)),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            parsed("expose 8443/tcp --https --share @eve"),
+            Ok(Command::Expose(
+                tcp(8443),
+                ExposeHow::Hostname {
+                    origin: Origin::Https { insecure: false },
+                    audience: Some(Audience::People(Share {
+                        members: vec!["eve".to_owned()],
+                        ..Share::default()
+                    })),
+                },
+            ))
+        );
+    }
+
+    #[test]
+    fn expose_refuses_what_does_not_go_together() {
+        for flags in [
+            "--https",
+            "--insecure",
+            "--only-me",
+            "--anyone",
+            "--share @eve",
+        ] {
+            assert_eq!(
+                parsed(&format!("expose 5432 --private {flags}")),
+                Err(
+                    "a private port takes no --https, --insecure, --only-me, --anyone or --share"
+                        .to_owned()
+                ),
+                "{flags}"
+            );
+        }
+        for flags in [
+            "--only-me --anyone",
+            "--anyone --share @eve",
+            "--share bob@example.com --only-me",
+            "--only-me --anyone --share @eve",
+        ] {
+            assert_eq!(
+                parsed(&format!("expose 8080 {flags}")),
+                Err("give only one of --only-me, --anyone and --share".to_owned()),
+                "{flags}"
+            );
+        }
+        for (listed, unreadable) in [
+            ("family", "family"),
+            ("bob@example.com,family", "family"),
+            ("group:", "group:"),
+            ("@", "@"),
+            ("@eve,", ""),
+            ("--anyone", "--anyone"),
+        ] {
+            assert_eq!(
+                parsed(&format!("expose 8080 --share {listed}")),
+                Err(format!(
+                    "--share takes an email address, group:<name> or @<handle>, not \
+                     \"{unreadable}\""
+                )),
+                "{listed}"
             );
         }
         assert_eq!(
@@ -271,6 +448,7 @@ mod tests {
             "unexpose",
             "expose 8080 --public",
             "expose 8080 8081",
+            "expose 8080 --share",
             "unexpose 8080 --private",
             "unexpose 8080 8081",
         ] {
