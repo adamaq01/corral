@@ -41,7 +41,11 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::AgentsApply => {
-            for notice in agents::apply(&home, Path::new(session_env::PATH)) {
+            for notice in agents::apply(
+                &home,
+                Path::new(session_env::PATH),
+                Path::new(agents::SKILL),
+            ) {
                 notices::record(&home, &notice);
             }
             return ExitCode::SUCCESS;

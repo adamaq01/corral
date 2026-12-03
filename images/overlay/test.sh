@@ -36,6 +36,7 @@ fail() {
 }
 
 base=
+installs_skill="corral-init: installs the corral skill at ~/.claude/skills/corral/SKILL.md and ~/.agents/skills/corral/SKILL.md"
 check() {
   if [[ "$3" != "$2" ]]; then
     fail "$base: $1: expected [$2], got [$3]"
@@ -126,6 +127,7 @@ bash_of() {
 check_prepare() {
   check "the Kubernetes init container logs its start and writes the sandbox user into the account files" \
     "corral-init: writes no home files
+$installs_skill
 corral-init: ready for sessions
 sandbox:x:1000:1000:Corral sandbox:/home/sandbox:/opt/corral/bin/corral-shell" \
     "$(docker run --rm --user 0 --entrypoint /opt/corral/bin/sh \
@@ -146,9 +148,10 @@ check_base() {
 MANIFEST
   start_server "$base"
   check_prepare
-  check "a start logs how many home files it writes, each notice, and that it is ready" \
+  check "a start logs how many home files it writes, each notice, the skill it installs, and that it is ready" \
     "corral-init: writes 2 home files
 corral-init: notice: $(ssh_run 'cat ~/.config/corral/notices')
+$installs_skill
 corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
 
   check "a session runs as the sandbox user, uid 1000" "sandbox 1000" "$(ssh_run 'echo "$(id -un) $(id -u)"')"
@@ -208,7 +211,7 @@ MANIFEST
 second
 plain" "$(ssh_run 'cat ~/kept; cat ~/".config/corral test/secret"; echo; cat ~/notes.txt')"
   check "nothing to report leaves no notices" absent "$(ssh_run 'test -e ~/.config/corral/notices || echo absent')"
-  check "a start with nothing to report logs the home files and that it is ready" \
+  check "a start with nothing to report and the skill in place logs the home files and that it is ready" \
     "corral-init: writes 3 home files
 corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
 
@@ -287,6 +290,7 @@ Cloned file:///srv/repo.git into ~/repo" \
   echo "ok - $base: a failed clone is a notice with git's reason and the sandbox starts"
   check "a failed clone logs the URL and the directory, then git's reason as the notice says it" \
     "corral-init: writes 1 home file
+$installs_skill
 corral-init: clones https://nowhere.invalid/x.git into ~/x
 corral-init: notice: $failed
 corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
@@ -328,6 +332,7 @@ Dotfiles from file:///srv/dotfiles.git checked out into the home" \
     "corral-init: checks out the dotfiles from file:///srv/dotfiles.git into the home
 corral-init: notice: Dotfiles from file:///srv/dotfiles.git checked out into the home
 corral-init: writes 1 home file
+$installs_skill
 corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
   ssh_run 'echo "# changed" >~/.bashrc && rm ~/.config/tool/x'
   docker rm --force "$server" >/dev/null
@@ -380,6 +385,7 @@ args = ["mcp-server-fetch"]'
   start_server "$base"
   check "with neither servers nor addresses, no agent file is created" "" \
     "$(ssh_run 'cd ~ && ls -d .claude.json .codex .pi .omp 2>/dev/null; true')"
+  check_skill
 
   ssh_run 'cat >~/.claude.json' <<<'{"numStartups": 3, "mcpServers": {"local": {"command": "local"}}}'
   ssh_run 'mkdir ~/.codex && cat >~/.codex/config.toml' <<<'model = "gpt-5"'
@@ -444,6 +450,22 @@ openai_base_url = "https://mine.example/openai"'
 
   docker rm --force "$server" >/dev/null
   docker volume rm "$volume" >/dev/null
+}
+
+# Each start installs the overlay's corral skill where Claude Code reads skills, and where Codex,
+# Pi and oh-my-pi do, and records both.
+check_skill() {
+  local skill=/opt/corral/share/skills/corral/SKILL.md
+  check "the overlay's skill starts with its name and a description" "---
+name: corral
+description" "$(ssh_run "sed -n '1,3p' $skill" | sed '3s/:.*//')"
+  check "and its frontmatter ends before its body" "---" "$(ssh_run "sed -n 4p $skill")"
+  check "the skill is where Claude Code reads it, and where Codex, Pi and oh-my-pi do" "same
+same" "$(ssh_run "for file in ~/.claude/skills/corral/SKILL.md ~/.agents/skills/corral/SKILL.md; do
+      cmp -s $skill \$file && echo same || echo different; done")"
+  check "agents-applied.json records both" \
+    '[".agents/skills/corral/SKILL.md",".claude/skills/corral/SKILL.md"]' \
+    "$(ssh_run 'cat ~/.config/corral/agents-applied.json' | jq -c '.skills | keys')"
 }
 
 # Corral's API as the sandbox file names it, faked inside the sandbox: each request is answered

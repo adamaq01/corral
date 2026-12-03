@@ -4,9 +4,11 @@
 //! MCP servers by name and the gateway addresses, and it writes no file it has nothing to change
 //! in, and it names the files it writes in the start's log. It records the servers it applied and
 //! the addresses it wrote to each file, so that a later start removes those the setup no longer has
-//! and no others.
+//! and no others. It also installs the overlay's corral skill where the agents read skills, and
+//! records each file it wrote there.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,6 +16,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TomlError};
 
 use crate::{log, session_env};
@@ -22,6 +25,14 @@ const SERVERS: &str = ".config/corral-agents/mcp.json";
 const APPLIED: &str = ".config/corral/agents-applied.json";
 const CODEX: &str = ".codex/config.toml";
 const PI_MODELS: &str = ".pi/agent/models.json";
+/// Where the overlay keeps the corral skill.
+pub const SKILL: &str = "/opt/corral/share/skills/corral/SKILL.md";
+/// Where the skill goes: Claude Code reads the first, and Codex, Pi and oh-my-pi the second. Pi
+/// warns about two skills of one name, so none goes in Pi's or oh-my-pi's own directory.
+const SKILL_FILES: [&str; 2] = [
+    ".claude/skills/corral/SKILL.md",
+    ".agents/skills/corral/SKILL.md",
+];
 const ANTHROPIC: &str = "ANTHROPIC_BASE_URL";
 const OPENAI: &str = "OPENAI_BASE_URL";
 const MCP_JSON: [(&str, &str); 3] = [
@@ -69,7 +80,8 @@ impl<'a> Servers<'a> {
 type Addresses = BTreeMap<String, String>;
 
 /// What Corral applied at a start, recorded in `~/.config/corral/agents-applied.json`: the names
-/// of its MCP servers, and the addresses each agent file holds, by its path in the home.
+/// of its MCP servers, the addresses each agent file holds, and the SHA-256 of each file of the
+/// skill it wrote, each file by its path in the home.
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 struct Applied {
     #[serde(
@@ -80,6 +92,8 @@ struct Applied {
     servers: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     addresses: BTreeMap<String, Addresses>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skills: BTreeMap<String, String>,
 }
 
 impl Applied {
@@ -137,8 +151,9 @@ impl<'a> Address<'a> {
 }
 
 /// Applies Corral's MCP servers and gateway addresses to the agents' files in `home`, with the
-/// variables of the session env file at `session_env`, and says how it went.
-pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
+/// variables of the session env file at `session_env`, installs the skill at `skill` for them,
+/// and says how it went.
+pub fn apply(home: &Path, session_env: &Path, skill: &Path) -> Vec<String> {
     let mut notices = Vec::new();
     let applied = applied_before(home);
     let servers = read(&home.join(SERVERS))
@@ -222,18 +237,120 @@ pub fn apply(home: &Path, session_env: &Path) -> Vec<String> {
         .into_iter()
         .flatten()
         .collect(),
+        skills: install_skill(home, skill, &applied.skills, &mut notices),
     };
     if !with_servers.failures.is_empty() {
         now.servers.extend(applied.servers.iter().cloned());
     }
     if let Err(why) = record_applied(home, &applied, &now) {
         notices.push(format!(
-            "Could not record the MCP servers and addresses applied in ~/{APPLIED}: {why}"
+            "Could not record the MCP servers, addresses and skill applied in ~/{APPLIED}: {why}"
         ));
     }
     notices.extend(with_servers.notices());
     notices.extend(with_address.notices());
     notices
+}
+
+/// Installs the skill at `source` at each of `SKILL_FILES` in `home`, over a file an earlier start
+/// wrote there, as `before` records, but never over one changed in the sandbox. At a path `before`
+/// records that is no longer among them, it removes the file Corral wrote, and its directory once
+/// empty. Names the files it writes in the start's log, adds what it could not do to `notices`,
+/// and answers what each path holds of Corral's now.
+fn install_skill(
+    home: &Path,
+    source: &Path,
+    before: &BTreeMap<String, String>,
+    notices: &mut Vec<String>,
+) -> BTreeMap<String, String> {
+    let text = match std::fs::read_to_string(source) {
+        Ok(text) => text,
+        Err(error) => {
+            notices.push(format!(
+                "Could not read the corral skill at {}: {error}",
+                source.display()
+            ));
+            return before.clone();
+        }
+    };
+    let mut now = BTreeMap::new();
+    let mut written = Vec::new();
+    let keep = |file: &str, now: &mut BTreeMap<String, String>| {
+        if let Some((file, sum)) = before.get_key_value(file) {
+            now.insert(file.clone(), sum.clone());
+        }
+    };
+    for file in SKILL_FILES {
+        let path = home.join(file);
+        let installed = match read(&path) {
+            Ok(Some(held)) if held == text => Ok(false),
+            Ok(Some(held)) if before.get(file) != Some(&sha256(&held)) => {
+                notices.push(format!(
+                    "~/{file} was changed in the sandbox, so Corral left it."
+                ));
+                keep(file, &mut now);
+                continue;
+            }
+            Ok(_) => write(&path, &text).map(|()| true),
+            Err(why) => Err(why),
+        };
+        match installed {
+            Ok(wrote) => {
+                now.insert(file.to_owned(), sha256(&text));
+                written.extend(wrote.then(|| format!("~/{file}")));
+            }
+            Err(why) => {
+                notices.push(format!(
+                    "Could not install the corral skill at ~/{file}: {why}"
+                ));
+                keep(file, &mut now);
+            }
+        }
+    }
+    if let Some(files) = listed(&written) {
+        log::init(&format!("installs the corral skill at {files}"));
+    }
+    for (file, sum) in before {
+        if SKILL_FILES.contains(&file.as_str()) {
+            continue;
+        }
+        let path = home.join(file);
+        let removed = match read(&path) {
+            Ok(Some(held)) if sha256(&held) == *sum => {
+                std::fs::remove_file(&path).map_err(|error| error.to_string())
+            }
+            Ok(Some(_)) => {
+                notices.push(format!(
+                    "~/{file} is no longer Corral's skill, but it was changed in the sandbox, so \
+                     Corral left it."
+                ));
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(why) => Err(why),
+        };
+        match removed {
+            Ok(()) => {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+            Err(why) => {
+                notices.push(format!("Could not remove ~/{file}: {why}"));
+                keep(file, &mut now);
+            }
+        }
+    }
+    now
+}
+
+fn sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 /// What an earlier start applied, nothing when it applied nothing or the record cannot be read.
@@ -537,6 +654,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fmt::Write as _;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -544,13 +662,17 @@ mod tests {
     use corral_core::ports::session_env::sshd_config;
     use secrecy::SecretString;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
 
-    use super::apply;
+    use crate::command::USAGE;
     use crate::session_env;
 
     const MCP: &str = ".config/corral-agents/mcp.json";
     const CODEX: &str = ".codex/config.toml";
     const PI_MODELS: &str = ".pi/agent/models.json";
+    const APPLIED: &str = ".config/corral/agents-applied.json";
+    const CLAUDE_SKILL: &str = ".claude/skills/corral/SKILL.md";
+    const AGENTS_SKILL: &str = ".agents/skills/corral/SKILL.md";
     const MCP_JSON: [&str; 3] = [".claude.json", ".pi/agent/mcp.json", ".omp/agent/mcp.json"];
     const SERVERS: &str = r#"{
         "fetch": {"command": "uvx", "args": ["mcp-server-fetch"], "env": {"FETCH_TOKEN": "t0ken"}},
@@ -590,6 +712,53 @@ mod tests {
 
     fn servers() -> Value {
         serde_json::from_str(SERVERS).unwrap()
+    }
+
+    /// Applies with the skill the overlay carries.
+    fn apply(home: &Path, env: &Path) -> Vec<String> {
+        super::apply(home, env, &skill())
+    }
+
+    /// The skill the overlay carries.
+    fn skill() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/overlay/skills/corral/SKILL.md")
+    }
+
+    /// A skill holding `text`, where an overlay beside `home` keeps it.
+    fn skill_of(home: &Path, text: &str) -> PathBuf {
+        let path = home.parent().unwrap().join("overlay/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn sha256(text: &str) -> String {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
+    /// Every file under `dir`, by its path from there.
+    fn files_under(dir: &Path) -> Vec<String> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                files.extend(
+                    files_under(&path)
+                        .into_iter()
+                        .map(|file| format!("{name}/{file}")),
+                );
+            } else {
+                files.push(name);
+            }
+        }
+        files.sort();
+        files
     }
 
     #[test]
@@ -866,7 +1035,7 @@ mod tests {
 
         let (home, env) = sandbox("untouched-empty");
         assert_eq!(apply(&home, &env), Vec::<String>::new());
-        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        assert_eq!(files_under(&home), [AGENTS_SKILL, CLAUDE_SKILL, APPLIED]);
         clean(&home);
     }
 
@@ -1033,6 +1202,176 @@ mod tests {
             );
         }
         clean(&home);
+    }
+
+    #[test]
+    fn installs_the_skill_where_each_agent_reads_skills_and_records_it() {
+        let (home, env) = sandbox("skill");
+        let text = std::fs::read_to_string(skill()).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(apply(&home, &env), Vec::<String>::new());
+            for file in [CLAUDE_SKILL, AGENTS_SKILL] {
+                assert_eq!(text_at(&home, file), text, "{file}");
+            }
+            assert_eq!(
+                json_at(&home, APPLIED),
+                json!({"skills": {
+                    ".agents/skills/corral/SKILL.md": sha256(&text),
+                    ".claude/skills/corral/SKILL.md": sha256(&text),
+                }})
+            );
+        }
+        clean(&home);
+    }
+
+    #[test]
+    fn a_later_start_replaces_the_skill_corral_wrote() {
+        let (home, env) = sandbox("skill-update");
+        super::apply(&home, &env, &skill_of(&home, "first\n"));
+
+        assert_eq!(
+            super::apply(&home, &env, &skill_of(&home, "second\n")),
+            Vec::<String>::new()
+        );
+        for file in [CLAUDE_SKILL, AGENTS_SKILL] {
+            assert_eq!(text_at(&home, file), "second\n", "{file}");
+            assert_eq!(
+                json_at(&home, APPLIED)["skills"][file],
+                json!(sha256("second\n"))
+            );
+        }
+        clean(&home);
+    }
+
+    #[test]
+    fn a_skill_file_changed_in_the_sandbox_is_left_alone_with_a_notice() {
+        let (home, env) = sandbox("skill-changed");
+        super::apply(&home, &env, &skill_of(&home, "first\n"));
+        put(&home, CLAUDE_SKILL, "mine\n");
+
+        for _ in 0..2 {
+            assert_eq!(
+                super::apply(&home, &env, &skill_of(&home, "second\n")),
+                ["~/.claude/skills/corral/SKILL.md was changed in the sandbox, so Corral left it."]
+            );
+            assert_eq!(text_at(&home, CLAUDE_SKILL), "mine\n");
+            assert_eq!(text_at(&home, AGENTS_SKILL), "second\n");
+        }
+        std::fs::remove_file(home.join(CLAUDE_SKILL)).unwrap();
+        assert_eq!(
+            super::apply(&home, &env, &skill_of(&home, "second\n")),
+            Vec::<String>::new()
+        );
+        assert_eq!(text_at(&home, CLAUDE_SKILL), "second\n");
+        clean(&home);
+
+        let (home, env) = sandbox("skill-theirs");
+        put(&home, AGENTS_SKILL, "mine\n");
+        assert_eq!(
+            super::apply(&home, &env, &skill_of(&home, "first\n")),
+            ["~/.agents/skills/corral/SKILL.md was changed in the sandbox, so Corral left it."]
+        );
+        assert_eq!(text_at(&home, AGENTS_SKILL), "mine\n");
+        assert_eq!(text_at(&home, CLAUDE_SKILL), "first\n");
+        assert_eq!(
+            json_at(&home, APPLIED)["skills"],
+            json!({".claude/skills/corral/SKILL.md": sha256("first\n")})
+        );
+        clean(&home);
+    }
+
+    #[test]
+    fn a_skill_at_a_path_corral_no_longer_installs_to_is_removed_unless_changed() {
+        let (home, env) = sandbox("skill-moved");
+        put(&home, ".pi/agent/skills/corral/SKILL.md", "first\n");
+        put(&home, ".pi/agent/skills/mine/SKILL.md", "mine\n");
+        put(&home, ".omp/agent/skills/corral/SKILL.md", "mine\n");
+        let earlier = json!({"skills": {
+            ".pi/agent/skills/corral/SKILL.md": sha256("first\n"),
+            ".omp/agent/skills/corral/SKILL.md": sha256("first\n"),
+        }});
+        put(&home, APPLIED, &earlier.to_string());
+
+        assert_eq!(
+            super::apply(&home, &env, &skill_of(&home, "second\n")),
+            [
+                "~/.omp/agent/skills/corral/SKILL.md is no longer Corral's skill, but it was \
+                 changed in the sandbox, so Corral left it."
+            ]
+        );
+        assert!(!home.join(".pi/agent/skills/corral").exists());
+        assert_eq!(text_at(&home, ".pi/agent/skills/mine/SKILL.md"), "mine\n");
+        assert_eq!(
+            text_at(&home, ".omp/agent/skills/corral/SKILL.md"),
+            "mine\n"
+        );
+        let installed = json!({
+            ".agents/skills/corral/SKILL.md": sha256("second\n"),
+            ".claude/skills/corral/SKILL.md": sha256("second\n"),
+        });
+        assert_eq!(json_at(&home, APPLIED)["skills"], installed);
+
+        assert_eq!(
+            super::apply(&home, &env, &skill_of(&home, "second\n")),
+            Vec::<String>::new()
+        );
+        clean(&home);
+    }
+
+    #[test]
+    fn without_the_overlay_skill_the_installed_one_stays_with_a_notice() {
+        let (home, env) = sandbox("skill-missing");
+        super::apply(&home, &env, &skill_of(&home, "first\n"));
+        let recorded = text_at(&home, APPLIED);
+
+        let missing = home.parent().unwrap().join("missing/SKILL.md");
+        let notices = super::apply(&home, &env, &missing);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with(&format!(
+                "Could not read the corral skill at {}: ",
+                missing.display()
+            )),
+            "{}",
+            notices[0]
+        );
+        for file in [CLAUDE_SKILL, AGENTS_SKILL] {
+            assert_eq!(text_at(&home, file), "first\n", "{file}");
+        }
+        assert_eq!(text_at(&home, APPLIED), recorded);
+        clean(&home);
+    }
+
+    #[test]
+    fn the_skill_names_itself_with_a_description_every_agent_loads() {
+        let skill = std::fs::read_to_string(skill()).unwrap();
+        let frontmatter = skill
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .map(|(frontmatter, _)| frontmatter)
+            .expect("the skill starts with its frontmatter");
+        let fields: Vec<(&str, &str)> = frontmatter
+            .lines()
+            .map(|line| line.split_once(": ").expect("one field a line"))
+            .collect();
+        assert_eq!(fields[0], ("name", "corral"));
+        assert_eq!(fields[1].0, "description");
+        assert_eq!(fields.len(), 2);
+        let description = fields[1].1;
+        assert!(description.len() <= 1024, "{}", description.len());
+        assert!(!description.contains(": "), "{description}");
+    }
+
+    #[test]
+    fn the_skill_shows_the_usage_of_corral_as_corral_help_prints_it() {
+        let skill = std::fs::read_to_string(skill()).unwrap();
+        let block = skill
+            .split_once("```\nUsage:")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .map(|(block, _)| format!("Usage:{block}"));
+        let usage = &USAGE[USAGE.find("Usage:").unwrap()..];
+        assert_eq!(block.as_deref(), Some(usage));
     }
 
     #[test]
