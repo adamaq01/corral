@@ -691,13 +691,22 @@ impl Line {
                 return false;
             }
         }
-        for frame in std::mem::take(&mut self.kept).into_iter().chain(held) {
-            let sent = match Sent::read(&frame) {
-                Ok(Sent::Call { id, method, .. }) => {
-                    self.pending.insert(id.to_string(), (id, method));
-                    core.call(frame.encode()).await
-                }
-                _ => core.send(frame.encode()).await,
+        let forwarded: Vec<(Frame, bool)> = std::mem::take(&mut self.kept)
+            .into_iter()
+            .chain(held)
+            .map(|frame| {
+                let Ok(Sent::Call { id, method, .. }) = Sent::read(&frame) else {
+                    return (frame, false);
+                };
+                self.pending.insert(id.to_string(), (id, method));
+                (frame, true)
+            })
+            .collect();
+        for (frame, call) in forwarded {
+            let sent = if call {
+                core.call(frame.encode()).await
+            } else {
+                core.send(frame.encode()).await
             };
             if !sent {
                 let stuck = core.stuck;

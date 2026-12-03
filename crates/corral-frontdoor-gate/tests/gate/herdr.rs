@@ -1,17 +1,24 @@
 //! Herdr's line to a machine, spoken as its client speaks it, through the gate to a sandbox that
 //! sleeps.
 
+use std::io;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use corral_core::domain::SandboxStatus;
-use corral_core::ports::SandboxEngine;
+use async_trait::async_trait;
+use corral_core::Result;
+use corral_core::domain::{SandboxId, SandboxStatus};
+use corral_core::ports::{SandboxEngine, SandboxStream, SandboxStreams};
 use corral_frontdoor_gate::Limits;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-use crate::fixture::{Fixture, docker_available};
+use crate::fixture::{Fixture, docker_available, docker_streams};
 
 /// A frame that ends a stream channel.
 const CLOSE: u8 = 2;
@@ -149,6 +156,56 @@ fn container(f: &Fixture, action: &str) {
         .output()
         .unwrap();
     assert!(done.status.success(), "docker {action}: {done:?}");
+}
+
+/// Docker's streams into the sandbox, each taking no more writes past its first MB, as a stream
+/// into a sandbox replaced under it can stop taking them.
+struct Stalling(Arc<dyn SandboxStreams>);
+
+#[async_trait]
+impl SandboxStreams for Stalling {
+    async fn open(&self, id: &SandboxId, argv: &[&str]) -> Result<SandboxStream> {
+        let inner = self.0.open(id, argv).await?.compat();
+        Ok(Box::new(StallingStream { inner, written: 0 }.compat()))
+    }
+}
+
+struct StallingStream<S> {
+    inner: S,
+    written: usize,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StallingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StallingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.written > 1 << 20 {
+            return Poll::Pending;
+        }
+        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+        self.written += written;
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn status(f: &Fixture) -> SandboxStatus {
@@ -318,6 +375,33 @@ async fn a_herdr_core_that_takes_no_more_of_a_write_is_let_go_within_seconds() {
         (&exec["result"]["code"], &exec["result"]["stdout"]),
         (&json!(0), &json!("b2sK")),
         "{exec}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_call_held_through_a_wake_is_answered_when_its_forward_stalls() {
+    if !docker_available() {
+        return;
+    }
+    let f = Fixture::with_streams(Arc::new(Stalling(docker_streams()))).await;
+    let met = Line::open(&f).hello().await;
+    assert_eq!(kept_core(&f).await, met["result"]["core"]["id"]);
+    f.world.sandboxes.stop(&f.adam, &f.main.name).await.unwrap();
+
+    let mut line = Line::open(&f);
+    line.hello().await;
+    let large = json!({ "argv": ["true"], "padding": "x".repeat(8 << 20) });
+    line.send(2, "terminal.run", large).await;
+    line.send(3, "terminal.run", json!({ "argv": ["true"] }))
+        .await;
+    for id in [2, 3] {
+        let lost = line.answer(id).await;
+        assert_eq!(lost["error"]["data"]["kind"], "unavailable", "{lost}");
+    }
+    let status = line.call(4, "server.status", json!({})).await;
+    assert_eq!(
+        status["result"]["pid"], 0,
+        "the gate answers as the empty core: {status}"
     );
 }
 
