@@ -227,6 +227,7 @@ fn front_door(
             gate.clone(),
             secret,
             session_key,
+            config.http.base_url.as_str().to_owned(),
         ),
     }
 }

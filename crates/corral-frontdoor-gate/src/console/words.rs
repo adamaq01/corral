@@ -1,8 +1,10 @@
 //! How the console words what it shows, the same on a full screen and on lines.
 
 use corral_api::dto::{CatalogDto, Choice, ExposedPort, ReachDto, SandboxDto};
-use corral_core::domain::{SandboxName, SandboxStatus};
+use corral_api::setup_dto::{EntryDto, EntryKind};
+use corral_core::domain::{SandboxName, SandboxStatus, Shared};
 
+use super::setup::{Group, Held, Preset, SetupScreen, held};
 use super::{Action, Console, Mode, SHOWN};
 use crate::lobby::progress;
 
@@ -14,7 +16,7 @@ pub(crate) const LOADING: &str = "Loading your sandboxes...";
 
 pub(crate) const EMPTY: &str = "No sandbox yet. Press n to make one.";
 
-pub(crate) const KEYS: &str = "Up/Down: move  Esc or q: leave";
+pub(crate) const KEYS: &str = "Up/Down: move  Tab: setup  Esc or q: leave";
 
 const ACTIONS: &str = "Enter: shell  w: wake  s: sleep  r: restart  *: default  x: delete  n: new";
 
@@ -25,7 +27,7 @@ pub(crate) const DELETE_KEYS: &str = "Enter: delete it  Esc: keep it";
 pub(crate) const HELP: [&str; 4] = [
     "Type a sandbox's number to open a shell in it, or a letter and its number:",
     "  w 2  wake it    s 2  put it to sleep    r 2  restart it",
-    "  * 2  make it the default    x 2  delete it",
+    "  * 2  make it the default    x 2  delete it    setup 2  its setup",
     "Type n to make a sandbox, Enter to list your sandboxes again, or q to leave.",
 ];
 
@@ -37,6 +39,165 @@ pub(crate) const STILL_WORKING: &str = "Still working...";
 
 pub(crate) const DELETES: &str =
     "This deletes the sandbox and everything in its home directory. It cannot be undone.";
+
+pub(crate) const SETUP_TITLE: &str = " Corral: your setup ";
+
+pub(crate) const LOADING_SETUP: &str = "Loading your setup...";
+
+pub(crate) const NO_ENTRY: &str = "No entry yet. Make one in the web UI, at the address below.";
+
+pub(crate) const SETUP_KEYS: &str = "Up/Down: move  Tab: sandboxes  Esc or q: leave";
+
+pub(crate) const SETUP_ACTIONS: &str = "Space: attach or detach  Enter: choose the sandbox";
+
+pub(crate) const PICK_KEYS: &str = "Up/Down: move  Enter: choose  Esc: back";
+
+pub(crate) const CHOOSE: &str = "Choose the sandbox to attach entries to:";
+
+pub(crate) const SETUP_HELP: [&str; 3] = [
+    "Type a letter and an entry's number:",
+    "  a 3  attach it    t 3  detach it",
+    "Type setup and a sandbox's number to show that one, Enter to list your sandboxes again, or q \
+     to leave.",
+];
+
+pub(crate) const REQUIRED: &str = "Required by your admin";
+
+pub(crate) const SHADOWED: &str = "Yours takes its place";
+
+pub(crate) const SHADOWS: &str = "Yours, in place of the shared one";
+
+pub(crate) const OVERRIDDEN: &str = "overridden here";
+
+/// Where the member makes what the console only attaches and detaches.
+pub(crate) fn web(base: &str) -> String {
+    format!(
+        "Make entries, presets and overrides in the web UI: {}/setup",
+        base.trim_end_matches('/')
+    )
+}
+
+/// The sandbox the Setup screen attaches entries to, or how to choose one: by its keys, or on
+/// lines by what is typed.
+pub(crate) fn setup_sandbox(console: &Console, setup: &SetupScreen, typed: bool) -> String {
+    match (&setup.sandbox, console.sandboxes.is_empty(), typed) {
+        (Some(name), _, _) => format!("Sandbox: {name}"),
+        (None, true, false) => "No sandbox yet. Press Tab, then n to make one.".to_owned(),
+        (None, true, true) => "No sandbox yet. Press Enter, then type n to make one.".to_owned(),
+        (None, false, false) => "Press Enter to choose the sandbox.".to_owned(),
+        (None, false, true) => {
+            "Type setup and a sandbox's number to choose the sandbox.".to_owned()
+        }
+    }
+}
+
+/// The keys that act on the Setup screen.
+pub(crate) fn setup_actions(console: &Console, setup: &SetupScreen) -> &'static str {
+    if setup.picking.is_some() || console.sandboxes.is_empty() {
+        ""
+    } else {
+        SETUP_ACTIONS
+    }
+}
+
+pub(crate) fn heading(group: Group) -> String {
+    match group {
+        Group::Shared => "Shared".to_owned(),
+        Group::Preset(preset) => format!("{} (preset)", preset_name(preset)),
+        Group::Yours => "Yours".to_owned(),
+    }
+}
+
+fn preset_name(preset: Preset) -> &'static str {
+    match preset {
+        Preset::Llm => "LLM providers",
+        Preset::Git => "Git identity",
+        Preset::Mcp => "MCP servers",
+        Preset::Dotfiles => "Dotfiles",
+    }
+}
+
+/// A variable's name, or a file's path in the home.
+pub(crate) fn entry(entry: &EntryDto) -> String {
+    let fields = &entry.entry;
+    match fields.kind {
+        EntryKind::Variable => fields.target.clone(),
+        EntryKind::File => format!("~/{}", fields.target),
+    }
+}
+
+/// What an entry is, in place of its value: a secret says so, a variable that it is set.
+fn what(entry: &EntryDto) -> String {
+    let fields = &entry.entry;
+    let mut words = vec![match fields.kind {
+        EntryKind::Variable => "variable",
+        EntryKind::File => "file",
+    }];
+    if fields.template {
+        words.push("template");
+    }
+    if fields.executable {
+        words.push("executable");
+    }
+    if fields.secret {
+        words.push("secret");
+    } else if fields.kind == EntryKind::Variable {
+        words.push("set");
+    }
+    words.join(", ")
+}
+
+/// An entry's row on the sandbox shown: its mark, its name or path, what it is, and what else
+/// there is to know of it.
+pub(crate) fn entry_cells(entry: &EntryDto, sandbox: Option<&SandboxName>) -> [String; 4] {
+    let held = sandbox.map(|sandbox| held(entry, sandbox));
+    let mark = match held {
+        None => "",
+        Some(Held::Required) => "=",
+        Some(Held::Attached { .. }) => "[x]",
+        Some(Held::Detached) => "[ ]",
+    };
+    let mut notes = Vec::new();
+    if entry.shared == Some(Shared::Required) {
+        notes.push(REQUIRED);
+    }
+    if entry.shadowed {
+        notes.push(SHADOWED);
+    }
+    if entry.shadows {
+        notes.push(SHADOWS);
+    }
+    if held == Some(Held::Attached { overridden: true }) {
+        notes.push(OVERRIDDEN);
+    }
+    [
+        mark.to_owned(),
+        self::entry(entry),
+        what(entry),
+        notes.join("; "),
+    ]
+}
+
+/// The widths of the names and of what they are, the widest of each.
+pub(crate) fn entry_widths(rows: &[[String; 4]]) -> [usize; 2] {
+    let widest = |column: usize| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    [widest(1), widest(2)]
+}
+
+/// An entry's row, its notes left out: its mark first, when a sandbox is shown.
+pub(crate) fn entry_row([mark, name, what, _]: &[String; 4], [names, whats]: [usize; 2]) -> String {
+    let row = format!("{name:<names$}  {what:<whats$}");
+    if mark.is_empty() {
+        row
+    } else {
+        format!("{mark:<3} {row}")
+    }
+}
 
 /// The keys that act, where the console is.
 pub(crate) fn actions(console: &Console) -> &'static str {
@@ -57,6 +218,8 @@ pub(crate) fn doing(action: &Action) -> String {
         Action::MakeDefault(_) => format!("Making {name} the default"),
         Action::Delete(_) => format!("Deleting {name}"),
         Action::Create(_) => format!("Creating {name}"),
+        Action::Attach(on) => format!("Attaching {} to {name}", on.entry),
+        Action::Detach(on) => format!("Detaching {} from {name}", on.entry),
     }
 }
 
@@ -70,6 +233,8 @@ pub(crate) fn done(action: &Action) -> String {
         Action::MakeDefault(_) => format!("{name} is now the default."),
         Action::Delete(_) => format!("{name} is being deleted."),
         Action::Create(_) => format!("{name} is made."),
+        Action::Attach(on) => format!("{} is attached to {name}.", on.entry),
+        Action::Detach(on) => format!("{} is detached from {name}.", on.entry),
     }
 }
 
@@ -151,12 +316,17 @@ pub(crate) fn failed(why: &str) -> String {
     format!("Failed: {why}")
 }
 
-/// What went wrong with the last load, said differently once a list is shown.
+/// What went wrong with the last load, said differently once the screen's list is shown.
 pub(crate) fn problem(console: &Console) -> Option<String> {
     let reason = console.problem.as_ref()?;
-    Some(match console.refreshed {
-        Some(_) => format!("Could not refresh: {reason}. This is the last state Corral reported."),
-        None => format!("Loading your sandboxes failed: {reason}"),
+    let (shown, what) = match &console.mode {
+        Mode::Setup(setup) => (setup.entries.is_some(), "setup"),
+        _ => (console.refreshed.is_some(), "sandboxes"),
+    };
+    Some(if shown {
+        format!("Could not refresh: {reason}. This is the last state Corral reported.")
+    } else {
+        format!("Loading your {what} failed: {reason}")
     })
 }
 

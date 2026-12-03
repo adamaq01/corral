@@ -292,12 +292,14 @@ pub struct ConsoleSession {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum ConsoleSessionMinted {
-    /// The value of the API's session cookie for the member, and how long it lasts.
+    /// The value of the API's session cookie for the member, how long it lasts, and the web UI's
+    /// base URL, where the member does what the console does not.
     #[serde(rename_all = "camelCase")]
     Minted {
         #[serde(serialize_with = "exposed")]
         cookie: SecretString,
         expires_in_secs: u64,
+        web: String,
     },
     Refused {
         reason: String,

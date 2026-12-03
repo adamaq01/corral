@@ -196,4 +196,5 @@ pub mod keys {
     pub const DOWN: &[u8] = b"\x1b[B";
     pub const LEFT: &[u8] = b"\x1b[D";
     pub const SPACE: &[u8] = b" ";
+    pub const TAB: &[u8] = b"\t";
 }

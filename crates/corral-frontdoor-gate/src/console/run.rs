@@ -9,7 +9,7 @@ use serde::de::IgnoredAny;
 use serde_json::json;
 use tracing::warn;
 
-use super::{Action, Console, Effect, Event, Loaded, words};
+use super::{Action, Attachment, Console, Effect, Event, Loaded, words};
 use crate::bridge::Bridge;
 use crate::link::{Link, unreachable};
 use crate::lobby::installer;
@@ -52,7 +52,12 @@ impl Run<Console> for ConsoleRun {
     fn start(&self, effect: Effect) -> Running<Event> {
         let (client, link) = (self.client.clone(), self.link.clone());
         match effect {
-            Effect::Load => Box::pin(async move { answered(load(&client).await, Event::Loaded) }),
+            Effect::Load => {
+                Box::pin(async move { answered(load(&client, false).await, Event::Loaded) })
+            }
+            Effect::LoadSetup => {
+                Box::pin(async move { answered(load(&client, true).await, Event::Loaded) })
+            }
             Effect::Act(action) => {
                 let entered = self.entered.clone();
                 Box::pin(async move { act(&client, &link, &entered, action).await })
@@ -71,10 +76,25 @@ impl Run<Console> for ConsoleRun {
     }
 }
 
-async fn load(client: &MemberClient) -> Result<Box<Loaded>, member::Error> {
-    let (sandboxes, catalog) =
-        tokio::try_join!(client.get("/api/sandboxes"), client.get("/api/catalog"))?;
-    Ok(Box::new(Loaded { sandboxes, catalog }))
+/// The sandboxes and the catalog, and with `setup` the entries.
+async fn load(client: &MemberClient, setup: bool) -> Result<Box<Loaded>, member::Error> {
+    let entries = async {
+        if setup {
+            client.get("/api/setup").await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let (sandboxes, catalog, entries) = tokio::try_join!(
+        client.get("/api/sandboxes"),
+        client.get("/api/catalog"),
+        entries
+    )?;
+    Ok(Box::new(Loaded {
+        sandboxes,
+        catalog,
+        entries,
+    }))
 }
 
 /// Does `action`: into a sandbox through the gate, or else through the API.
@@ -91,8 +111,17 @@ async fn act(client: &MemberClient, link: &Link, entered: &Entered, action: Acti
             .post::<IgnoredAny>("/api/sandboxes", &request)
             .await
             .map(drop),
+        Action::Attach(on) => client
+            .put::<IgnoredAny>(&attachment(&on), &json!({}))
+            .await
+            .map(drop),
+        Action::Detach(on) => client.delete(&attachment(&on)).await,
     };
     answered(asked, Event::Acted)
+}
+
+fn attachment(on: &Attachment) -> String {
+    format!("/api/sandboxes/{}/setup/{}", on.sandbox, on.id)
 }
 
 /// Asks for one of a sandbox's actions, which take nothing more.

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use corral_core::domain::{Sandbox, SandboxId, User};
-use corral_core::fakes::World;
+use corral_core::fakes::{World, links};
 use corral_engine_docker::DockerStreams;
 use corral_frontdoor_gate::{Gate, GateConfig, GateSecret, Limits, ServerClient, router};
 use serde_json::Value;
@@ -199,6 +199,7 @@ impl Fixture {
             settings,
             secret.clone(),
             api.session_key.clone(),
+            links().web,
         )
         .merge(corral_api::router(api, Vec::new()));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

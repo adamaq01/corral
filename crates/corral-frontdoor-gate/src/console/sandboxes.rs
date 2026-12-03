@@ -14,18 +14,18 @@ use crate::lobby::picked;
 /// The narrowest terminal that shows the detail beside the table.
 const WIDE: u16 = 100;
 const SPACING: u16 = 2;
-const SYMBOL: &str = "> ";
-const SYMBOL_WIDTH: u16 = 2;
+pub(super) const SYMBOL: &str = "> ";
+pub(super) const SYMBOL_WIDTH: u16 = 2;
 
-fn bold() -> Style {
+pub(super) fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-fn dim() -> Style {
+pub(super) fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-fn failure() -> Style {
+pub(super) fn failure() -> Style {
     bold().fg(Color::Red)
 }
 
@@ -77,7 +77,7 @@ pub(crate) fn render(console: &Console, frame: &mut Frame) {
 fn footer_of(console: &Console, frame: &mut Frame, area: Rect) {
     let keys = match console.mode {
         Mode::Deleting(_) => words::DELETE_KEYS,
-        Mode::List | Mode::Creating(_) => words::KEYS,
+        Mode::List | Mode::Creating(_) | Mode::Setup(_) => words::KEYS,
     };
     frame.render_widget(Line::from(Span::styled(keys, dim())), area);
     if let Some(refreshed) = console.refreshed {
@@ -154,18 +154,18 @@ fn listed(console: &Console, frame: &mut Frame, area: Rect) {
     }
     match &console.mode {
         Mode::Deleting(deletion) => deleting(deletion, frame, detail_area),
-        Mode::List | Mode::Creating(_) => detail(console, frame, detail_area),
+        Mode::List | Mode::Creating(_) | Mode::Setup(_) => detail(console, frame, detail_area),
     }
 }
 
 /// The refused sandbox's place in the table, and the refusal in lines that fit beside the
 /// selection's symbol in `width`.
 fn refused(console: &Console, width: u16) -> Option<(usize, Vec<String>)> {
-    let (name, reason) = console.refusal.as_ref()?;
+    let (action, reason) = console.refusal.as_ref()?;
     let at = console
         .sandboxes
         .iter()
-        .position(|sandbox| &sandbox.name == name)?;
+        .position(|sandbox| &sandbox.name == action.sandbox())?;
     let width = usize::from(width.saturating_sub(SYMBOL_WIDTH)).max(1);
     Some((at, wrapped(reason, width)))
 }
@@ -190,7 +190,7 @@ fn beside(frame: &mut Frame, table: Rect, shown: Option<usize>, lines: Vec<Strin
 }
 
 /// `text` in lines of at most `width` characters, broken between words.
-fn wrapped(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match lines.last_mut() {
@@ -240,7 +240,7 @@ fn deleting(deletion: &Deletion, frame: &mut Frame, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use crate::console::tests::{REFUSED, listing, three};
+    use crate::console::tests::{REFUSED, WEB, listing, three};
     use crate::console::{Console, Event};
     use crate::lobby::{Key, drawn_at};
 
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(inside(lines[21]), ACTIONS, "{screen}");
         let footer = lines[22];
         assert!(
-            footer.starts_with("│ Up/Down: move  Esc or q: leave "),
+            footer.starts_with("│ Up/Down: move  Tab: setup  Esc or q: leave "),
             "{screen}"
         );
         assert!(footer.ends_with(" updated 3 s ago │"), "{screen}");
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn loading_then_a_failed_load_show_what_happened() {
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         assert!(at(80, 24, &console).contains("Loading your sandboxes..."));
         console.handle(Event::Seconds(0));
         console.handle(Event::Loaded(Err("not signed in".to_owned())));
@@ -506,7 +506,7 @@ mod tests {
             deleting,
             waking,
             listing(Vec::new()),
-            Console::new("adam"),
+            Console::new("adam", WEB),
         ] {
             for (cols, rows) in [(80, 24), (120, 40)] {
                 println!("{}\n", at(cols, rows, &console));

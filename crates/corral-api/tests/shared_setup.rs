@@ -1,6 +1,7 @@
 use axum::Router;
 use axum::http::StatusCode;
 use corral_api::router;
+use corral_api::setup_dto::EntryDto;
 use corral_api::testing::{Browser, Reply, api, trusting_provider};
 use corral_core::domain::Role;
 use corral_core::fakes::{PROVIDER, World};
@@ -328,4 +329,92 @@ async fn shared_entries_change_and_delete() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
     assert_eq!(root.get(&uri).await.status, StatusCode::NOT_FOUND);
     assert_eq!(bob.get("/api/setup").await.json(), json!([]));
+}
+
+#[tokio::test]
+async fn a_client_reads_a_members_setup_back_as_the_api_wrote_it() {
+    let corral = Corral::new();
+    let mut root = corral.signed_in("root", Role::Admin).await;
+    let mut bob = corral.signed_in("bob", Role::Member).await;
+    bob.post("/api/sandboxes", json!({ "name": "main" })).await;
+    for shared in [
+        shared_variable("GATEWAY_URL", "https://llm", "required", false),
+        shared_variable("OPENAI_BASE_URL", "https://llm/v1", "offered", false),
+        shared_variable("GATEWAY_TOKEN", "gwt_s3cr3t-0123456789Xz", "offered", true),
+    ] {
+        created(&root.post(SHARED_SETUP, shared).await);
+    }
+    let file = |target: &str, value: Value, template: bool, executable: bool| {
+        json!({
+            "kind": "file",
+            "target": target,
+            "secret": false,
+            "template": template,
+            "executable": executable,
+            "applyToNew": false,
+            "value": value,
+        })
+    };
+    let own = [
+        variable("OPENAI_BASE_URL", "https://own", false),
+        variable("ANTHROPIC_API_KEY", "sk-ant-0123456789abcdef", true),
+        file(
+            ".config/tool.toml",
+            json!({ "text": "key = \"{{ OPENAI_BASE_URL }}\"\n" }),
+            true,
+            false,
+        ),
+        file(".local/bin/tool", json!({ "base64": "AP8=" }), false, true),
+    ];
+    let mut ids = Vec::new();
+    for entry in own {
+        ids.push(id(&created(&bob.post("/api/setup", entry).await)).to_owned());
+    }
+    for id in &ids {
+        let uri = format!("/api/sandboxes/main/setup/{id}");
+        let attached = bob.call("PUT", &uri, None).await;
+        assert_eq!(
+            attached.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            attached.text()
+        );
+    }
+    let overriding = bob
+        .call(
+            "PUT",
+            &format!("/api/sandboxes/main/setup/{}/override", ids[0]),
+            Some(json!({ "text": "https://main" })),
+        )
+        .await;
+    assert_eq!(
+        overriding.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        overriding.text()
+    );
+
+    let written = bob.get("/api/setup").await.json();
+    let shown: Vec<&Value> = written
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["value"]["shown"])
+        .collect();
+    assert_eq!(
+        shown,
+        ["hidden", "text", "text", "masked", "text", "text", "binary"]
+            .map(|shown| json!(shown))
+            .iter()
+            .collect::<Vec<_>>()
+    );
+    let own_url = written
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == ids[0].as_str())
+        .unwrap();
+    assert_eq!(own_url["sandboxes"][0]["overridden"], true);
+    let entries: Vec<EntryDto> = serde_json::from_value(written.clone()).unwrap();
+    assert_eq!(serde_json::to_value(entries).unwrap(), written);
 }

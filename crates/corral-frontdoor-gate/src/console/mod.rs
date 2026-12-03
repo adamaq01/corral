@@ -1,20 +1,25 @@
-//! The console: a member's sandboxes on the terminal of a session that runs `corral-console`,
-//! full screen or on lines, read and acted on through the public API as the login's member.
+//! The console: a member's sandboxes and their setup on the terminal of a session that runs
+//! `corral-console`, full screen or on lines, read and acted on through the public API as the
+//! login's member.
 
 mod lines;
 mod run;
 mod sandboxes;
+mod setup;
 mod words;
 
 use std::sync::Arc;
 
 use corral_api::dto::{CatalogDto, OfferedPorts, SandboxDto};
+use corral_api::setup_dto::EntryDto;
 use corral_core::app::CreateSandbox;
 use corral_core::domain::{ImageKey, SandboxName, SizeKey};
 use ratatui::Frame;
 use russh::ChannelId;
+use uuid::Uuid;
 
 use self::run::ConsoleRun;
+use self::setup::SetupScreen;
 use crate::api::{ImageChoice, NamedImages, Offer, ReachOffer, SizeChoice};
 use crate::link::Link;
 use crate::lobby::installer::{self, Installer};
@@ -32,6 +37,8 @@ const MAX_NAME: usize = 32;
 
 pub(crate) struct Console {
     handle: String,
+    /// The web UI's base URL, where the member makes entries, presets and overrides.
+    pub(crate) web: String,
     /// As the API last listed them.
     pub(crate) sandboxes: Vec<SandboxDto>,
     pub(crate) catalog: Option<CatalogDto>,
@@ -51,8 +58,8 @@ pub(crate) struct Console {
     pub(crate) pending: Option<Pending>,
     /// What the last action did, or that one is still under way, and the second it said so.
     pub(crate) status: Option<(String, u64)>,
-    /// The sentence that refused an action on a sandbox, beside its row until the next key.
-    pub(crate) refusal: Option<(SandboxName, String)>,
+    /// The sentence that refused an action, beside the row it acted on until the next key.
+    pub(crate) refusal: Option<(Action, String)>,
     /// The sandbox just made, selected once a load lists it.
     made: Option<SandboxName>,
     ended: Option<Outcome>,
@@ -77,6 +84,8 @@ pub(crate) enum Mode {
     Deleting(Deletion),
     /// The installer, making a sandbox.
     Creating(Box<Installer>),
+    /// The entries, attached to and detached from one sandbox.
+    Setup(SetupScreen),
 }
 
 pub(crate) struct Deletion {
@@ -103,6 +112,17 @@ pub(crate) enum Action {
     MakeDefault(SandboxName),
     Delete(SandboxName),
     Create(CreateSandbox),
+    Attach(Attachment),
+    Detach(Attachment),
+}
+
+/// One of the member's entries on one of their sandboxes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Attachment {
+    pub(crate) sandbox: SandboxName,
+    pub(crate) id: Uuid,
+    /// The variable's name or the file's path, as the console says it.
+    pub(crate) entry: String,
 }
 
 /// An action, given the sandbox it acts on.
@@ -118,6 +138,7 @@ impl Action {
             | Self::MakeDefault(name)
             | Self::Delete(name) => name,
             Self::Create(request) => &request.name,
+            Self::Attach(on) | Self::Detach(on) => &on.sandbox,
         }
     }
 }
@@ -150,20 +171,25 @@ pub(crate) enum Event {
 pub(crate) struct Loaded {
     pub(crate) sandboxes: Vec<SandboxDto>,
     pub(crate) catalog: CatalogDto,
+    /// The member's entries, for the Setup screen.
+    pub(crate) entries: Option<Vec<EntryDto>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     Load,
+    /// Loads the entries too.
+    LoadSetup,
     Act(Action),
     CheckImage(String),
     Leave,
 }
 
 impl Console {
-    pub(crate) fn new(handle: &str) -> Self {
+    pub(crate) fn new(handle: &str, web: &str) -> Self {
         Self {
             handle: handle.to_owned(),
+            web: web.to_owned(),
             sandboxes: Vec::new(),
             catalog: None,
             selected: 0,
@@ -225,18 +251,28 @@ impl Console {
         };
         due.then(|| {
             self.load = Load::Running { again: false };
-            Effect::Load
+            self.screen_load()
         })
+    }
+
+    /// The load of the screen shown: the Setup screen's brings the entries too.
+    fn screen_load(&self) -> Effect {
+        match self.mode {
+            Mode::Setup(_) => Effect::LoadSetup,
+            Mode::List | Mode::Deleting(_) | Mode::Creating(_) => Effect::Load,
+        }
     }
 
     fn key(&mut self, key: Key) -> Option<Effect> {
         match self.mode {
             Mode::Creating(_) => return self.install(installer::Event::Key(key)),
             Mode::Deleting(_) => return self.type_name(key),
+            Mode::Setup(_) => return self.setup_key(key),
             Mode::List => {}
         }
         match key {
             Key::Esc | Key::Interrupt | Key::End | Key::Char('q') => Some(self.leave()),
+            Key::Tab => self.open_setup(self.selection().map(|sandbox| sandbox.name.clone())),
             Key::Up | Key::Char('k') => {
                 self.selected = self.selected.saturating_sub(1);
                 None
@@ -257,12 +293,17 @@ impl Console {
     }
 
     /// Takes a typed answer: a sandbox's number, alone or after `enter`, opens a shell in it;
-    /// `w`, `s`, `r`, `*` or `x` and a number act on that one; `n` makes one, `q` leaves, Enter
-    /// alone lists the sandboxes again, and anything else says what can be typed.
+    /// `w`, `s`, `r`, `*` or `x` and a number act on that one, and `setup` shows the setup on it
+    /// or on the one selected; `n` makes one, `q` leaves, Enter alone lists the sandboxes again,
+    /// and anything else says what can be typed.
     fn answer(&mut self, answer: &str) -> Option<Effect> {
         match self.mode {
             Mode::Creating(_) => return self.install(installer::Event::Answer(answer.to_owned())),
             Mode::Deleting(_) => return self.answer_name(answer),
+            Mode::Setup(_) => {
+                self.help = false;
+                return self.answer_setup(answer);
+            }
             Mode::List => {}
         }
         self.help = false;
@@ -271,6 +312,11 @@ impl Console {
             [] => None,
             ["q"] => Some(self.leave()),
             ["n"] => self.create(),
+            ["setup"] => self.open_setup(self.selection().map(|sandbox| sandbox.name.clone())),
+            ["setup", number] => {
+                self.pick(number)?;
+                self.open_setup(self.selection().map(|sandbox| sandbox.name.clone()))
+            }
             ["x", number] => {
                 self.pick(number)?;
                 self.ask_deletion()
@@ -448,10 +494,20 @@ impl Console {
                 self.reload()
             }
             (action, Err(reason)) => {
-                self.refusal = Some((action.sandbox().clone(), reason));
+                if self.shows_row_of(&action) {
+                    self.refusal = Some((action, reason));
+                } else {
+                    self.status = Some((reason, self.now));
+                }
                 None
             }
         }
+    }
+
+    /// Whether the screen shown has the row `action` acted on, which its refusal goes beside.
+    fn shows_row_of(&self, action: &Action) -> bool {
+        let on_entry = matches!(action, Action::Attach(_) | Action::Detach(_));
+        on_entry == matches!(self.mode, Mode::Setup(_))
     }
 
     /// Loads the list as soon as it can, after an action changed it.
@@ -463,7 +519,7 @@ impl Console {
             }
             Load::Due | Load::Ended(_) => {
                 self.load = Load::Running { again: false };
-                Some(Effect::Load)
+                Some(self.screen_load())
             }
         }
     }
@@ -475,13 +531,20 @@ impl Console {
             Load::Running { again: true } => Load::Due,
             _ => Load::Ended(self.now),
         };
-        let Loaded { sandboxes, catalog } = match loaded {
+        let Loaded {
+            sandboxes,
+            catalog,
+            entries,
+        } = match loaded {
             Ok(loaded) => *loaded,
             Err(reason) => {
                 self.problem = Some(reason);
                 return;
             }
         };
+        if let Mode::Setup(setup) = &mut self.mode {
+            setup.loaded(entries, &sandboxes);
+        }
         let at = |name: &SandboxName| sandboxes.iter().position(|sandbox| &sandbox.name == name);
         let made = self.made.as_ref().and_then(&at);
         if made.is_some() {
@@ -582,6 +645,7 @@ impl Program for Console {
     fn render(&self, frame: &mut Frame) {
         match &self.mode {
             Mode::Creating(installer) => installer.render(frame),
+            Mode::Setup(setup) => setup::render(self, setup, frame),
             Mode::List | Mode::Deleting(_) => sandboxes::render(self, frame),
         }
     }
@@ -616,7 +680,7 @@ pub(crate) async fn open(
         Ok(client) => client,
         Err(error) => return Passed::Refused(run::said(error)),
     };
-    let mut console = Console::new(link.handle());
+    let mut console = Console::new(link.handle(), &client.web);
     let runner = ConsoleRun::new(client, link.clone());
     match lobby::on_terminal(&mut console, &runner, link, id, terminal, env, from_client).await {
         None => Passed::Gone,
@@ -629,6 +693,7 @@ pub(crate) async fn open(
 #[cfg(test)]
 pub(crate) mod tests {
     use corral_api::dto::{CatalogDto, SandboxDto};
+    use corral_api::setup_dto::EntryDto;
     use corral_core::app::CreateSandbox;
     use corral_core::domain::{ImageKey, Port, ReachRequest, Repository, SizeKey};
     use corral_core::fakes::sandbox_name;
@@ -642,6 +707,8 @@ pub(crate) mod tests {
         "Corral cannot be reached right now; try again in a moment";
 
     pub(crate) const REFUSED: &str = "conflict: a session holds work awake";
+
+    pub(crate) const WEB: &str = "https://corral.example.com";
 
     pub(crate) fn port(number: u16, protocol: &str) -> Value {
         json!({ "number": number, "protocol": protocol })
@@ -760,15 +827,135 @@ pub(crate) mod tests {
         Event::Loaded(Ok(Box::new(Loaded {
             sandboxes,
             catalog: catalog(),
+            entries: None,
         })))
     }
 
     /// A console that loaded `sandboxes` at its first second.
     pub(crate) fn listing(sandboxes: Vec<SandboxDto>) -> Console {
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         console.handle(Event::Seconds(0));
         console.handle(Event::Seconds(1));
         console.handle(loaded(sandboxes));
+        console
+    }
+
+    /// The id of the entry numbered `n`.
+    pub(crate) fn entry_id(n: u8) -> uuid::Uuid {
+        format!("00000000-0000-4000-8000-0000000000{n:02}")
+            .parse()
+            .unwrap()
+    }
+
+    /// One of adam's entries as the API lists it, numbered `n`, with what `more` sets.
+    pub(crate) fn entry(n: u8, kind: &str, target: &str, more: Value) -> EntryDto {
+        let written = json!({
+            "id": entry_id(n),
+            "kind": kind,
+            "target": target,
+            "secret": false,
+            "template": false,
+            "executable": false,
+            "applyToNew": false,
+            "value": {
+                "setAt": "2026-12-01T10:00:00Z",
+                "size": 13,
+                "shown": "text",
+                "text": "a-plain-value",
+            },
+            "createdAt": "2026-12-01T10:00:00Z",
+            "references": [],
+            "shared": null,
+            "sandboxes": [],
+            "duplicate": false,
+            "shadows": false,
+            "shadowed": false,
+        });
+        serde_json::from_value(with(written, more)).unwrap()
+    }
+
+    /// Attached to `names`, with no value of theirs.
+    fn on(names: &[&str]) -> Value {
+        let on = names
+            .iter()
+            .map(|name| json!({ "sandbox": name, "overridden": false, "unresolved": [] }));
+        on.collect()
+    }
+
+    /// The values in `entries()`, none of which the console shows.
+    pub(crate) const VALUES: [&str; 3] = ["a-plain-value", "vim-plain-value", "sk-a"];
+
+    /// Adam's setup as the API lists it, the admin's then his own, each by target: the admin
+    /// requires `GATEWAY_URL` and offers `OPENAI_BASE_URL`, attached to `work`, in place of which
+    /// adam has his own, attached to `main` with a value of its own there; adam's LLM key and git
+    /// files, which presets write, and two more of his own.
+    pub(crate) fn entries() -> Vec<EntryDto> {
+        let at = "2026-12-01T10:00:00Z";
+        let masked = json!({
+            "setAt": at, "size": 23, "shown": "masked", "length": 23, "head": "sk-a", "tail": "ef",
+        });
+        let hidden = json!({ "setAt": at, "size": 41, "shown": "hidden" });
+        let editor = json!({ "setAt": at, "size": 15, "shown": "text", "text": "vim-plain-value" });
+        let overridden = json!([{ "sandbox": "main", "overridden": true, "unresolved": [] }]);
+        vec![
+            entry(
+                1,
+                "variable",
+                "GATEWAY_URL",
+                json!({ "shared": "required", "sandboxes": on(&["main", "scratch", "work"]) }),
+            ),
+            entry(
+                2,
+                "variable",
+                "OPENAI_BASE_URL",
+                json!({ "shared": "offered", "shadowed": true, "sandboxes": on(&["work"]) }),
+            ),
+            entry(
+                3,
+                "file",
+                ".config/tool.toml",
+                json!({ "template": true, "sandboxes": on(&["main"]) }),
+            ),
+            entry(
+                4,
+                "file",
+                ".git-credentials",
+                json!({ "secret": true, "value": hidden, "sandboxes": on(&["main"]) }),
+            ),
+            entry(5, "file", ".gitconfig", json!({})),
+            entry(
+                6,
+                "variable",
+                "ANTHROPIC_API_KEY",
+                json!({ "secret": true, "value": masked, "sandboxes": on(&["main", "work"]) }),
+            ),
+            entry(7, "variable", "EDITOR", json!({ "value": editor })),
+            entry(
+                8,
+                "variable",
+                "OPENAI_BASE_URL",
+                json!({ "shadows": true, "sandboxes": overridden }),
+            ),
+        ]
+    }
+
+    /// The sandboxes, the catalog and `entries`, as the Setup screen loads them.
+    pub(crate) fn loaded_setup(sandboxes: Vec<SandboxDto>, entries: Vec<EntryDto>) -> Event {
+        Event::Loaded(Ok(Box::new(Loaded {
+            sandboxes,
+            catalog: catalog(),
+            entries: Some(entries),
+        })))
+    }
+
+    /// A console that listed `three()`, then showed adam's setup on `main` once Tab asked.
+    pub(crate) fn setting_up() -> Console {
+        let mut console = listing(three());
+        assert_eq!(
+            console.handle(Event::Key(Key::Tab)),
+            Some(Effect::LoadSetup)
+        );
+        console.handle(loaded_setup(three(), entries()));
         console
     }
 
@@ -804,7 +991,7 @@ pub(crate) mod tests {
 
     #[test]
     fn it_loads_at_once_then_five_seconds_after_each_load_ends_one_at_a_time() {
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         assert_eq!(console.handle(Event::Seconds(0)), Some(Effect::Load));
         assert_eq!(console.handle(Event::Seconds(1)), None);
         assert_eq!(names(&console), Vec::<String>::new());
@@ -868,20 +1055,20 @@ pub(crate) mod tests {
         for key in [Key::Char('q'), Key::Esc, Key::Interrupt, Key::End] {
             let mut console = listing(three());
             assert_eq!(
-                keys(&mut console, &[Key::Char('z'), Key::Tab, Key::Right]),
+                keys(&mut console, &[Key::Char('z'), Key::Char(' '), Key::Right]),
                 []
             );
             assert_eq!(console.done(), None);
             assert_eq!(keys(&mut console, &[key]), [Effect::Leave], "{key:?}");
             assert_eq!(console.done(), Some(Outcome::Left));
         }
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         assert_eq!(keys(&mut console, &[Key::Char('q')]), [Effect::Leave]);
     }
 
     #[test]
     fn a_failed_first_load_is_tried_again_and_shows_until_one_succeeds() {
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         console.handle(Event::Seconds(0));
         console.handle(Event::Loaded(Err(UNREACHABLE.to_owned())));
         assert_eq!(
@@ -1097,11 +1284,12 @@ pub(crate) mod tests {
         let named = catalog_with(json!({
             "namedImages": { "registries": ["ghcr.io/acme"], "maxBytes": 524_288_000 },
         }));
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         console.handle(Event::Seconds(0));
         console.handle(Event::Loaded(Ok(Box::new(Loaded {
             sandboxes: three(),
             catalog: named,
+            entries: None,
         }))));
         keys(&mut console, &[Key::Char('n')]);
         keys(&mut console, &typed("fresh"));

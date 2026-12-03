@@ -1,12 +1,14 @@
-//! The console on lines: the sandboxes as numbered rows under their headings, what the last
-//! action did above them and a refusal under its row, on `?` what can be typed, and the questions
-//! of a deletion or of the installer while one runs.
+//! The console on lines: the sandboxes, or the entries of the setup, as numbered rows under their
+//! headings, what the last action did above them and a refusal under its row, on `?` what can be
+//! typed, and the questions of a deletion or of the installer while one runs.
 
 use std::fmt::Write as _;
 
+use corral_api::setup_dto::EntryDto;
 use corral_core::domain::SandboxStatus;
 
-use super::{Console, Deletion, Mode, words};
+use super::setup::{SetupScreen, group};
+use super::{Action, Console, Deletion, Mode, words};
 use crate::lobby::{Program, Shown};
 
 pub(crate) fn intro() -> String {
@@ -14,20 +16,25 @@ pub(crate) fn intro() -> String {
 }
 
 /// The installer's question while it runs, the name before a deletion, the seconds of an action
-/// under way, or else the sandboxes or what can be typed, then the prompt; only what is happening
-/// while the first load runs.
+/// under way, or else the sandboxes or the entries, or what can be typed, then the prompt; only
+/// what is happening while the screen's first load runs.
 pub(crate) fn shown(console: &Console) -> Shown {
-    match &console.mode {
+    let setup = match &console.mode {
         Mode::Creating(installer) => return installer.shown(),
         Mode::Deleting(deletion) => return Shown::Asking(deleting(deletion)),
-        Mode::List => {}
-    }
+        Mode::Setup(setup) => Some(setup),
+        Mode::List => None,
+    };
     if let Some((doing, seconds)) = words::underway(console) {
         return Shown::Working { doing, seconds };
     }
     let mut out = String::new();
     if console.help {
-        for line in words::HELP {
+        let help: &[&str] = match setup {
+            Some(_) => &words::SETUP_HELP,
+            None => &words::HELP,
+        };
+        for line in help {
             let _ = write!(out, "{line}\r\n");
         }
     } else {
@@ -37,19 +44,55 @@ pub(crate) fn shown(console: &Console) -> Shown {
         if let Some(problem) = words::problem(console) {
             let _ = write!(out, "{problem}\r\n");
         }
-        match console.refreshed {
-            None if console.problem.is_none() => {
-                return Shown::Asking(format!("{}\r\n", words::LOADING));
+        let loading = match setup {
+            Some(setup) => setup.entries.is_none().then_some(words::LOADING_SETUP),
+            None => console.refreshed.is_none().then_some(words::LOADING),
+        };
+        match (loading, setup) {
+            (Some(loading), _) if console.problem.is_none() => {
+                return Shown::Asking(format!("{loading}\r\n"));
             }
-            None => {}
-            Some(_) if console.sandboxes.is_empty() => {
+            (Some(_), _) => {}
+            (None, Some(setup)) => entries(&mut out, console, setup),
+            (None, None) if console.sandboxes.is_empty() => {
                 let _ = write!(out, "{}\r\n", words::EMPTY);
             }
-            Some(_) => rows(&mut out, console),
+            (None, None) => rows(&mut out, console),
         }
     }
     out.push_str(words::PROMPT);
     Shown::Asking(out)
+}
+
+/// The sandbox the entries are attached to, the entries numbered from 1 under their groups, the
+/// one an attachment was refused on with the refusal, and where the rest is made.
+fn entries(out: &mut String, console: &Console, setup: &SetupScreen) {
+    let _ = write!(out, "{}\r\n", words::setup_sandbox(console, setup, true));
+    let entries: &[EntryDto] = setup.entries.as_deref().unwrap_or_default();
+    if entries.is_empty() {
+        let _ = write!(out, "{}\r\n", words::NO_ENTRY);
+    }
+    let rows: Vec<[String; 4]> = entries
+        .iter()
+        .map(|entry| words::entry_cells(entry, setup.sandbox.as_ref()))
+        .collect();
+    let widths = words::entry_widths(&rows);
+    let mut heading = None;
+    for (n, (entry, cells)) in entries.iter().zip(&rows).enumerate() {
+        let of = group(entry);
+        if heading != Some(of) {
+            let _ = write!(out, "     {}\r\n", words::heading(of));
+            heading = Some(of);
+        }
+        let row = format!("{}  {}", words::entry_row(cells, widths), cells[3]);
+        let _ = write!(out, "{:>3}) {}\r\n", n + 1, row.trim_end());
+        if let Some((Action::Attach(on) | Action::Detach(on), reason)) = &console.refusal
+            && on.id == entry.entry.id
+        {
+            let _ = write!(out, "     {reason}\r\n");
+        }
+    }
+    let _ = write!(out, "{}\r\n", words::web(&console.web));
 }
 
 /// The sandboxes numbered from 1 under their headings, a failed one with why under it, and the
@@ -65,7 +108,7 @@ fn rows(out: &mut String, console: &Console) {
             let _ = write!(out, "     {}\r\n", words::failed(why));
         }
         if let Some((refused, reason)) = &console.refusal
-            && *refused == sandbox.name
+            && *refused.sandbox() == sandbox.name
         {
             let _ = write!(out, "     {reason}\r\n");
         }
@@ -103,8 +146,12 @@ fn deleting(deletion: &Deletion) -> String {
 mod tests {
     use serde_json::json;
 
-    use crate::console::tests::{REFUSED, act, listing, loaded, sandbox, three};
-    use crate::console::{Action, Console, Effect, Event};
+    use corral_core::fakes::sandbox_name;
+
+    use crate::console::tests::{
+        REFUSED, WEB, act, entries, entry_id, listing, loaded, loaded_setup, sandbox, three,
+    };
+    use crate::console::{Action, Attachment, Console, Effect, Event};
     use crate::lobby::{Lines, View};
 
     const ROWS: &str = "     Name     State     Default  Reach address  Public\r\n  1) main     \
@@ -129,7 +176,7 @@ mod tests {
 
     #[test]
     fn the_sandboxes_are_numbered_under_their_headings_and_each_answer_is_asked_again() {
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         let mut lines = Lines::new();
         assert_eq!(
             lines.open(&console),
@@ -144,8 +191,8 @@ mod tests {
 
         let help = "?\r\nType a sandbox's number to open a shell in it, or a letter and its \
                     number:\r\n  w 2  wake it    s 2  put it to sleep    r 2  restart it\r\n  * 2  \
-                    make it the default    x 2  delete it\r\nType n to make a sandbox, Enter to \
-                    list your sandboxes again, or q to leave.\r\n> ";
+                    make it the default    x 2  delete it    setup 2  its setup\r\nType n to make \
+                    a sandbox, Enter to list your sandboxes again, or q to leave.\r\n> ";
         assert_eq!(
             typed(&mut lines, &mut console, "?\r"),
             (help.to_owned(), vec![])
@@ -194,7 +241,7 @@ mod tests {
                 .open(&console)
                 .ends_with("\r\nNo sandbox yet. Press n to make one.\r\n> "),
         );
-        let mut console = Console::new("adam");
+        let mut console = Console::new("adam", WEB);
         let mut lines = Lines::new();
         lines.open(&console);
         console.handle(Event::Seconds(0));
@@ -335,6 +382,109 @@ mod tests {
         let shown = lines.show(&console);
         assert!(
             shown.starts_with("\r\nfresh is made.\r\n     Name"),
+            "{shown:?}"
+        );
+    }
+
+    const ON_MAIN: &str = "Sandbox: main\r\n     Shared\r\n  1) =   GATEWAY_URL          variable, \
+                           set     Required by your admin\r\n  2) [ ] OPENAI_BASE_URL      variable, \
+                           set     Yours takes its place\r\n     LLM providers (preset)\r\n  3) [x] \
+                           ANTHROPIC_API_KEY    variable, secret\r\n  4) [x] OPENAI_BASE_URL      \
+                           variable, set     Yours, in place of the shared one; overridden here\r\n     \
+                           Git identity (preset)\r\n  5) [x] ~/.git-credentials   file, secret\r\n  6) \
+                           [ ] ~/.gitconfig         file\r\n     Yours\r\n  7) [x] ~/.config/tool.toml  \
+                           file, template\r\n  8) [ ] EDITOR               variable, set\r\nMake \
+                           entries, presets and overrides in the web UI: \
+                           https://corral.example.com/setup\r\n> ";
+
+    const SETUP_HELP: &str = "Type a letter and an entry's number:\r\n  a 3  attach it    t 3  \
+                              detach it\r\nType setup and a sandbox's number to show that one, Enter \
+                              to list your sandboxes again, or q to leave.\r\n> ";
+
+    fn on(n: u8, entry: &str, sandbox: &str) -> Attachment {
+        Attachment {
+            sandbox: sandbox_name(sandbox),
+            id: entry_id(n),
+            entry: entry.to_owned(),
+        }
+    }
+
+    #[test]
+    fn setup_numbers_the_entries_under_their_groups_and_enter_lists_the_sandboxes_again() {
+        let mut console = listing(three());
+        let mut lines = Lines::new();
+        lines.open(&console);
+        let (out, effects) = typed(&mut lines, &mut console, "setup\r");
+        assert_eq!(effects, [Effect::LoadSetup]);
+        assert_eq!(out, "setup\r\nLoading your setup...\r\n");
+        console.handle(loaded_setup(three(), entries()));
+        assert_eq!(lines.show(&console), ON_MAIN);
+        let help = format!("?\r\n{SETUP_HELP}");
+        assert_eq!(typed(&mut lines, &mut console, "?\r"), (help, vec![]));
+        assert_eq!(
+            typed(&mut lines, &mut console, "setup\r"),
+            (format!("setup\r\n{ON_MAIN}"), vec![])
+        );
+        let (out, effects) = typed(&mut lines, &mut console, "\r");
+        assert_eq!(effects, []);
+        assert!(out.starts_with("\r\n     Name     State"), "{out:?}");
+        assert!(out.ends_with("Failed: ran out of memory\r\n> "), "{out:?}");
+    }
+
+    #[test]
+    fn a_or_t_and_an_entrys_number_attach_or_detach_it_on_the_sandbox_setup_names() {
+        let mut console = listing(three());
+        let mut lines = Lines::new();
+        lines.open(&console);
+        let (_, effects) = typed(&mut lines, &mut console, "setup 2\r");
+        assert_eq!(effects, [Effect::LoadSetup]);
+        console.handle(loaded_setup(three(), entries()));
+        let shown = lines.show(&console);
+        assert!(shown.starts_with("Sandbox: work\r\n"), "{shown:?}");
+        assert!(
+            shown.contains(
+                "  2) [x] OPENAI_BASE_URL      variable, set     Yours takes its place\r\n"
+            ),
+            "{shown:?}"
+        );
+        let cases = [
+            ("a 6", Action::Attach(on(5, "~/.gitconfig", "work"))),
+            ("t 3", Action::Detach(on(6, "ANTHROPIC_API_KEY", "work"))),
+            ("a 4", Action::Attach(on(8, "OPENAI_BASE_URL", "work"))),
+        ];
+        for (answer, action) in cases {
+            let (_, effects) = typed(&mut lines, &mut console, &format!("{answer}\r"));
+            assert_eq!(effects, [Effect::Act(action)], "{answer}");
+            console.handle(Event::Acted(Ok(())));
+        }
+        assert!(
+            lines
+                .show(&console)
+                .starts_with("\r\nOPENAI_BASE_URL is attached to work.\r\nSandbox: work"),
+        );
+        for required in ["t 1", "a 1"] {
+            let (out, effects) = typed(&mut lines, &mut console, &format!("{required}\r"));
+            assert_eq!(effects, [], "{required}");
+            assert!(!out.contains("Type a letter"), "{required}: {out:?}");
+        }
+        for wrong in ["a 9", "a", "x 2", "t two", "setup 9", "2"] {
+            let (out, effects) = typed(&mut lines, &mut console, &format!("{wrong}\r"));
+            assert_eq!(effects, [], "{wrong}");
+            assert!(
+                out.contains("Type a letter and an entry's number:"),
+                "{wrong}: {out:?}"
+            );
+        }
+
+        let (out, _) = typed(&mut lines, &mut console, "setup 1\r");
+        assert!(out.contains("Sandbox: main\r\n"), "{out:?}");
+        typed(&mut lines, &mut console, "a 6\r");
+        console.handle(Event::Acted(Err(REFUSED.to_owned())));
+        let shown = lines.show(&console);
+        assert!(
+            shown.contains(&format!(
+                "  6) [ ] ~/.gitconfig         file\r\n     {REFUSED}\r\n     Yours\r\n"
+            )),
             "{shown:?}"
         );
     }

@@ -9,7 +9,7 @@ mod json_only;
 mod provider;
 mod routes;
 pub mod session;
-mod setup_dto;
+pub mod setup_dto;
 mod state;
 #[cfg(feature = "testing")]
 #[allow(clippy::missing_panics_doc)]

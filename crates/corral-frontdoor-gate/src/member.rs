@@ -19,6 +19,8 @@ pub(crate) struct MemberClient {
     server: ServerClient,
     username: String,
     cookie: Arc<Mutex<HeaderValue>>,
+    /// The web UI's base URL, as people open it.
+    pub(crate) web: String,
 }
 
 #[derive(Debug)]
@@ -44,10 +46,11 @@ impl MemberClient {
             .await
             .map_err(Error::Failed)?
         {
-            ConsoleSessionMinted::Minted { cookie, .. } => Ok(Self {
+            ConsoleSessionMinted::Minted { cookie, web, .. } => Ok(Self {
                 cookie: Arc::new(Mutex::new(header(&cookie)?)),
                 server,
                 username: username.to_owned(),
+                web,
             }),
             ConsoleSessionMinted::Refused { reason } => Err(Error::Refused(reason)),
         }
@@ -214,7 +217,12 @@ mod tests {
         let (mock, seen) = &*shared;
         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
         let minted = match mock.sessions.get(seen.mints) {
-            Some(cookie) => json!({ "state": "minted", "cookie": cookie, "expiresInSecs": 60 }),
+            Some(cookie) => json!({
+                "state": "minted",
+                "cookie": cookie,
+                "expiresInSecs": 60,
+                "web": "https://corral.example.com",
+            }),
             None => json!({ "state": "refused", "reason": "this account is disabled" }),
         };
         seen.mints += 1;
@@ -280,6 +288,7 @@ mod tests {
         })
         .await;
         let client = client.unwrap();
+        assert_eq!(client.web, "https://corral.example.com");
         let got: Value = client.get("/api/sandboxes").await.unwrap();
         assert_eq!(got, json!({ "ok": true }));
         let _: Value = client

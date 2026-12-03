@@ -36,23 +36,27 @@ struct Gatekeeper {
     lobby: Arc<Lobby>,
     settings: GateConfig,
     session_key: Key,
+    /// The web UI's base URL, as people open it.
+    web: String,
     failures: FailureWindow<Network>,
 }
 
 /// The server's half of the internal API, which answers only the gate. It mints the public
-/// API's sessions with `session_key`.
+/// API's sessions with `session_key`, and tells the gate where the web UI is, `web`.
 pub fn router(
     access: Arc<SshAccess>,
     lobby: Arc<Lobby>,
     settings: GateConfig,
     secret: GateSecret,
     session_key: Key,
+    web: String,
 ) -> Router {
     let gatekeeper = Gatekeeper {
         access,
         lobby,
         settings,
         session_key,
+        web,
         failures: FailureWindow::new(MAX_FAILED_CONNECTIONS, LOCKOUT_WINDOW),
     };
     Router::new()
@@ -290,6 +294,7 @@ async fn console_session(
             )
             .into(),
             expires_in_secs: lasts,
+            web: gatekeeper.web.clone(),
         })
         .into_response(),
         Err(error) => match told(&error) {

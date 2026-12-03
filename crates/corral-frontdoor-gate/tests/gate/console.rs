@@ -4,8 +4,9 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use corral_core::domain::{SandboxId, SandboxStatus};
-use corral_core::fakes::{EngineCall, admin_proof, sandbox_name};
+use corral_core::app::NewSharedEntry;
+use corral_core::domain::{SandboxId, SandboxStatus, Shared, Target, VariableName};
+use corral_core::fakes::{EngineCall, admin_proof, entry, links, sandbox_name};
 use corral_frontdoor_gate::Limits;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -13,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::fixture::{CONSOLE_SESSION_SECS, Container, Fixture, docker_available, eventually};
 use crate::pty::Pty;
-use crate::pty::keys::{DOWN, ENTER};
+use crate::pty::keys::{DOWN, ENTER, SPACE, TAB};
 
 const CONSOLE_SESSION: &str = "/gate/console-session";
 
@@ -27,6 +28,7 @@ async fn a_console_session_is_minted_for_a_login_and_refused_for_an_unknown_hand
         .await;
     assert_eq!(minted["state"], "minted", "{minted}");
     assert_eq!(minted["expiresInSecs"], CONSOLE_SESSION_SECS);
+    assert_eq!(minted["web"], links().web);
     let cookie = minted["cookie"].as_str().unwrap();
     let me = http
         .get(format!("{}/api/me", f.internal))
@@ -376,6 +378,76 @@ async fn n_makes_a_sandbox_through_the_installer_and_comes_back_with_it_selected
     assert!(pty.full_screen(), "the console left\n{screen}");
     let fresh = f.world.sandboxes.get(&f.adam, &sandbox_name("fresh")).await;
     assert_eq!(fresh.unwrap().sandbox.size.as_str(), "large");
+    pty.send(b"q");
+    assert_eq!(pty.exited().await, 0);
+}
+
+fn variable(name: &str) -> Target {
+    Target::Variable(VariableName::parse(name).unwrap())
+}
+
+/// The entries sandbox `name` gets, by target, as the API lists them to adam.
+async fn attached(f: &Fixture, name: &str) -> Vec<String> {
+    let minted = f
+        .ask_server(CONSOLE_SESSION, &json!({ "username": "adam" }))
+        .await;
+    let cookie = minted["cookie"].as_str().unwrap();
+    let listed: Value = reqwest::Client::new()
+        .get(format!("{}/api/sandboxes/{name}/setup", f.internal))
+        .header("cookie", format!("corral_session={cookie}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let targets = listed.as_array().unwrap().iter();
+    targets
+        .map(|held| held["entry"]["target"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tab_shows_the_setup_where_space_attaches_and_detaches_an_entry_without_its_value() {
+    let f = Fixture::without_container(Limits::default()).await;
+    let root = admin_proof(&f.world.admin("root").await);
+    let gateway = NewSharedEntry {
+        shared: Shared::Required,
+        entry: entry(variable("GATEWAY_URL"), "https://gateway.example"),
+    };
+    f.world.setup.create_shared(&root, gateway).await.unwrap();
+    f.world
+        .entry(&f.adam, variable("EDITOR"), "vim-plain-value", false)
+        .await;
+    let mut pty = console(&f, "adam", "xterm-256color");
+    pty.until(" s ago").await;
+    pty.send(TAB);
+    let screen = pty.until("[ ] EDITOR").await;
+    assert!(screen.contains("Sandbox: main"), "{screen}");
+    assert!(screen.contains("Required by your admin"), "{screen}");
+    for value in ["vim-plain-value", "gateway.example"] {
+        assert!(!screen.contains(value), "{value} shows\n{screen}");
+    }
+    assert_eq!(attached(&f, "main").await, ["GATEWAY_URL"]);
+
+    pty.send(SPACE);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let screen = pty.screen();
+    assert!(!screen.contains("is required in every sandbox"), "{screen}");
+    assert!(!screen.contains("GATEWAY_URL is"), "{screen}");
+    pty.send(DOWN);
+    pty.until("> [ ] EDITOR").await;
+    pty.send(SPACE);
+    pty.until("EDITOR is attached to main.").await;
+    assert_eq!(attached(&f, "main").await, ["GATEWAY_URL", "EDITOR"]);
+    within_a_refresh(&pty, "> [x] EDITOR").await;
+    pty.send(SPACE);
+    pty.until("EDITOR is detached from main.").await;
+    assert_eq!(attached(&f, "main").await, ["GATEWAY_URL"]);
+    within_a_refresh(&pty, "> [ ] EDITOR").await;
+
+    pty.send(TAB);
+    pty.until("> main  running").await;
     pty.send(b"q");
     assert_eq!(pty.exited().await, 0);
 }
