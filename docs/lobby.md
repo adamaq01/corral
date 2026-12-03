@@ -75,6 +75,16 @@ such as a bad spec, an unknown size, a port the admin does not allow, or a sandb
 that exists already, nothing is made: it prints `{"error": "..."}` on its error output and exits
 with status 1.
 
+## The console: `corral-console`
+
+`ssh -t -p 48291 <handle>@<host> corral-console` opens the console, whether the login names a
+sandbox or not. It lists your sandboxes in a table (name, state, default, reach address, and how
+many ports are public), with the selected one's image and size, SSH command, reach and public
+ports under it, or beside it on a terminal 100 columns wide or more. The list refreshes every 5
+seconds and says when it last did. Up and Down choose a sandbox, and Esc or q leaves. Without a
+terminal, or on one that cannot draw a full screen (`TERM=dumb`), it lists the sandboxes as
+numbered lines: `?` says what can be typed, Enter alone lists them again, and q leaves.
+
 ## Any other command
 
 Any other command to a sandbox that does not exist yet, such as `hc machine add` pointing at a

@@ -1,5 +1,7 @@
 //! The lobby as questions on lines, for a terminal that cannot draw a full screen, such as one
-//! with `TERM=dumb`. The client's terminal is raw, so the lobby echoes what is typed itself.
+//! with `TERM=dumb`. The client's terminal is raw, so the lobby echoes what is typed itself. It
+//! asks again after each answer, and a question that changes meanwhile, as a list refreshed,
+//! starts on a line of its own with what was typed so far.
 
 use std::fmt::Write as _;
 use std::marker::PhantomData;
@@ -57,6 +59,7 @@ impl<P: Program> View<P> for Lines<P> {
                 Key::Enter => {
                     echo.push_str("\r\n");
                     events.push(P::answer(std::mem::take(&mut self.line)));
+                    self.shown = None;
                 }
                 Key::Esc | Key::Interrupt => events.push(P::key(Key::Esc)),
                 Key::End if self.line.is_empty() => events.push(P::key(Key::Esc)),
@@ -81,6 +84,11 @@ impl<P: Program> View<P> for Lines<P> {
             (_, Shown::Working { doing, seconds }) => words::progress(&doing, seconds),
             (Some(Shown::Working { .. }), Shown::Asking(asking)) => format!("\r\n{asking}"),
             (before, now) if before.as_ref() == Some(&now) => String::new(),
+            (Some(Shown::Asking(was)), Shown::Asking(asking))
+                if !was.ends_with('\n') || !self.line.is_empty() =>
+            {
+                format!("\r\n{asking}{}", self.line)
+            }
             (_, Shown::Asking(asking)) => asking,
         }
     }

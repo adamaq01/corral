@@ -1,6 +1,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use corral_api::dto::{CatalogDto, SandboxDto};
 use corral_api::router;
 use corral_api::testing::{Browser, Reply, api, trusting_provider};
 use corral_core::app::Configured;
@@ -629,4 +630,50 @@ async fn a_port_being_removed_says_so_apart_from_one_being_set_up() {
     assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
     let dev = adam.get("/api/sandboxes/dev").await.json();
     assert_eq!(first(&dev), (json!(true), json!(false)));
+}
+
+#[tokio::test]
+async fn a_client_reads_the_sandboxes_and_the_catalog_back_as_the_api_wrote_them() {
+    let (corral, mut root) = Corral::exposing().await;
+    let mut adam = corral.member("adam").await;
+    let read_back = |written: &Value| {
+        let sandboxes: Vec<SandboxDto> = serde_json::from_value(written.clone()).unwrap();
+        serde_json::to_value(sandboxes).unwrap()
+    };
+    let catalog_read_back = |written: &Value| {
+        let catalog: CatalogDto = serde_json::from_value(written.clone()).unwrap();
+        serde_json::to_value(catalog).unwrap()
+    };
+    let catalog = adam.get("/api/catalog").await.json();
+    assert_eq!(catalog["reach"]["ports"], "any");
+    assert_eq!(catalog_read_back(&catalog), catalog);
+
+    let reach = json!({ "enabled": true, "ports": ["8080/tcp", "53/udp"] });
+    let offered = put(&mut root, "/api/admin/settings/reach", reach).await;
+    assert_eq!(offered.status, StatusCode::NO_CONTENT, "{}", offered.text());
+    for name in ["main", "dev"] {
+        adam.post("/api/sandboxes", json!({ "name": name })).await;
+    }
+    let asked = json!({ "ports": [port(8080, "tcp")] });
+    ok(&put(&mut adam, "/api/sandboxes/main/reach", asked).await);
+    adam.post("/api/sandboxes/main/restart", json!({})).await;
+    ok(&put(&mut adam, "/api/sandboxes/main/exposures", hostname(8080)).await);
+    ok(&put(
+        &mut adam,
+        "/api/sandboxes/main/exposures",
+        private(5432, "tcp"),
+    )
+    .await);
+    adam.post("/api/sandboxes/dev/sleep", json!({})).await;
+
+    let sandboxes = adam.get("/api/sandboxes").await.json();
+    assert_eq!(sandboxes[0]["reach"]["address"], "10.0.0.1");
+    let exposed = sandboxes[0]["exposures"]["ports"].as_array().unwrap();
+    let kinds: Vec<&Value> = exposed.iter().map(|port| &port["kind"]).collect();
+    assert_eq!(kinds, ["private", "hostname"]);
+    assert_eq!(sandboxes[1]["state"], "sleeping");
+    assert_eq!(read_back(&sandboxes), sandboxes);
+    let catalog = adam.get("/api/catalog").await.json();
+    assert_eq!(catalog["reach"]["ports"][1], port(53, "udp"));
+    assert_eq!(catalog_read_back(&catalog), catalog);
 }

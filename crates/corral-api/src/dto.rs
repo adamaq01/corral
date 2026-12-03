@@ -48,14 +48,14 @@ impl From<&User> for Me {
     }
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 pub struct Choice {
-    key: String,
-    label: String,
+    pub key: String,
+    pub label: String,
 }
 
 /// Images users may name themselves, beside the catalog's.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct NamedImages {
     /// Registries, or repository paths in one, that a named image must come from.
@@ -65,31 +65,31 @@ pub struct NamedImages {
     max_bytes: u64,
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Catalog")]
 pub struct CatalogDto {
-    images: Vec<Choice>,
-    sizes: Vec<Choice>,
+    pub images: Vec<Choice>,
+    pub sizes: Vec<Choice>,
     /// Absent when users run only the catalog's images.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    named_images: Option<NamedImages>,
+    pub named_images: Option<NamedImages>,
     /// The signed-in user's default image.
-    default_image: ImageKey,
+    pub default_image: ImageKey,
     /// The signed-in user's default size.
-    default_size: SizeKey,
+    pub default_size: SizeKey,
     /// The signed-in user picked an image or a size the catalog no longer offers, and its first
     /// stands in for it in their defaults.
-    defaults_withdrawn: bool,
-    max_sandboxes: usize,
-    ssh: SshEndpoint,
-    reach: ReachOfferDto,
-    public: PublicOfferDto,
+    pub defaults_withdrawn: bool,
+    pub max_sandboxes: usize,
+    pub ssh: SshEndpoint,
+    pub reach: ReachOfferDto,
+    pub public: PublicOfferDto,
 }
 
 /// Whether members may ask for reach, and on which ports.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[ts(rename = "ReachOffer")]
 pub struct ReachOfferDto {
     offered: bool,
@@ -97,7 +97,7 @@ pub struct ReachOfferDto {
 }
 
 /// `"any"`, or the only ports the admin allows.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum OfferedPorts {
     Any(#[ts(type = "\"any\"")] String),
@@ -117,7 +117,7 @@ impl From<&ReachSettings> for ReachOfferDto {
 }
 
 /// Whether members may expose ports outside the home network.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "PublicOffer")]
 pub struct PublicOfferDto {
@@ -171,36 +171,36 @@ impl CatalogDto {
     }
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 pub struct SandboxSsh {
-    username: SshUsername,
+    pub username: SshUsername,
     #[serde(flatten)]
-    endpoint: SshEndpoint,
+    pub endpoint: SshEndpoint,
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Sandbox")]
 pub struct SandboxDto {
-    name: SandboxName,
+    pub name: SandboxName,
     /// A catalog image's key, or the image its owner named, written out in full.
-    image: String,
-    size: SizeKey,
-    is_default: bool,
+    pub image: String,
+    pub size: SizeKey,
+    pub is_default: bool,
     #[serde(flatten)]
-    status: SandboxStatus,
-    ssh: SandboxSsh,
-    created_at: DateTime<Utc>,
+    pub status: SandboxStatus,
+    pub ssh: SandboxSsh,
+    pub created_at: DateTime<Utc>,
     /// Runs without the latest change to its setup, which a restart applies.
-    stale_setup: bool,
+    pub stale_setup: bool,
     /// When `corral delete` inside it scheduled its deletion for, unless its owner cancels.
-    delete_at: Option<DateTime<Utc>>,
+    pub delete_at: Option<DateTime<Utc>>,
     /// What its first start clones into its home.
-    repository: Option<Repository>,
+    pub repository: Option<Repository>,
     /// Where the home network reaches it, when it asks to be.
-    reach: Option<ReachDto>,
+    pub reach: Option<ReachDto>,
     /// What it exposes outside the home network.
-    exposures: ExposuresDto,
+    pub exposures: ExposuresDto,
 }
 
 impl SandboxDto {
@@ -238,15 +238,15 @@ impl SandboxDto {
 }
 
 /// The ports a sandbox exposes outside the home network.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Exposures")]
 pub struct ExposuresDto {
-    ports: Vec<ExposedPort>,
+    pub ports: Vec<ExposedPort>,
     /// Where the private network reaches it, through WARP.
-    private_address: Option<String>,
+    pub private_address: Option<String>,
     /// Runs without the connector that public reach gives every sandbox, which a restart adds.
-    needs_restart: bool,
+    pub needs_restart: bool,
 }
 
 impl ExposuresDto {
@@ -259,19 +259,19 @@ impl ExposuresDto {
     }
 }
 
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 pub struct ExposedPort {
-    port: Port,
-    kind: ExposureKind,
-    hostname: Option<String>,
-    origin: Option<OriginDto>,
+    pub port: Port,
+    pub kind: ExposureKind,
+    pub hostname: Option<String>,
+    pub origin: Option<OriginDto>,
     /// An HTTPS origin whose certificate goes unchecked.
-    insecure: bool,
-    audience: Option<AudienceDto>,
+    pub insecure: bool,
+    pub audience: Option<AudienceDto>,
     /// Not set up on the tunnel yet, or not yet taken off it.
-    pending: bool,
+    pub pending: bool,
     /// Being taken off the tunnel.
-    removing: bool,
+    pub removing: bool,
 }
 
 impl From<&Exposure> for ExposedPort {
@@ -424,18 +424,18 @@ impl From<ConnectorState> for ConnectorDto {
 }
 
 /// The ports a sandbox asks to be reached on, and the address and ports the platform has in force.
-#[derive(Serialize, TS)]
+#[derive(Serialize, Deserialize, TS)]
 #[ts(rename = "Reach")]
 pub struct ReachDto {
     /// What its next start applies; `null` once removed, while the reach in force lasts until then.
-    requested: Option<Vec<Port>>,
+    pub requested: Option<Vec<Port>>,
     /// The ports the home network reaches it on now.
-    ports: Vec<Port>,
-    address: Option<String>,
+    pub ports: Vec<Port>,
+    pub address: Option<String>,
     /// Asked for, with no address yet.
-    pending: bool,
+    pub pending: bool,
     /// Runs without the latest change to its reach, which a restart applies.
-    stale: bool,
+    pub stale: bool,
 }
 
 impl From<SandboxReach> for ReachDto {

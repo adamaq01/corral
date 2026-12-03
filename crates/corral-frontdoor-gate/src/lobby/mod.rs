@@ -1,6 +1,7 @@
 //! The lobby: where a connection to a sandbox that does not exist yet chooses how it is made,
 //! then continues into it on the same channel. A terminal gets an installer, full screen or on
-//! lines; `corral-new` reads a spec on stdin, for scripts.
+//! lines; `corral-new` reads a spec on stdin, for scripts. The console runs on its terminal loop
+//! too.
 
 mod backend;
 mod installer;
@@ -19,12 +20,16 @@ use futures_util::stream::FuturesUnordered;
 use russh::{ChannelId, ChannelMsg};
 use tracing::warn;
 
-pub(crate) use script::{is_script, run as script};
+pub(crate) use self::keys::Key;
+pub(crate) use self::lines::{Lines, Shown};
+pub(crate) use self::program::{Outcome, Program, Run, Running};
+pub(crate) use self::screen::picked;
+#[cfg(test)]
+pub(crate) use self::screen::tests::drawn_at;
+pub(crate) use script::{is_console, is_script, run as script};
 pub(crate) use words::LEFT;
 
 use self::installer::{Installer, InstallerRun};
-use self::lines::Lines;
-use self::program::{Outcome, Program, Run};
 use self::screen::Screen;
 use crate::api::Entered;
 use crate::bridge::Bridge;
@@ -78,6 +83,38 @@ pub(crate) async fn interactive(
     };
     let mut installer = Installer::new(offer);
     let runner = InstallerRun::new(link.clone());
+    match on_terminal(
+        &mut installer,
+        &runner,
+        link,
+        id,
+        terminal,
+        env,
+        from_client,
+    )
+    .await
+    {
+        None => Passed::Gone,
+        Some(Outcome::Left) => Passed::Left,
+        Some(Outcome::Made) => match runner.entered() {
+            Ok(bridge) => Passed::Reached(bridge),
+            Err(reason) => Passed::Refused(reason),
+        },
+    }
+}
+
+/// Runs `program` on the client's terminal until it is done: on lines when the terminal cannot
+/// draw a full screen, as with `TERM=dumb` or no terminal at all, and without colors under
+/// `NO_COLOR`. None when the client closes the channel first.
+pub(crate) async fn on_terminal<P: Program, R: Run<P>>(
+    program: &mut P,
+    runner: &R,
+    link: &Link,
+    id: ChannelId,
+    terminal: &mut Terminal,
+    env: &[(String, String)],
+    from_client: &mut FromClient,
+) -> Option<Outcome> {
     let send = move |out: String| async move {
         if !out.is_empty() {
             let _ = link.client.data(id, out).await;
@@ -86,21 +123,12 @@ pub(crate) async fn interactive(
     let color = !env
         .iter()
         .any(|(name, value)| name == "NO_COLOR" && !value.is_empty());
-    let ended = if matches!(terminal.term.as_str(), "" | "dumb") {
-        let lines = Lines::new();
-        run(&mut installer, &runner, lines, terminal, from_client, send).await
+    if matches!(terminal.term.as_str(), "" | "dumb") {
+        run(program, runner, Lines::new(), terminal, from_client, send).await
     } else {
         let (cols, rows) = terminal.size();
         let screen = Screen::new(cols, rows, color);
-        run(&mut installer, &runner, screen, terminal, from_client, send).await
-    };
-    match ended {
-        None => Passed::Gone,
-        Some(Outcome::Left) => Passed::Left,
-        Some(Outcome::Made) => match runner.entered() {
-            Ok(bridge) => Passed::Reached(bridge),
-            Err(reason) => Passed::Refused(reason),
-        },
+        run(program, runner, screen, terminal, from_client, send).await
     }
 }
 

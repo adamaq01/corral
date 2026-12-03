@@ -8,6 +8,7 @@ mod bridge;
 mod client;
 mod config;
 mod connection;
+mod console;
 mod herdr;
 pub mod host_key;
 mod limits;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::http::request::Parts;
 use cookie::Key;
 use corral_core::app::{Accounts, Keys, Sandboxes, Settings, Setup};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::ApiError;
@@ -28,7 +28,7 @@ pub struct Api {
 }
 
 /// Where people point their SSH client.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SshEndpoint {
     pub host: String,
     pub port: u16,

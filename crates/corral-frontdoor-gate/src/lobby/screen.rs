@@ -67,7 +67,7 @@ impl<P: Program> View<P> for Screen<P> {
     }
 }
 
-fn picked() -> Style {
+pub(crate) fn picked() -> Style {
     Style::new()
         .add_modifier(Modifier::REVERSED | Modifier::BOLD)
         .fg(Color::Cyan)
@@ -365,19 +365,24 @@ pub(crate) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use super::render;
     use crate::lobby::installer::tests::{offer, reaching};
     use crate::lobby::installer::{Event, Field, Installer, Phase, Step};
     use crate::lobby::keys::Key;
+    use crate::lobby::program::Program;
 
     /// The screen at 80x24, line by line.
     pub(crate) fn drawn(installer: &Installer) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| render(installer, frame)).unwrap();
+        drawn_at(installer, 80, 24)
+    }
+
+    /// A program's screen at `cols` by `rows`, line by line.
+    pub(crate) fn drawn_at<P: Program>(program: &P, cols: u16, rows: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        terminal.draw(|frame| program.render(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        (0..24)
+        (0..rows)
             .map(|y| {
-                (0..80)
+                (0..cols)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
                     .trim_end()
