@@ -32,7 +32,7 @@ struct Line {
     to_core: ChildStdin,
     from_core: ChildStdout,
     read: Vec<u8>,
-    /// What came on channel 0 that answered none of the calls waited on.
+    /// What came on channel 0 that no wait for an answer took.
     others: Vec<Value>,
 }
 
@@ -92,8 +92,11 @@ impl Line {
         self.to_core.write_all(bytes).await.unwrap();
     }
 
-    /// The answer to the call `id`.
+    /// The answer to the call `id`, which may have come while another was waited on.
     async fn answer(&mut self, id: u64) -> Value {
+        if let Some(at) = self.others.iter().position(|other| other["id"] == id) {
+            return self.others.remove(at);
+        }
         loop {
             let (channel, _, payload) = self.frame().await;
             if channel != 0 {
