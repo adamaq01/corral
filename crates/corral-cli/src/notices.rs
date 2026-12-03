@@ -1,9 +1,12 @@
 //! What the overlay has to tell the sandbox user about the sandbox's last start, such as a home
 //! file `corral-init` could not write or how the first start's clone went, one line each, which
-//! `corral-shell` and `corral status` show. The file is absent when there is nothing.
+//! `corral-shell` and `corral status` show. The file is absent when there is nothing. Each line is
+//! in the start's log too.
 
 use std::io::Write;
 use std::path::Path;
+
+use crate::log;
 
 const PATH: &str = ".config/corral/notices";
 
@@ -17,8 +20,16 @@ pub fn read(home: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Adds `line` after the notices `corral-init` wrote at this start.
-pub fn append(home: &Path, line: &str) -> std::io::Result<()> {
+/// Adds `line`, without the user or password of any URL in it, after the notices `corral-init`
+/// wrote at this start, and says it in the start's log.
+pub fn record(home: &Path, line: &str) {
+    log::init(&format!("notice: {line}"));
+    if let Err(error) = append(home, &log::without_userinfo(line)) {
+        log::init(&format!("cannot add that notice to ~/{PATH}: {error}"));
+    }
+}
+
+fn append(home: &Path, line: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
