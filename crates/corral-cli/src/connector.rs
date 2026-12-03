@@ -1,9 +1,10 @@
 //! `corral connector`, run beside a sandbox in a container of its own that shares the sandbox's
 //! network: it asks Corral for the sandbox's tunnel with the sandbox's own token and keeps
-//! `cloudflared` running for it.
+//! `cloudflared` running for it, saying in its container's log what it learns and does.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::client::{Client, Corral};
+use crate::log;
 use crate::sandbox_file::SandboxFile;
 
 /// Where the engine puts the sandbox's own token file in the connector's container.
@@ -20,17 +22,20 @@ const ASK: &str = "/api/sandbox/connector";
 /// The longest a step waits, so that a `cloudflared` that ended is seen within it.
 const WATCH: Duration = Duration::from_secs(1);
 
-/// How often the connector asks Corral, and how long after `cloudflared` ended it runs it again.
+/// How often the connector asks Corral, how long after `cloudflared` ended it runs it again, and
+/// how long it keeps quiet about asking Corral still failing for a reason it said.
 pub struct Cadence {
     pub without_tunnel: Duration,
     pub with_tunnel: Duration,
     pub restart: Duration,
+    pub repeat_failure: Duration,
 }
 
 pub const CADENCE: Cadence = Cadence {
     without_tunnel: Duration::from_secs(15),
     with_tunnel: Duration::from_mins(1),
     restart: Duration::from_secs(5),
+    repeat_failure: Duration::from_mins(5),
 };
 
 /// Runs until its container stops, unless the sandbox file at `file` cannot be read.
@@ -38,12 +43,23 @@ pub fn run(file: &Path, path: &OsStr) -> ExitCode {
     let file = match SandboxFile::read_at(file) {
         Ok(file) => file,
         Err(message) => {
-            eprintln!("corral connector: {message}");
+            say(&mut std::io::stderr(), &message);
             return ExitCode::FAILURE;
         }
     };
+    say(
+        &mut std::io::stderr(),
+        &format!(
+            "serves the sandbox {}, asking Corral at {} every {}s while it has no tunnel and \
+             every {}s while it has one",
+            file.sandbox,
+            file.api,
+            CADENCE.without_tunnel.as_secs(),
+            CADENCE.with_tunnel.as_secs()
+        ),
+    );
     let corral = Client::new(&file);
-    let mut connector = Connector::new(path, CADENCE);
+    let mut connector = Connector::new(path, CADENCE, std::io::stderr());
     loop {
         let wait = connector.step(&corral, Instant::now());
         std::thread::sleep(wait);
@@ -54,6 +70,7 @@ pub fn run(file: &Path, path: &OsStr) -> ExitCode {
 #[serde(rename_all = "camelCase")]
 struct Answer {
     token: Option<String>,
+    private_address: Option<String>,
     ingress_version: u64,
 }
 
@@ -93,21 +110,38 @@ impl Drop for Supervised {
     }
 }
 
-struct Connector {
+/// Asking Corral failing since it last answered.
+struct Failing {
+    said: Vec<String>,
+    /// When the connector last said something of it.
+    at: Instant,
+}
+
+struct Connector<L> {
     /// Where `cloudflared` is found.
     path: OsString,
     cadence: Cadence,
     next_ask: Option<Instant>,
     tunnel: Option<Supervised>,
+    /// Whether Corral answered yet, so whether the connector said if there is a tunnel.
+    answered: bool,
+    private_address: Option<String>,
+    failing: Option<Failing>,
+    /// Standard error, beside `cloudflared`'s own output, but for tests.
+    log: L,
 }
 
-impl Connector {
-    fn new(path: &OsStr, cadence: Cadence) -> Self {
+impl<L: Write> Connector<L> {
+    fn new(path: &OsStr, cadence: Cadence, log: L) -> Self {
         Self {
             path: path.to_owned(),
             cadence,
             next_ask: None,
             tunnel: None,
+            answered: false,
+            private_address: None,
+            failing: None,
+            log,
         }
     }
 
@@ -116,8 +150,13 @@ impl Connector {
     fn step(&mut self, corral: &impl Corral, now: Instant) -> Duration {
         if self.next_ask.is_none_or(|at| at <= now) {
             match ask(corral) {
-                Ok(answer) => self.follow(answer, now),
-                Err(message) => eprintln!("corral connector: {message}"),
+                Ok(answer) => {
+                    if self.failing.take().is_some() {
+                        say(&mut self.log, "Corral answers again");
+                    }
+                    self.follow(answer, now);
+                }
+                Err(why) => self.failed(why, now),
             }
             let every = if self.tunnel.is_some() {
                 self.cadence.with_tunnel
@@ -134,19 +173,59 @@ impl Connector {
             .fold(WATCH, Duration::min)
     }
 
+    /// Says why asking Corral failed the first time it fails for that reason since Corral last
+    /// answered, and that it still fails once that went unsaid for the cadence's repeat.
+    fn failed(&mut self, why: String, now: Instant) {
+        let failing = self.failing.get_or_insert_with(|| Failing {
+            said: Vec::new(),
+            at: now,
+        });
+        if !failing.said.contains(&why) {
+            say(&mut self.log, &format!("asking Corral fails: {why}"));
+            failing.said.push(why);
+            failing.at = now;
+        } else if failing.at + self.cadence.repeat_failure <= now {
+            say(
+                &mut self.log,
+                &format!("asking Corral is still failing: {why}"),
+            );
+            failing.at = now;
+        }
+    }
+
     fn follow(&mut self, answer: Answer, now: Instant) {
+        if answer.private_address != self.private_address {
+            let said = answer.private_address.as_ref().map_or_else(
+                || "the sandbox's private address is gone".to_owned(),
+                |address| format!("the sandbox's private address is {address}"),
+            );
+            say(&mut self.log, &said);
+            self.private_address = answer.private_address;
+        }
         let wanted = answer.token.map(|token| Tunnel {
             token,
             ingress_version: answer.ingress_version,
         });
-        if self.tunnel.as_ref().map(|running| &running.tunnel) == wanted.as_ref() {
+        let running = self.tunnel.as_ref().map(|supervised| &supervised.tunnel);
+        let change = match (running, &wanted) {
+            (None, None) if self.answered => None,
+            (None, None) => Some("the sandbox has no tunnel yet"),
+            (Some(running), Some(wanted)) if running == wanted => None,
+            (None, Some(_)) => Some("a tunnel token arrives"),
+            (Some(_), None) => Some("the sandbox's tunnel is gone, so cloudflared ends"),
+            (Some(running), Some(wanted)) if running.token != wanted.token => {
+                Some("a new tunnel token arrives, so cloudflared runs again")
+            }
+            (Some(_), Some(_)) => Some("the tunnel's ingress changes, so cloudflared runs again"),
+        };
+        self.answered = true;
+        let Some(change) = change else {
             return;
-        }
-        if self.tunnel.take().is_some() {
-            eprintln!("corral connector: the tunnel changed, so cloudflared ended");
-        }
+        };
+        say(&mut self.log, change);
+        drop(self.tunnel.take());
         self.tunnel = wanted.map(|tunnel| Supervised {
-            run: spawn(&self.path, &tunnel, now, &self.cadence),
+            run: spawn(&self.path, &tunnel, now, &self.cadence, &mut self.log),
             tunnel,
         });
     }
@@ -162,14 +241,23 @@ impl Connector {
                     Ok(Some(status)) => status.to_string(),
                     Err(error) => error.to_string(),
                 };
-                eprintln!(
-                    "corral connector: cloudflared ended ({ended}); it runs again in {}s",
-                    self.cadence.restart.as_secs()
+                say(
+                    &mut self.log,
+                    &format!(
+                        "cloudflared ends ({ended}); it runs again in {}s",
+                        self.cadence.restart.as_secs()
+                    ),
                 );
                 supervised.run = Run::Ended(now);
             }
             Run::Ended(at) if *at + self.cadence.restart <= now => {
-                supervised.run = spawn(&self.path, &supervised.tunnel, now, &self.cadence);
+                supervised.run = spawn(
+                    &self.path,
+                    &supervised.tunnel,
+                    now,
+                    &self.cadence,
+                    &mut self.log,
+                );
             }
             Run::Ended(_) => {}
         }
@@ -194,7 +282,13 @@ fn ask(corral: &impl Corral) -> Result<Answer, String> {
 
 /// `cloudflared` for `tunnel`, its output on the connector's standard error. The token goes in
 /// `TUNNEL_TOKEN`, since any process that sees `cloudflared` can read its command line.
-fn spawn(path: &OsStr, tunnel: &Tunnel, now: Instant, cadence: &Cadence) -> Run {
+fn spawn(
+    path: &OsStr,
+    tunnel: &Tunnel,
+    now: Instant,
+    cadence: &Cadence,
+    out: &mut impl Write,
+) -> Run {
     let output = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
@@ -208,20 +302,30 @@ fn spawn(path: &OsStr, tunnel: &Tunnel, now: Instant, cadence: &Cadence) -> Run 
         .spawn();
     match spawned {
         Ok(child) => {
-            eprintln!(
-                "corral connector: cloudflared runs, ingress version {}",
-                tunnel.ingress_version
+            say(
+                out,
+                &format!(
+                    "cloudflared runs, ingress version {}",
+                    tunnel.ingress_version
+                ),
             );
             Run::Running(child)
         }
         Err(error) => {
-            eprintln!(
-                "corral connector: cannot run cloudflared ({error}); it runs again in {}s",
-                cadence.restart.as_secs()
+            say(
+                out,
+                &format!(
+                    "cannot run cloudflared ({error}); it runs again in {}s",
+                    cadence.restart.as_secs()
+                ),
             );
             Run::Ended(now)
         }
     }
+}
+
+fn say(out: &mut impl Write, text: &str) {
+    log::write(out, "corral connector", text);
 }
 
 #[cfg(test)]
@@ -368,11 +472,20 @@ exec sleep 300
         start + Duration::from_millis(millis)
     }
 
+    /// The lines the connector logged since this was last asked.
+    fn said(connector: &mut Connector<Vec<u8>>) -> Vec<String> {
+        String::from_utf8(std::mem::take(&mut connector.log))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     #[test]
     fn a_tunnel_runs_cloudflared_with_its_token() {
         let bin = bin("runs");
         let corral = Fake::answering(tunnel("token-one", 1));
-        let mut connector = Connector::new(bin.as_os_str(), CADENCE);
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
         let start = Instant::now();
         let wait = connector.step(&corral, start);
         assert_eq!(corral.asked.get(), 1);
@@ -401,7 +514,7 @@ exec sleep 300
     fn it_asks_every_15_seconds_without_a_tunnel_and_every_60_with_one() {
         let bin = bin("cadence");
         let corral = Fake::answering(no_tunnel());
-        let mut connector = Connector::new(bin.as_os_str(), CADENCE);
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
         let start = Instant::now();
         connector.step(&corral, start);
         assert_eq!(
@@ -427,7 +540,7 @@ exec sleep 300
     fn a_changed_token_or_ingress_version_runs_cloudflared_again() {
         let bin = bin("changes");
         let corral = Fake::answering(tunnel("token-one", 1));
-        let mut connector = Connector::new(bin.as_os_str(), CADENCE);
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
         let start = Instant::now();
         connector.step(&corral, start);
         let first = cloudflared(&bin, 1)[0].0;
@@ -451,7 +564,7 @@ exec sleep 300
     fn an_answer_without_a_tunnel_ends_cloudflared() {
         let bin = bin("gone");
         let corral = Fake::answering(tunnel("token-one", 1));
-        let mut connector = Connector::new(bin.as_os_str(), CADENCE);
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
         let start = Instant::now();
         connector.step(&corral, start);
         let running = cloudflared(&bin, 1)[0].0;
@@ -471,7 +584,7 @@ exec sleep 300
         let bin = bin("restart");
         std::fs::write(bin.join("crash"), "").unwrap();
         let corral = Fake::answering(tunnel("token-one", 1));
-        let mut connector = Connector::new(bin.as_os_str(), CADENCE);
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
         let start = Instant::now();
         connector.step(&corral, start);
         let ended = cloudflared(&bin, 1)[0].0;
@@ -502,7 +615,7 @@ exec sleep 300
     fn what_runs_goes_on_while_corral_cannot_answer() {
         let bin = bin("unanswered");
         let corral = Fake::answering(tunnel("token-one", 1));
-        let mut connector = Connector::new(bin.as_os_str(), CADENCE);
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
         let start = Instant::now();
         connector.step(&corral, start);
         let running = cloudflared(&bin, 1)[0].0;
@@ -517,6 +630,132 @@ exec sleep 300
         assert_eq!(corral.asked.get(), 4, "it keeps asking every 60 seconds");
         assert!(alive(running));
         assert_eq!(cloudflared(&bin, 1).len(), 1);
+    }
+
+    #[test]
+    fn it_says_once_that_there_is_no_tunnel_and_each_change_of_the_tunnel_or_address() {
+        let bin = bin("said");
+        let corral = Fake::answering(no_tunnel());
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
+        let start = Instant::now();
+        connector.step(&corral, start);
+        connector.step(&corral, after(start, 15_000));
+        assert_eq!(
+            said(&mut connector),
+            ["corral connector: the sandbox has no tunnel yet"]
+        );
+
+        corral.answer(tunnel("token-one", 1));
+        connector.step(&corral, after(start, 30_000));
+        assert_eq!(
+            said(&mut connector),
+            [
+                "corral connector: the sandbox's private address is 10.96.0.7",
+                "corral connector: a tunnel token arrives",
+                "corral connector: cloudflared runs, ingress version 1",
+            ]
+        );
+        connector.step(&corral, after(start, 90_000));
+        assert_eq!(said(&mut connector), Vec::<String>::new());
+
+        corral.answer(tunnel("token-one", 2));
+        connector.step(&corral, after(start, 150_000));
+        corral.answer(tunnel("token-two", 2));
+        connector.step(&corral, after(start, 210_000));
+        let changes = said(&mut connector);
+        assert_eq!(
+            changes,
+            [
+                "corral connector: the tunnel's ingress changes, so cloudflared runs again",
+                "corral connector: cloudflared runs, ingress version 2",
+                "corral connector: a new tunnel token arrives, so cloudflared runs again",
+                "corral connector: cloudflared runs, ingress version 2",
+            ]
+        );
+        assert!(
+            changes.iter().all(|line| !line.contains("token-")),
+            "{changes:?}"
+        );
+
+        corral.answer(no_tunnel());
+        connector.step(&corral, after(start, 270_000));
+        connector.step(&corral, after(start, 285_000));
+        assert_eq!(
+            said(&mut connector),
+            [
+                "corral connector: the sandbox's private address is gone",
+                "corral connector: the sandbox's tunnel is gone, so cloudflared ends",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failure_to_ask_is_said_once_per_reason_until_corral_answers_again() {
+        let bin = bin("failures");
+        let corral = Fake::answering(no_tunnel());
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
+        let unreachable = "corral connector: asking Corral fails: cannot reach Corral at \
+                           http://corral:8080: connection refused";
+        let start = Instant::now();
+        corral.unreachable();
+        connector.step(&corral, start);
+        connector.step(&corral, after(start, 15_000));
+        assert_eq!(said(&mut connector), [unreachable]);
+
+        corral.refuse(503, json!({"error": "Corral is starting"}));
+        connector.step(&corral, after(start, 30_000));
+        corral.unreachable();
+        connector.step(&corral, after(start, 45_000));
+        corral.refuse(503, json!({"error": "Corral is starting"}));
+        connector.step(&corral, after(start, 60_000));
+        assert_eq!(
+            said(&mut connector),
+            ["corral connector: asking Corral fails: Corral is starting"]
+        );
+
+        corral.answer(no_tunnel());
+        connector.step(&corral, after(start, 75_000));
+        assert_eq!(
+            said(&mut connector),
+            [
+                "corral connector: Corral answers again",
+                "corral connector: the sandbox has no tunnel yet",
+            ]
+        );
+        corral.unreachable();
+        connector.step(&corral, after(start, 90_000));
+        assert_eq!(
+            said(&mut connector),
+            [unreachable],
+            "a new failure is said again"
+        );
+        assert_eq!(corral.asked.get(), 7);
+    }
+
+    #[test]
+    fn a_failure_that_lasts_is_said_again_every_5_minutes() {
+        let bin = bin("still-failing");
+        let corral = Fake::answering(no_tunnel());
+        corral.unreachable();
+        let mut connector = Connector::new(bin.as_os_str(), CADENCE, Vec::new());
+        let start = Instant::now();
+        connector.step(&corral, start);
+        said(&mut connector);
+        for at in (15_000..300_000).step_by(15_000) {
+            connector.step(&corral, after(start, at));
+        }
+        assert_eq!(corral.asked.get(), 20);
+        assert_eq!(said(&mut connector), Vec::<String>::new());
+        let still = "corral connector: asking Corral is still failing: cannot reach Corral at \
+                     http://corral:8080: connection refused";
+        connector.step(&corral, after(start, 300_000));
+        assert_eq!(said(&mut connector), [still]);
+        for at in (315_000..600_000).step_by(15_000) {
+            connector.step(&corral, after(start, at));
+        }
+        assert_eq!(said(&mut connector), Vec::<String>::new());
+        connector.step(&corral, after(start, 600_000));
+        assert_eq!(said(&mut connector), [still]);
     }
 
     #[test]

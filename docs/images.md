@@ -229,7 +229,37 @@ the tunnel's ingress changes. `cloudflared` reaches a private port at the sandbo
 address, which the engine gives: the sandbox container's own address on Docker, and the cluster
 address of the Service `<id>-private` on Kubernetes. An answer without a tunnel ends
 `cloudflared`, and the connector keeps asking. While Corral does not answer, what runs keeps
-running. The connector never prints a token.
+running.
+
+## Logs
+
+`corral-init` and the connector write a line to standard error, the container's log, for each
+thing they do. Each line starts with `corral-init:` or `corral connector:`, and says one of these
+things:
+
+- `corral-init` gives how many home files it writes, the agents' files and the `corral` skill's
+  files it writes, and `ready for sessions` once it is done. At the first start it also gives the
+  dotfiles' URL before it checks them out, and the repository's URL and directory before it clones
+  it. Each line it adds to the notices is in the log too, after `notice:`, so a failed clone gives
+  git's reason there as its notice does.
+- The connector gives the sandbox it serves and how often it asks Corral when it starts. It then
+  gives each change in Corral's answers: that the sandbox has no tunnel yet, a tunnel token that
+  arrives, a token or an ingress that changes, a tunnel that goes, and the sandbox's private
+  address as it arrives or goes. It says when `cloudflared` runs and when it ends. When asking
+  Corral fails, it gives the reason once per reason, says that it is still failing at most every
+  5 minutes, and says when Corral answers again.
+
+No line holds a token or any other secret, and a URL in a line has no user or password. Read the
+logs with the engine's command. The Kubernetes commands below are for a release named `corral`,
+whose sandbox namespace is `corral-sandboxes`:
+
+| Engine | `corral-init` | The connector |
+| --- | --- | --- |
+| Docker | `docker logs corral-<id>` | `docker logs corral-<id>-connector` |
+| Kubernetes | `kubectl --namespace corral-sandboxes logs <id> -c corral-init` | `kubectl --namespace corral-sandboxes logs <id> -c connector` |
+
+The notices are the member's view of the same start, in `corral status` and at an interactive
+login.
 
 ## Baking the overlay in
 

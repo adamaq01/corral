@@ -6,6 +6,7 @@ mod client;
 mod command;
 mod connector;
 mod first_start;
+mod log;
 mod notices;
 mod sandbox_file;
 mod session_env;
@@ -45,9 +46,7 @@ fn main() -> ExitCode {
                 Path::new(session_env::PATH),
                 Path::new(agents::SKILL),
             ) {
-                if let Err(error) = notices::append(&home, &notice) {
-                    eprintln!("corral agents-apply: cannot add to the notices ({error}): {notice}");
-                }
+                notices::record(&home, &notice);
             }
             return ExitCode::SUCCESS;
         }

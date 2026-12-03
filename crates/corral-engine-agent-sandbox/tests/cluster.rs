@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use corral_core::domain::{
@@ -154,17 +154,7 @@ impl Cluster {
     /// An SSH session the way the gate opens one: OpenSSH to `corral-sshd`, run in the sandbox
     /// through the engine's stream, here behind a local port.
     async fn ssh_session(&self, id: &SandboxId, command: &str) -> Child {
-        let key =
-            std::env::temp_dir().join(format!("corral-cluster-test-{}", uuid::Uuid::new_v4()));
-        let made = std::process::Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&key)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-        let public: Vec<&str> = public.split_whitespace().take(2).collect();
-        let public = public.join(" ");
+        let (key, public) = key_pair();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (streams, id) = (self.streams.clone(), id.clone());
@@ -306,6 +296,7 @@ async fn lifecycle(cluster: Arc<Cluster>, id: SandboxId) {
     sessions_run_as_the_sandbox_user_with_their_variables(&cluster, &id).await;
     sleep_keeps_home_and_wake_applies_new_env(&cluster, &id).await;
     stop_then_start_applies_new_env(&cluster, &id).await;
+    a_stream_into_the_pod_ends_when_the_pod_is_replaced(&cluster, &id).await;
     a_wake_while_stopping_lets_the_stop_finish(&cluster, &id).await;
 }
 
@@ -446,6 +437,34 @@ async fn stop_then_start_applies_new_env(cluster: &Cluster, id: &SandboxId) {
     );
     assert_eq!(home_file(cluster, id).await, "three");
     assert_eq!(cluster.home_marker(id).await, "kept\n");
+}
+
+async fn a_stream_into_the_pod_ends_when_the_pod_is_replaced(cluster: &Cluster, id: &SandboxId) {
+    let before = cluster.pod_uid(id).await.unwrap();
+    let (_, public) = key_pair();
+    let argv = ["/opt/corral/libexec/corral-sshd", public.as_str()];
+    let mut stream = cluster.streams.open(id, &argv).await.unwrap().compat();
+    let mut banner = [0; 8];
+    stream.read_exact(&mut banner).await.unwrap();
+    assert_eq!(&banner, b"SSH-2.0-");
+    let reading = tokio::spawn(async move {
+        let ended = stream.read_to_end(&mut Vec::new()).await.map(drop);
+        (Instant::now(), ended)
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!reading.is_finished(), "the stream ended on its own");
+
+    let restarted = Instant::now();
+    cluster.engine.stop(id).await.unwrap();
+    cluster.wake(id, &[("FOO_TOKEN", "three")]).await;
+    assert_ne!(cluster.pod_uid(id).await.unwrap(), before);
+    let (ended, how) = tokio::time::timeout(Duration::from_mins(1), reading)
+        .await
+        .expect("the stream was still open a minute after the restart")
+        .unwrap();
+    let after = ended.duration_since(restarted);
+    eprintln!("the stream ended {after:?} after the restart began: {how:?}");
+    assert!(after <= Duration::from_secs(15), "it ended {after:?} after");
 }
 
 // An SSH client that reconnects as soon as its session drops, as Herdr does, wakes the sandbox
@@ -1019,6 +1038,22 @@ async fn private_address(cluster: &Cluster, id: &SandboxId) -> std::net::Ipv4Add
     )
     .await;
     address
+}
+
+/// A key made for one session: its private key's path, and its public key as `corral-sshd` takes
+/// it.
+fn key_pair() -> (std::path::PathBuf, String) {
+    let key = std::env::temp_dir().join(format!("corral-cluster-test-{}", uuid::Uuid::new_v4()));
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let public: Vec<&str> = public.split_whitespace().take(2).collect();
+    let public = public.join(" ");
+    (key, public)
 }
 
 fn fact<'a>(inspection: &'a Inspection, label: &str) -> Option<&'a str> {

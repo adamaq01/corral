@@ -1,8 +1,9 @@
 //! `corral first-start dotfiles` and `corral first-start repository`, which `corral-init` runs at
 //! the sandbox's first start: the first checks out the dotfiles the setup names into the home,
 //! after the home files, which `corral-init` then writes again; the second clones the repository
-//! the sandbox was made with into the home. Each runs the image's own `git` and adds how it went
-//! to the notices. Nothing either meets keeps the sandbox from starting.
+//! the sandbox was made with into the home. Each runs the image's own `git`, saying in the start's
+//! log what it runs git for, and adds how it went to the notices. Nothing either meets keeps the
+//! sandbox from starting.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
@@ -15,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group};
 
-use crate::notices;
 use crate::sandbox_file::{Repository, SandboxFile};
+use crate::{log, notices};
 
 pub const TIMEOUT: Duration = Duration::from_mins(5);
 const POLL: Duration = Duration::from_millis(100);
@@ -48,14 +49,7 @@ pub fn run(part: Part, home: &Path, path: &OsStr, timeout: Duration) {
             .map(|repository| clone(home, &repository, path, timeout)),
     };
     if let Some(said) = said {
-        tell(home, &said);
-    }
-}
-
-fn tell(home: &Path, said: &str) {
-    let said = without_userinfo(said);
-    if let Err(error) = notices::append(home, &said) {
-        eprintln!("corral first-start: cannot add to the notices ({error}): {said}");
+        notices::record(home, &said);
     }
 }
 
@@ -102,6 +96,10 @@ fn check_out(
         .arg(work_tree)
         .args(["checkout", "-f"]);
     let clone = clone_command(dotfiles, &["--bare"], &bare);
+    log::init(&format!(
+        "checks out the dotfiles from {} into the home",
+        dotfiles.url
+    ));
     run_git(home, clone, path, timeout)
         .and_then(|()| run_git(home, checkout, path, timeout))
         .map_err(|failure| {
@@ -121,6 +119,7 @@ fn clone(home: &Path, repository: &Repository, path: &OsStr, timeout: Duration) 
     if target.symlink_metadata().is_ok() {
         return format!("~/{directory} already exists, so {url} was not cloned");
     }
+    log::init(&format!("clones {url} into ~/{directory}"));
     let cloned = run_git(home, clone_command(repository, &[], &target), path, timeout);
     if cloned.is_err() {
         let _ = std::fs::remove_dir_all(&target);
@@ -215,41 +214,6 @@ fn why_git_failed(output: &mut File, status: ExitStatus) -> String {
             || format!("git ended with {status}"),
             |line| (*line).to_owned(),
         )
-}
-
-/// `text` with the user, and any password, taken out of each URL in it, and the login out of each
-/// `user:password@host:path` address, keeping the user of `user@host:path`.
-fn without_userinfo(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        let end = rest
-            .find(|c: char| c == '\'' || c == '"' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        let (word, tail) = rest.split_at(end);
-        shown.push_str(&word_without_userinfo(word));
-        let delimiter = tail.chars().next().map_or(0, char::len_utf8);
-        shown.push_str(&tail[..delimiter]);
-        rest = &tail[delimiter..];
-    }
-    shown
-}
-
-fn word_without_userinfo(word: &str) -> String {
-    if let Some((scheme, after)) = word.split_once("://") {
-        let (authority, path) = after.split_at(after.find('/').unwrap_or(after.len()));
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        return format!("{scheme}://{host}{path}");
-    }
-    let head = word.split('/').next().unwrap_or_default();
-    match head.rsplit_once('@') {
-        Some((login, host)) if login.contains(':') && host.contains(':') => {
-            word[login.len() + 1..].to_owned()
-        }
-        _ => word.to_owned(),
-    }
 }
 
 #[cfg(test)]

@@ -36,6 +36,7 @@ fail() {
 }
 
 base=
+installs_skill="corral-init: installs the corral skill at ~/.claude/skills/corral/SKILL.md and ~/.agents/skills/corral/SKILL.md"
 check() {
   if [[ "$3" != "$2" ]]; then
     fail "$base: $1: expected [$2], got [$3]"
@@ -121,15 +122,19 @@ bash_of() {
       done'
 }
 
-# As the Kubernetes engine's init container prepares a pod: the account files it mounts.
+# As the Kubernetes engine's init container prepares a pod: what it logs, and the account files
+# it mounts.
 check_prepare() {
-  check "the Kubernetes init container writes the sandbox user into the account files" \
-    "sandbox:x:1000:1000:Corral sandbox:/home/sandbox:/opt/corral/bin/corral-shell" \
+  check "the Kubernetes init container logs its start and writes the sandbox user into the account files" \
+    "corral-init: writes no home files
+$installs_skill
+corral-init: ready for sessions
+sandbox:x:1000:1000:Corral sandbox:/home/sandbox:/opt/corral/bin/corral-shell" \
     "$(docker run --rm --user 0 --entrypoint /opt/corral/bin/sh \
       --mount "type=image,source=$overlay,target=/opt/corral" \
       --mount "type=tmpfs,destination=/home/sandbox,tmpfs-mode=0777" "$base" -c '
         /opt/corral/bin/busybox mkdir /tmp/accounts
-        /opt/corral/bin/corral-init prepare /tmp/accounts >/dev/null
+        /opt/corral/bin/corral-init prepare /tmp/accounts 2>&1 >/dev/null
         /opt/corral/bin/busybox grep ^sandbox: /tmp/accounts/passwd')"
 }
 
@@ -143,6 +148,11 @@ check_base() {
 MANIFEST
   start_server "$base"
   check_prepare
+  check "a start logs how many home files it writes, each notice, the skill it installs, and that it is ready" \
+    "corral-init: writes 2 home files
+corral-init: notice: $(ssh_run 'cat ~/.config/corral/notices')
+$installs_skill
+corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
 
   check "a session runs as the sandbox user, uid 1000" "sandbox 1000" "$(ssh_run 'echo "$(id -un) $(id -u)"')"
   check "uid 1000 is the sandbox user alone" "sandbox" \
@@ -201,6 +211,9 @@ MANIFEST
 second
 plain" "$(ssh_run 'cat ~/kept; cat ~/".config/corral test/secret"; echo; cat ~/notes.txt')"
   check "nothing to report leaves no notices" absent "$(ssh_run 'test -e ~/.config/corral/notices || echo absent')"
+  check "a start with nothing to report and the skill in place logs the home files and that it is ready" \
+    "corral-init: writes 3 home files
+corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
 
   stage_home_files third <<'MANIFEST'
 0 0600 .config/corral test/secret
@@ -270,9 +283,17 @@ Cloned file:///srv/repo.git into ~/repo" \
 
   stage_repository https://nowhere.invalid/x.git
   start_server "$with_git"
-  [[ "$(ssh_run 'cat ~/.config/corral/notices')" == "Cloning https://nowhere.invalid/x.git failed: "?* ]] ||
-    fail "$base: the notice of a failed clone: $(ssh_run 'cat ~/.config/corral/notices')"
-  echo "ok - $base: a failed clone is a notice and the sandbox starts"
+  local failed
+  failed=$(ssh_run 'cat ~/.config/corral/notices')
+  [[ "$failed" == "Cloning https://nowhere.invalid/x.git failed: fatal: "?* ]] ||
+    fail "$base: the notice of a failed clone: $failed"
+  echo "ok - $base: a failed clone is a notice with git's reason and the sandbox starts"
+  check "a failed clone logs the URL and the directory, then git's reason as the notice says it" \
+    "corral-init: writes 1 home file
+$installs_skill
+corral-init: clones https://nowhere.invalid/x.git into ~/x
+corral-init: notice: $failed
+corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
   [[ "$(interactive_login | grep -A1 "^At this sandbox's last start:" | tail -n 1)" == \
     "  Cloning https://nowhere.invalid/x.git failed: "?* ]] || fail "$base: the login's notices"
   echo "ok - $base: an interactive login prints the failed clone under the last start"
@@ -307,6 +328,12 @@ check_dotfiles() {
 x
 Dotfiles from file:///srv/dotfiles.git checked out into the home" \
     "$(ssh_run 'cat ~/.bashrc ~/.config/tool/x ~/.config/corral/notices')"
+  check "the first start logs the dotfiles' URL, then how their checkout went" \
+    "corral-init: checks out the dotfiles from file:///srv/dotfiles.git into the home
+corral-init: notice: Dotfiles from file:///srv/dotfiles.git checked out into the home
+corral-init: writes 1 home file
+$installs_skill
+corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
   ssh_run 'echo "# changed" >~/.bashrc && rm ~/.config/tool/x'
   docker rm --force "$server" >/dev/null
   start_server "$with_git" "${dotfiles[@]}"
@@ -387,6 +414,12 @@ args = ["mcp-server-fetch"]' "$(ssh_run 'cat ~/.codex/config.toml')"
     "Applied 1 MCP server to Claude Code, Codex, Pi and oh-my-pi
 Applied the gateway address to Claude Code, Codex, Pi and oh-my-pi" \
     "$(ssh_run 'cat ~/.config/corral/notices')"
+  check "the start logs the agents' files it writes and each notice" \
+    "corral-init: writes 1 home file
+corral-init: writes the agents' files ~/.claude.json, ~/.pi/agent/mcp.json, ~/.omp/agent/mcp.json, ~/.codex/config.toml and ~/.pi/agent/models.json
+corral-init: notice: Applied 1 MCP server to Claude Code, Codex, Pi and oh-my-pi
+corral-init: notice: Applied the gateway address to Claude Code, Codex, Pi and oh-my-pi
+corral-init: ready for sessions" "$(docker logs "$server" 2>&1)"
 
   write_session_env 'SetEnv "FOO_TOKEN=bar"'
   docker rm --force "$server" >/dev/null
@@ -521,6 +554,7 @@ eventually() {
 }
 
 cloudflared_runs() { docker exec "$connector" /bin/busybox cat /cloudflared.runs; }
+asked() { docker exec "$server" grep -c '^GET ' /asked; }
 cloudflared_running() { docker exec "$connector" /bin/busybox ps -o args | grep -c '^/bin/busybox sleep 1000$'; }
 
 # The connector beside a sandbox, as both engines run it: the overlay image's `corral connector`
@@ -547,8 +581,7 @@ done
 body=$(cat /answer)
 printf 'HTTP/1.1 200 OK\r\ncontent-length: %s\r\nconnection: close\r\n\r\n%s' "${#body}" "$body"
 EOF2
-  echo '{"token": "tunnel-token-test", "privateAddress": "10.96.0.9", "ingressVersion": 1}' \
-    >"$dir/sandbox/answer"
+  echo '{"token": null, "privateAddress": null, "ingressVersion": 1}' >"$dir/sandbox/answer"
   chmod 0755 "$dir/sandbox/fake-corral"
   cat >"$dir/connector/libexec/cloudflared" <<'EOF2'
 #!/bin/sh
@@ -571,6 +604,15 @@ EOF2
     docker cp - "$connector:/"
   docker start "$connector" >/dev/null
 
+  local served="corral connector: serves the sandbox main, asking Corral at http://127.0.0.1:8080 every 15s while it has no tunnel and every 60s while it has one
+corral connector: the sandbox has no tunnel yet"
+  check "the connector asks Corral twice without a tunnel" 2 "$(eventually 2 asked 40)"
+  sleep 1
+  check "the connector logs what it serves, and once across two asks that there is no tunnel" \
+    "$served" "$(docker logs "$connector" 2>&1)"
+
+  docker exec "$server" sh -c \
+    'echo "{\"token\": \"tunnel-token-test\", \"privateAddress\": \"10.96.0.9\", \"ingressVersion\": 1}" >/answer'
   check "a tunnel in Corral's answer runs cloudflared with its token" \
     "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" \
     "$(eventually "TUNNEL_TOKEN=tunnel-token-test tunnel --no-autoupdate run" cloudflared_runs 30)"
@@ -578,6 +620,11 @@ EOF2
     "GET /api/sandbox/connector HTTP/1.1
 authorization: Bearer corral_sbx_test" \
     "$(docker exec "$server" head -n 2 /asked | sed 's/^Authorization:/authorization:/')"
+  check "the connector logs the sandbox's private address and the tunnel token's arrival" \
+    "$served
+corral connector: the sandbox's private address is 10.96.0.9
+corral connector: a tunnel token arrives
+corral connector: cloudflared runs, ingress version 1" "$(docker logs "$connector" 2>&1)"
 
   docker exec "$server" sh -c \
     'echo "{\"token\": null, \"privateAddress\": null, \"ingressVersion\": 1}" >/answer'
