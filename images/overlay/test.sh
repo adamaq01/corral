@@ -358,6 +358,7 @@ args = ["mcp-server-fetch"]'
   start_server "$base"
   check "with neither servers nor addresses, no agent file is created" "" \
     "$(ssh_run 'cd ~ && ls -d .claude.json .codex .pi .omp 2>/dev/null; true')"
+  check_skill
 
   ssh_run 'cat >~/.claude.json' <<<'{"numStartups": 3, "mcpServers": {"local": {"command": "local"}}}'
   ssh_run 'mkdir ~/.codex && cat >~/.codex/config.toml' <<<'model = "gpt-5"'
@@ -416,6 +417,22 @@ openai_base_url = "https://mine.example/openai"'
 
   docker rm --force "$server" >/dev/null
   docker volume rm "$volume" >/dev/null
+}
+
+# Each start installs the overlay's corral skill where Claude Code reads skills, and where Codex,
+# Pi and oh-my-pi do, and records both.
+check_skill() {
+  local skill=/opt/corral/share/skills/corral/SKILL.md
+  check "the overlay's skill starts with its name and a description" "---
+name: corral
+description" "$(ssh_run "sed -n '1,3p' $skill" | sed '3s/:.*//')"
+  check "and its frontmatter ends before its body" "---" "$(ssh_run "sed -n 4p $skill")"
+  check "the skill is where Claude Code reads it, and where Codex, Pi and oh-my-pi do" "same
+same" "$(ssh_run "for file in ~/.claude/skills/corral/SKILL.md ~/.agents/skills/corral/SKILL.md; do
+      cmp -s $skill \$file && echo same || echo different; done")"
+  check "agents-applied.json records both" \
+    '[".agents/skills/corral/SKILL.md",".claude/skills/corral/SKILL.md"]' \
+    "$(ssh_run 'cat ~/.config/corral/agents-applied.json' | jq -c '.skills | keys')"
 }
 
 # Corral's API as the sandbox file names it, faked inside the sandbox: each request is answered

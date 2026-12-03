@@ -317,6 +317,8 @@ string, request body, or anything an SSH session carries.
 - The `corral` command in a sandbox (`corral status`, `reach`, `expose`, `unexpose`, `restart`,
   `sleep`, `delete --confirm`) reaches Corral's API at its Service, `http://<release>.<namespace>.svc`, which the
   NetworkPolicy leaves open on the HTTP port.
+- An agent in a sandbox learns what Corral is and what the `corral` command does from the
+  `corral` skill, which every start installs ([docs/images.md](../../../docs/images.md#what-the-overlay-brings)).
 - Users can also name an image of their own once the admin allows it in Settings or
   `catalog.namedImages.enabled` does, from the registries it lists and up to the download size it
   sets. Nodes pull private images with `sandboxes.imagePullSecrets`; Corral reads their sizes

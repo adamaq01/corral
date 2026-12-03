@@ -28,6 +28,8 @@ Every binary in the overlay is static, so it runs whatever libc the image has, o
   for SSH.
 - Herdr's `herdr-core` and `hc`, and the `corral` command (`corral status`, `reach`, `expose`,
   `unexpose`, `restart`, `sleep`, `delete --confirm`).
+- The `corral` skill, which tells the agents in a sandbox what Corral is and what `corral` does
+  (below).
 - Cloudflare's `cloudflared`, for the connector beside every sandbox of a Corral whose public reach
   is on (below). It is in `/opt/corral/libexec`, off the `PATH` of sessions.
 - busybox, whose commands come last on `PATH`, after the image's own, so an image without `ls` or
@@ -74,10 +76,21 @@ TOML is left alone. One line in the notices names the agents that got the server
 that got the address, and one says why for each file they could not be applied to, and for an
 `mcp.json` that is not valid JSON.
 
+Every start also installs the `corral` skill, which the overlay carries at
+`/opt/corral/share/skills/corral/SKILL.md`. It tells an agent that it runs in a Corral sandbox of
+one member, what persists there, how `corral status` and `corral reach` show the sandbox's state,
+reach and notices, what each `corral` command does and when to run it, that the reach and the
+setup are the member's to change, and that it must never read the token in
+`~/.config/corral/sandbox.json`. The start writes it to `~/.claude/skills/corral/SKILL.md`, which
+Claude Code reads, and to `~/.agents/skills/corral/SKILL.md`, which Codex, Pi and oh-my-pi read,
+and records each file's SHA-256 in `agents-applied.json`. A later start replaces a file it wrote
+once the overlay's skill changes, and leaves a file changed in the sandbox as it is, with a line in
+the notices. A file it wrote at a path it no longer installs to is removed, unless it was changed.
+
 The first start, the one that finds no `~/.corral-initialized`, copies the skeleton, writes the
 home files, checks out the setup's dotfiles, if any, writes the home files again, applies the MCP
-servers and addresses, then clones the repository the sandbox was made with, if any, into
-`~/<name>`, the last segment of its URL without `.git`. The dotfiles are the repository
+servers and addresses, installs the skill, then clones the repository the sandbox was made with,
+if any, into `~/<name>`, the last segment of its URL without `.git`. The dotfiles are the repository
 `~/.config/corral-agents/dotfiles.json` names, as `{"url": "...", "branch": "..."}` with `null`
 for the repository's default branch. It is cloned bare into `~/.config/corral-agents/dotfiles.git`,
 which stays, and checked out with the home as its work tree: each of its files replaces what the

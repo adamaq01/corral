@@ -40,7 +40,11 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::AgentsApply => {
-            for notice in agents::apply(&home, Path::new(session_env::PATH)) {
+            for notice in agents::apply(
+                &home,
+                Path::new(session_env::PATH),
+                Path::new(agents::SKILL),
+            ) {
                 if let Err(error) = notices::append(&home, &notice) {
                     eprintln!("corral agents-apply: cannot add to the notices ({error}): {notice}");
                 }

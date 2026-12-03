@@ -208,6 +208,9 @@ The `corral` command acts on the sandbox it runs in:
   home, 10 minutes later. It is refused until you turn it on in your **Account**. Until the
   deletion, the sandbox stays asleep and its page offers **Cancel deletion**.
 
+An agent in the sandbox learns what Corral is and what this command does from the `corral` skill,
+which every start installs ([docs/images.md](../../docs/images.md#what-the-overlay-brings)).
+
 At every start Corral writes `~/.config/corral/sandbox.json`, readable only by the sandbox user,
 with a token that works for that sandbox alone while it runs. The command calls Corral's API at
 `base_url`, so sandboxes must reach that address: with the default port mapping, the host's LAN

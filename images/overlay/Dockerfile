@@ -151,6 +151,7 @@ COPY images/overlay/motd /out/opt/corral/etc/
 RUN chmod 0644 /out/opt/corral/etc/ssh_host_ed25519_key
 COPY --chmod=0440 images/overlay/sudoers /out/opt/corral/etc/sudoers
 COPY images/overlay/skel/ /out/opt/corral/etc/skel/
+COPY images/overlay/skills/ /out/opt/corral/share/skills/
 
 FROM scratch
 COPY --from=build /out/opt/corral/ /
