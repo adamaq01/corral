@@ -32,6 +32,7 @@ function atHostname(port: Port, hostname: string, extra: Partial<ExposedPort> = 
 		insecure: false,
 		audience: 'only-me',
 		share: null,
+		audiencePending: false,
 		pending: false,
 		removing: false,
 		...extra
@@ -47,6 +48,7 @@ function atPrivate(port: Port, extra: Partial<ExposedPort> = {}): ExposedPort {
 		insecure: false,
 		audience: null,
 		share: null,
+		audiencePending: false,
 		pending: false,
 		removing: false,
 		...extra
@@ -103,7 +105,7 @@ type Offers = {
 /**
  * Opens main's page with Corral answering `shown` for it and offering `offers`. Each change of its
  * reach or its exposures is kept and answered with what `answer` last set, which the page then
- * shows.
+ * shows, or with the failure set with it, as when Corral stores a change it then fails to apply.
  */
 async function open(
 	page: Page,
@@ -112,6 +114,7 @@ async function open(
 ) {
 	let current = shown;
 	let next = shown;
+	let failure: string | null = null;
 	const sent: Sent[] = [];
 	const exposed: Exposed[] = [];
 	await page.route('**/api/catalog', async (route) => {
@@ -136,7 +139,9 @@ async function open(
 		const path = new URL(request.url()).pathname;
 		exposed.push({ method: request.method(), path, body: request.postDataJSON() });
 		current = next;
-		return route.fulfill({ json: current });
+		return failure
+			? route.fulfill({ status: 500, json: { error: failure } })
+			: route.fulfill({ json: current });
 	});
 	await page.goto('/sandboxes/main');
 	const card = page
@@ -147,7 +152,10 @@ async function open(
 		card,
 		sent,
 		exposed,
-		answer: (sandbox: Sandbox) => (next = sandbox),
+		answer: (sandbox: Sandbox, failed: string | null = null) => {
+			next = sandbox;
+			failure = failed;
+		},
 		show: async (sandbox: Sandbox) => {
 			current = next = sandbox;
 			await page.reload();
@@ -829,6 +837,43 @@ test("Corral's refusal of a change shows beside its row, and of a share in the d
 	await expect(dialog.getByRole('alert')).toHaveText(refusal.error);
 	await expect(dialog).toBeVisible();
 	await expect(toast(page)).toHaveCount(0);
+});
+
+test('a change Corral stored but has not applied yet says so on the badge, whose menu still works', async ({
+	page
+}) => {
+	const web = atHostname(tcp(8080), 'bob.corral.example');
+	const { card, exposed, answer, show } = await open(page, exposing({ state: 'running' }, [web]), {
+		public: publicOffer
+	});
+	const row = publicPart(card).getByRole('listitem');
+	const audience = audienceOf(card, '8080/tcp');
+	answer(
+		exposing({ state: 'running' }, [{ ...web, audience: 'anyone', audiencePending: true }]),
+		'internal error'
+	);
+	await audience.click();
+	await page.getByRole('menuitemradio', { name: 'Anyone' }).click();
+	await expect(row.getByRole('alert')).toHaveText('internal error');
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Anyone (being updated)');
+	await expect(row).toContainText('Anyone (being updated)');
+
+	answer(exposing({ state: 'running' }, [web]));
+	await audience.click();
+	await expect(page.getByRole('menuitemradio', { name: 'Anyone' })).toBeChecked();
+	await page.getByRole('menuitemradio', { name: 'Only me' }).click();
+	await expect(toast(page)).toContainText('8080/tcp is now open to you');
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Only me');
+	expect(exposed.map(({ body }) => body)).toEqual([
+		{ audience: 'anyone' },
+		{ audience: 'only-me' }
+	]);
+
+	const share: Share = { emails: ['ada@example.com'], groups: ['family'], members: ['eve'] };
+	await show(
+		exposing({ state: 'running' }, [{ ...web, audience: 'people', share, audiencePending: true }])
+	);
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: People (3) (being updated)');
 });
 
 test('a new hostname is shared with People from the expose dialog', async ({ page }) => {

@@ -157,6 +157,10 @@ insecure: boolean, audience: Audience | null,
  */
 share: Share | null,
 /**
+ * Its audience changed and is not on the tunnel yet, which still lets in the one before.
+ */
+audiencePending: boolean,
+/**
  * Not set up on the tunnel yet, or not yet taken off it.
  */
 pending: boolean,

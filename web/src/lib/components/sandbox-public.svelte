@@ -156,7 +156,7 @@
 							{@render audienceMenu(exposed, exposed.audience, label)}
 						{:else}
 							<Badge variant="secondary">
-								{exposed.audience ? audienceLabel(exposed.audience, exposed.share) : 'Through WARP'}
+								{exposed.audience ? audienceLabel(exposed.audience, exposed) : 'Through WARP'}
 							</Badge>
 						{/if}
 						{#if exposed.removing}
@@ -212,7 +212,7 @@
 			disabled={changing === label}
 		>
 			<span class="sr-only">Who may open {label}:</span>
-			{audienceLabel(audience, exposed.share)}
+			{audienceLabel(audience, exposed)}
 			<ChevronDownIcon data-icon="inline-end" />
 		</DropdownMenu.Trigger>
 		<DropdownMenu.Content>

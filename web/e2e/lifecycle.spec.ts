@@ -320,6 +320,7 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 						insecure: false,
 						audience: 'anyone',
 						share: null,
+						audiencePending: false,
 						pending: false,
 						removing: false
 					}

@@ -98,9 +98,17 @@ export const OPEN_TO: Record<Audience, string> = {
 	anyone: 'anyone'
 };
 
-/** Who may open a hostname, as its row says: People with how many it is shared with. */
-export function audienceLabel(audience: Audience, share: Share | null): string {
-	return audience === 'people' && share ? `People (${sharedWith(share)})` : AUDIENCES[audience];
+/**
+ * Who may open a hostname, as its row says: People with how many it is shared with, and whether a
+ * change of that is still being applied.
+ */
+export function audienceLabel(
+	audience: Audience,
+	{ share, audiencePending }: Pick<ExposedPort, 'share' | 'audiencePending'>
+): string {
+	const who =
+		audience === 'people' && share ? `People (${sharedWith(share)})` : AUDIENCES[audience];
+	return audiencePending ? `${who} (being updated)` : who;
 }
 
 function sharedWith(share: Share): number {

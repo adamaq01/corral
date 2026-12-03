@@ -45,6 +45,7 @@ const exposures: Exposures = {
 			insecure: false,
 			audience: null,
 			share: null,
+			audiencePending: false,
 			pending: false,
 			removing: false
 		},
@@ -56,6 +57,7 @@ const exposures: Exposures = {
 			insecure: false,
 			audience: 'only-me',
 			share: null,
+			audiencePending: false,
 			pending: false,
 			removing: false
 		},
@@ -67,6 +69,7 @@ const exposures: Exposures = {
 			insecure: true,
 			audience: 'anyone',
 			share: null,
+			audiencePending: false,
 			pending: true,
 			removing: false
 		}

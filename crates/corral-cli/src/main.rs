@@ -234,7 +234,8 @@ fn reach(sandbox: &Value) -> Option<String> {
 }
 
 /// The `Reach` line when the sandbox has reach, then the `Public` block when it exposes ports:
-/// one line for each, where it is reached and, at a public hostname, who may open it.
+/// one line for each, where it is reached and, at a public hostname, who may open it, and whether
+/// a change of that is still being applied.
 fn reached(sandbox: &Value) -> Vec<String> {
     let exposures = &sandbox["exposures"];
     let public = items(&exposures["ports"])
@@ -255,7 +256,12 @@ fn reached(sandbox: &Value) -> Vec<String> {
                         }
                         _ => "Only me".to_owned(),
                     };
-                    format!("https://{hostname}, port {port}, {audience}")
+                    let updating = if exposure["audiencePending"] == true {
+                        " (being updated)"
+                    } else {
+                        ""
+                    };
+                    format!("https://{hostname}, port {port}, {audience}{updating}")
                 }
                 None => privately(&exposures["privateAddress"], &port),
             };
@@ -844,6 +850,30 @@ mod tests {
              Public      https://adam.corral.example, port 8080/tcp, People (3)\n\
              \x20           https://docs-adam.corral.example, port 8443/tcp, People (1)"
         );
+    }
+
+    #[test]
+    fn status_and_reach_say_when_an_audience_change_is_still_being_applied() {
+        let mut web = at_hostname(8080, "adam.corral.example", "anyone", false);
+        web["audiencePending"] = json!(true);
+        let mut docs = at_hostname(8443, "docs-adam.corral.example", "people", false);
+        docs["share"] = serde_json::from_str(FAMILY).unwrap();
+        docs["audiencePending"] = json!(true);
+        let sandbox = exposing(running(), json!([web, docs]), Value::Null);
+        let public = "\
+Public      https://adam.corral.example, port 8080/tcp, Anyone (being updated)
+            https://docs-adam.corral.example, port 8443/tcp, People (3) (being updated)";
+
+        let (outcome, _) = ran(&Command::Status, &Fake::answering(200, sandbox.clone()));
+        assert_eq!(
+            outcome.unwrap(),
+            format!(
+                "Sandbox     main.adam\nState       running\nImage       ubuntu\n\
+                 Size        small\n{public}"
+            )
+        );
+        let (outcome, _) = ran(&Command::Reach, &Fake::answering(200, sandbox));
+        assert_eq!(outcome.unwrap(), public);
     }
 
     #[test]

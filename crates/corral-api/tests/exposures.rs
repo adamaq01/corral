@@ -159,6 +159,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "insecure": false,
         "audience": "only-me",
         "share": null,
+        "audiencePending": false,
         "pending": false,
         "removing": false,
     });
@@ -196,6 +197,7 @@ async fn a_member_exposes_a_hostname_and_a_private_port_then_unexposes_them() {
         "insecure": false,
         "audience": null,
         "share": null,
+        "audiencePending": false,
         "pending": false,
         "removing": false,
     });
@@ -631,6 +633,34 @@ async fn a_port_being_removed_says_so_apart_from_one_being_set_up() {
     assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
     let dev = adam.get("/api/sandboxes/dev").await.json();
     assert_eq!(first(&dev), (json!(true), json!(false)));
+}
+
+#[tokio::test]
+async fn an_audience_change_not_yet_published_says_so_until_a_settle_publishes_it() {
+    let (corral, _) = Corral::exposing().await;
+    let mut adam = corral.member("adam").await;
+    adam.post("/api/sandboxes", json!({ "name": "main" })).await;
+    let audience = |sandbox: &Value| {
+        let web = &sandbox["exposures"]["ports"][0];
+        (web["audience"].clone(), web["audiencePending"].clone())
+    };
+    let exposed = ok(&put(&mut adam, "/api/sandboxes/main/exposures", hostname(8080)).await);
+    assert_eq!(audience(&exposed), (json!("only-me"), json!(false)));
+
+    corral.world.tunnels.fail_next_call();
+    let failed = put(
+        &mut adam,
+        "/api/sandboxes/main/exposures/8080-tcp/audience",
+        json!({ "audience": "anyone" }),
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let main = adam.get("/api/sandboxes/main").await.json();
+    assert_eq!(audience(&main), (json!("anyone"), json!(true)));
+
+    corral.world.sandboxes.settle_all().await;
+    let main = adam.get("/api/sandboxes/main").await.json();
+    assert_eq!(audience(&main), (json!("anyone"), json!(false)));
 }
 
 fn email(address: &str) -> Email {

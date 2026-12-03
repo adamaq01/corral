@@ -261,6 +261,8 @@ impl ExposuresDto {
 }
 
 #[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ExposedPort {
     port: Port,
     kind: ExposureKind,
@@ -271,6 +273,8 @@ pub(crate) struct ExposedPort {
     audience: Option<AudienceDto>,
     /// Who a "people" hostname is shared with besides its owner.
     share: Option<ShareDto>,
+    /// Its audience changed and is not on the tunnel yet, which still lets in the one before.
+    audience_pending: bool,
     /// Not set up on the tunnel yet, or not yet taken off it.
     pending: bool,
     /// Being taken off the tunnel.
@@ -286,8 +290,8 @@ impl From<&Exposure> for ExposedPort {
                 audience,
                 hostname,
                 pending,
+                audience_pending,
                 removing,
-                ..
             } => Self {
                 port: *port,
                 kind: ExposureKind::Hostname,
@@ -306,6 +310,7 @@ impl From<&Exposure> for ExposedPort {
                     Audience::People(share) => Some(ShareDto::from(share)),
                     Audience::OnlyMe | Audience::Anyone => None,
                 },
+                audience_pending: *audience_pending,
                 pending: *pending || *removing,
                 removing: *removing,
             },
@@ -321,6 +326,7 @@ impl From<&Exposure> for ExposedPort {
                 insecure: false,
                 audience: None,
                 share: None,
+                audience_pending: false,
                 pending: *pending || *removing,
                 removing: *removing,
             },
