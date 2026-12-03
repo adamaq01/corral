@@ -12,6 +12,9 @@ export class ApiError extends Error {
 	}
 }
 
+/** Why a call failed when Corral could not be reached at all. */
+export const UNREACHABLE = 'Corral cannot be reached';
+
 /** What to tell the person about a failed call. */
 export function failureMessage(error: unknown): string {
 	return error instanceof ApiError ? error.message : 'Something went wrong';
@@ -39,7 +42,7 @@ export async function request<T>(
 			body: body === undefined ? undefined : JSON.stringify(body)
 		});
 	} catch {
-		throw new ApiError(0, { error: 'Corral cannot be reached' });
+		throw new ApiError(0, { error: UNREACHABLE });
 	}
 	const text = await response.text();
 	if (response.ok) {

@@ -18,7 +18,15 @@ import type {
 	SharedEntry,
 	SizeSetting
 } from '../src/lib/api/generated/index.js';
-import { account, expect, freshAccount, previewing, session, test } from './fixtures';
+import {
+	account,
+	expect,
+	freshAccount,
+	networkSettled,
+	previewing,
+	session,
+	test
+} from './fixtures';
 import { sshOutput } from './ssh';
 
 type Size = Omit<SizeSetting, 'source' | 'enabled'>;
@@ -165,13 +173,12 @@ test.describe('an admin', () => {
 		await expect(page.getByText('Saved the catalog')).toBeVisible();
 		const created = await member.post('/api/sandboxes', { data: { name: 'main', size: 'snug' } });
 		expect(created.status(), await created.text()).toBe(201);
-		// Chromium fails loads in flight while Docker adds or removes a sandbox's host network
-		// interface, so the test waits for the sandbox to run here and to be gone at the end.
 		await expect
 			.poll(async () => (await (await member.get('/api/sandboxes/main')).json()).state, {
 				timeout: 90_000
 			})
 			.toBe('running');
+		await networkSettled();
 
 		const snug = entry(sizes, 'snug');
 		await snug.getByRole('button', { name: 'Actions for snug' }).click();
@@ -284,6 +291,7 @@ test.describe('an admin', () => {
 					timeout: 90_000
 				})
 				.toBe('running');
+			await networkSettled();
 
 			await test.step('turn reach on for any port', async () => {
 				await page.goto('/admin/settings/reach');
@@ -298,12 +306,8 @@ test.describe('an admin', () => {
 			});
 
 			await test.step('the member asks while any port goes', async () => {
-				// Chromium fails loads in flight for a moment after Docker adds the sandbox's host
-				// network interface, so the page loads again until it loads whole.
-				await expect(async () => {
-					await kira.goto('/sandboxes/main');
-					await card.getByRole('button', { name: 'Ask for reach' }).click({ timeout: 5_000 });
-				}).toPass({ timeout: 60_000 });
+				await kira.goto('/sandboxes/main');
+				await card.getByRole('button', { name: 'Ask for reach' }).click();
 				await expect(asking.getByLabel('Ports')).toBeEditable();
 			});
 
@@ -650,6 +654,7 @@ test.describe('an admin', () => {
 					timeout: 90_000
 				})
 				.toBe('running');
+			await networkSettled();
 			const first = await member.put(exposures, { data: anyone(8080) });
 			expect(first.ok(), await first.text()).toBe(true);
 
@@ -690,6 +695,7 @@ test.describe('an admin', () => {
 		browser
 	}) => {
 		test.setTimeout(240_000);
+		await freshShared(page, 'TEAM_PROXY', 'GATEWAY_URL');
 		const member = await newMember(page, baseURL!, 'ines');
 		const key = test.info().outputPath('id_ed25519');
 		execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'ines@laptop', '-f', key]);
@@ -723,6 +729,7 @@ test.describe('an admin', () => {
 				['TEAM_PROXY', 'offered']
 			]);
 			await expect.poll(async () => (await sandbox()).state, { timeout: 90_000 }).toBe('running');
+			await networkSettled();
 			await page.getByRole('button', { name: 'Refresh' }).click();
 			await expect(entry(table, 'TEAM_PROXY').getByRole('cell').nth(3)).toHaveText('1');
 		});
@@ -765,6 +772,7 @@ test.describe('an admin', () => {
 					{ timeout: 90_000 }
 				)
 				.toEqual({ state: 'running', staleSetup: false });
+			await networkSettled();
 			const { ssh } = await sandbox();
 			const destination = ['-p', String(ssh.port), `${ssh.username}@${ssh.host}`];
 			expect(await sshOutput(destination, key, 'printenv GATEWAY_URL')).toBe('https://llm.lan/v1');
@@ -808,6 +816,7 @@ test.describe('an admin', () => {
 		page,
 		baseURL
 	}) => {
+		await freshShared(page, 'ANTHROPIC_BASE_URL');
 		const member = await newMember(page, baseURL!, 'jules');
 		const own = await member.post('/api/setup', {
 			data: {
@@ -1041,6 +1050,16 @@ async function sharedSetup(page: Page): Promise<SharedEntry[]> {
 	const response = await page.request.get('/api/admin/settings/shared-setup');
 	expect(response.ok(), await response.text()).toBe(true);
 	return response.json();
+}
+
+/** Deletes the shared entries named `targets` that a failed run left, so a test run again starts clean. */
+async function freshShared(page: Page, ...targets: string[]) {
+	for (const shared of await sharedSetup(page)) {
+		if (targets.includes(shared.target)) {
+			const removed = await page.request.delete(`/api/admin/settings/shared-setup/${shared.id}`);
+			expect(removed.ok(), await removed.text()).toBe(true);
+		}
+	}
 }
 
 /** A member signed in with a local account made for one test, which deletes it with `/api/me`. */
