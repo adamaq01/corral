@@ -228,6 +228,14 @@ tunnel:
     # tunnel.cloudflare.apiToken is the Cloudflare API token, a secret value as for
     # identity.oidc.clientSecret, which Corral reads from CORRAL_CLOUDFLARE_API_TOKEN.
     apiToken: {}
+    access:
+      # tunnel.cloudflare.access.allowedIdentityProviders are the ids of the Zero Trust login
+      # methods that Corral's Access applications offer. Empty: every login method of the Zero
+      # Trust organization, One-time PIN included.
+      allowedIdentityProviders: []
+      # tunnel.cloudflare.access.instantAuth takes visitors straight to the one login method
+      # listed, without a choice of login method. Empty: on when exactly one is listed.
+      instantAuth: null
 
 # The images and sizes set here are shown locked in the web UI's Settings, where the admin adds
 # more.

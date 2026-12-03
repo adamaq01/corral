@@ -45,7 +45,7 @@ pub struct Oidc {
 
 pub enum TunnelChoice {
     Cloudflare {
-        config: CloudflareConfig,
+        config: Box<CloudflareConfig>,
         api_token: SecretString,
     },
     Memory {
@@ -114,7 +114,7 @@ impl Adapters {
             }),
             tunnel: config.tunnel.as_ref().map(|tunnel| match tunnel {
                 Tunnel::Cloudflare(cloudflare) => TunnelChoice::Cloudflare {
-                    config: cloudflare.clone(),
+                    config: Box::new(cloudflare.clone()),
                     api_token: secret(&cloudflare.api_token_env),
                 },
                 Tunnel::Memory { domain } => TunnelChoice::Memory {

@@ -410,6 +410,8 @@ tunnel:
     apiToken:
       existingSecret: corral-cloudflare
       key: api-token
+    access:
+      allowedIdentityProviders: [5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13]
 public:
   enabled: true
 ```
@@ -418,6 +420,12 @@ public:
 `public.maxPerMember` and `public.templates` decide whether members may expose ports, how many
 each may expose at once (4 by default), and how public hostnames are named. Each one the values
 set is locked in Settings, and one left empty is set there, under **Reach** > **Public**.
+
+`access.allowedIdentityProviders` lists the login methods that Corral's Access applications
+offer, by id. A login method's id is in the URL of its page in the Zero Trust dashboard. With
+none listed, the applications offer every login method of your Zero Trust organization,
+One-time PIN included. With exactly one, Instant Auth takes visitors straight to it, unless
+`access.instantAuth` is `false`. `access.instantAuth: true` needs exactly one.
 
 ### What Corral makes and deletes at Cloudflare
 
@@ -428,8 +436,9 @@ set is locked in Settings, and one left empty is set there, under **Reach** > **
   gets a 404.
 - For each public hostname, a proxied CNAME record to `<tunnel id>.cfargotunnel.com`. An
   **Only me** hostname also gets a self-hosted Access application named after it, with 24-hour
-  sessions and one policy, **Only me**, that allows the email address on the member's account.
-  An **Anyone** hostname has no Access application, so anyone on the internet can open it.
+  sessions, the login methods of `access`, and one policy, **Only me**, that allows the email
+  address on the member's account. An **Anyone** hostname has no Access application, so anyone
+  on the internet can open it.
 - For a sandbox with a private port, a route of its private address, as a `/32`, to its tunnel,
   with the comment `corral`.
 

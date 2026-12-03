@@ -7,18 +7,20 @@ use tracing::{info, warn};
 use super::sandboxes::refused;
 use super::{SandboxView, Sandboxes};
 use crate::domain::{
-    Admin, Audience, Exposure, Exposures, Handle, Hostname, HostnamePreview, HostnameTemplates,
-    Origin, Port, Sandbox, SandboxId, SandboxName, TemplateInput, Tunnel, TunnelPhase, TunnelRef,
-    User, random_draw,
+    Admin, Audience, Email, Exposure, Exposures, Handle, Hostname, HostnamePreview,
+    HostnameTemplates, Origin, Port, Sandbox, SandboxId, SandboxName, TemplateInput, Tunnel,
+    TunnelPhase, TunnelRef, User, random_draw,
 };
-use crate::ports::{Ingress, Tunnels};
+use crate::ports::{Allowed, Ingress, Tunnels};
 use crate::{Error, Result};
 
 /// How many times a change the store refuses with `Conflict` is drawn again and tried.
 const TRIES: usize = 3;
 
+const NO_EMAIL: &str = "\"Only me\" needs an email address on your account; this one has none";
+
 /// How a port is exposed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExposeHow {
     /// At a public hostname drawn for it.
     Hostname { origin: Origin, audience: Audience },
@@ -78,10 +80,7 @@ impl Sandboxes {
                     audience: Audience::OnlyMe,
                     ..
                 } if owner.email.is_none() => {
-                    return Err(Error::Invalid(
-                        "\"Only me\" needs an email address on your account; this one has none"
-                            .to_owned(),
-                    ));
+                    return Err(Error::Invalid(NO_EMAIL.to_owned()));
                 }
                 _ => {}
             }
@@ -91,11 +90,11 @@ impl Sandboxes {
                 .unwrap_or(&public.templates);
             let mut tries = 0;
             loop {
-                let exposure = match how {
+                let exposure = match &how {
                     ExposeHow::Hostname { origin, audience } => Exposure::Hostname {
                         port,
-                        origin,
-                        audience,
+                        origin: *origin,
+                        audience: audience.clone(),
                         hostname: self
                             .draw_hostname(templates, owner, name, port, tunnels.domain())
                             .await?,
@@ -323,11 +322,12 @@ impl Sandboxes {
             else {
                 continue;
             };
-            let email = owner
-                .email
-                .as_deref()
-                .filter(|_| *audience == Audience::OnlyMe);
-            match tunnels.publish(tunnel, hostname, audience, email).await {
+            let published_one = async {
+                tunnels
+                    .publish(tunnel, hostname, &allowed(owner, audience)?)
+                    .await
+            };
+            match published_one.await {
                 Ok(()) => published.push(*port),
                 Err(error) => {
                     failed.get_or_insert(error);
@@ -494,6 +494,29 @@ impl Sandboxes {
     }
 }
 
+/// Who the tunnel lets in at a hostname of `owner` open to `audience`: the owner by the email
+/// address of their account, with the share's email addresses and groups for "People".
+fn allowed(owner: &User, audience: &Audience) -> Result<Allowed> {
+    let email = || owner.email.as_deref().map(Email::parse).transpose();
+    Ok(match audience {
+        Audience::OnlyMe => {
+            Allowed::Owner(email()?.ok_or_else(|| Error::Invalid(NO_EMAIL.to_owned()))?)
+        }
+        Audience::People(share) => {
+            let owner = email()?;
+            let others = share
+                .emails()
+                .iter()
+                .filter(|shared| Some(*shared) != owner.as_ref());
+            Allowed::Some {
+                emails: owner.iter().chain(others).cloned().collect(),
+                groups: share.groups().to_vec(),
+            }
+        }
+        Audience::Anyone => Allowed::Everyone,
+    })
+}
+
 fn deleting(exposures: &Exposures) -> bool {
     exposures
         .tunnel
@@ -569,13 +592,15 @@ mod tests {
     use super::ExposeHow;
     use crate::app::{Configured, PublicChange};
     use crate::domain::{
-        Admin, Audience, Exposure, Exposures, HomePath, Hostname, HostnameTemplates, Origin, Port,
-        Role, Sandbox, SandboxId, SandboxStatus, TunnelPhase, TunnelRef, User,
+        Admin, Audience, Email, Exposure, Exposures, HomePath, Hostname, HostnameTemplates, Origin,
+        Port, Role, Sandbox, SandboxId, SandboxStatus, TunnelPhase, TunnelRef, User,
     };
     use crate::fakes::{
         EngineCall, Logs, PROVIDER, TunnelCall, World, admin_proof, identity, sandbox_name,
     };
-    use crate::ports::{Ingress, Readiness, SANDBOX_FILE, SandboxRepo, SecretStore, Tunnels};
+    use crate::ports::{
+        Allowed, Ingress, Readiness, SANDBOX_FILE, SandboxRepo, SecretStore, Tunnels,
+    };
     use crate::{Error, Result};
 
     const ONLY_ME: ExposeHow = ExposeHow::Hostname {
@@ -730,8 +755,7 @@ mod tests {
                 TunnelCall::Publish(
                     tunnel.clone(),
                     adams.clone(),
-                    Audience::OnlyMe,
-                    Some("adam@example.com".to_owned())
+                    Allowed::Owner(Email::parse("adam@example.com").unwrap())
                 ),
                 TunnelCall::SetIngress(tunnel.clone(), vec![first.clone()]),
             ]
@@ -762,7 +786,7 @@ mod tests {
         assert_eq!(
             calls_since(&w, before),
             [
-                TunnelCall::Publish(tunnel.clone(), hostname.clone(), Audience::Anyone, None),
+                TunnelCall::Publish(tunnel.clone(), hostname.clone(), Allowed::Everyone),
                 TunnelCall::SetIngress(
                     tunnel,
                     vec![first, rule_for(hostname, "https://localhost:8443", true)]

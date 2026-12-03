@@ -168,8 +168,6 @@ const HOSTNAME: &str = "hostname";
 const PRIVATE: &str = "private";
 const HTTP: &str = "http";
 const HTTPS: &str = "https";
-const ONLY_ME: &str = "only-me";
-const ANYONE: &str = "anyone";
 
 fn unreadable(column: &str, value: &str) -> Error {
     Error::internal(format!("stored {column}"), format!("unreadable {value:?}"))
@@ -200,11 +198,10 @@ impl ExposureRow {
                     (Some(HTTPS), Some(insecure)) => Origin::Https { insecure },
                     (origin, _) => return Err(unreadable("origin", origin.unwrap_or("none"))),
                 };
-                let audience = match self.audience.as_deref() {
-                    Some(ONLY_ME) => Audience::OnlyMe,
-                    Some(ANYONE) => Audience::Anyone,
-                    other => return Err(unreadable("audience", other.unwrap_or("none"))),
-                };
+                let audience = self
+                    .audience
+                    .ok_or_else(|| unreadable("audience", "none"))?;
+                let audience: Audience = parsed("audience", serde_json::from_str(&audience))?;
                 let hostname = self
                     .hostname
                     .ok_or_else(|| unreadable("hostname", "none"))?;
@@ -229,17 +226,17 @@ struct ExposureColumns<'a> {
     kind: &'static str,
     origin: Option<&'static str>,
     insecure: bool,
-    audience: Option<&'static str>,
+    audience: Option<String>,
     hostname: Option<&'a str>,
     pending: bool,
     removing: bool,
 }
 
 impl<'a> ExposureColumns<'a> {
-    fn of(exposure: &'a Exposure) -> Self {
+    fn of(exposure: &'a Exposure) -> Result<Self> {
         let port = exposure.port();
         let (number, protocol) = (i32::from(port.number()), port.protocol().to_string());
-        match exposure {
+        Ok(match exposure {
             Exposure::Private {
                 pending, removing, ..
             } => Self {
@@ -271,16 +268,16 @@ impl<'a> ExposureColumns<'a> {
                     kind: HOSTNAME,
                     origin: Some(origin),
                     insecure,
-                    audience: Some(match audience {
-                        Audience::OnlyMe => ONLY_ME,
-                        Audience::Anyone => ANYONE,
-                    }),
+                    audience: Some(
+                        serde_json::to_string(audience)
+                            .map_err(|err| Error::internal("storing an audience", err))?,
+                    ),
                     hostname: Some(hostname.as_str()),
                     pending: *pending,
                     removing: *removing,
                 }
             }
-        }
+        })
     }
 }
 
@@ -309,7 +306,11 @@ impl<'a> StoredExposures<'a> {
             ingress_version: i64::try_from(exposures.ingress_version)
                 .map_err(|err| Error::internal("storing the ingress version", err))?,
             ingress_pending: exposures.ingress_pending,
-            rows: exposures.ports.iter().map(ExposureColumns::of).collect(),
+            rows: exposures
+                .ports
+                .iter()
+                .map(ExposureColumns::of)
+                .collect::<Result<_>>()?,
         })
     }
 }
@@ -430,7 +431,7 @@ impl Store {
                     .bind(row.kind)
                     .bind(row.origin)
                     .bind(row.insecure)
-                    .bind(row.audience)
+                    .bind(&row.audience)
                     .bind(row.hostname)
                     .bind(row.pending)
                     .bind(row.removing)

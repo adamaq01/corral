@@ -265,6 +265,31 @@ tunnel:
       existingSecret: corral-cloudflare
       key: api-token
 ---
+# expect: at '/tunnel/cloudflare/access/allowedIdentityProviders': maxItems: got 2, want 1
+tunnel:
+  cloudflare:
+    access:
+      allowedIdentityProviders: [voidauth-id, github-id]
+      instantAuth: true
+---
+# expect: at '/tunnel/cloudflare/access/allowedIdentityProviders': minItems: got 0, want 1
+tunnel:
+  cloudflare:
+    access:
+      instantAuth: true
+---
+# expect: at '/tunnel/cloudflare/access/allowedIdentityProviders/0': minLength: got 0, want 1
+tunnel:
+  cloudflare:
+    access:
+      allowedIdentityProviders: [""]
+---
+# expect: at '/tunnel/cloudflare/access': additional properties 'allowedIdps' not allowed
+tunnel:
+  cloudflare:
+    access:
+      allowedIdps: [voidauth-id]
+---
 # expect: at '/tunnel': additional properties 'ngrok' not allowed
 tunnel:
   ngrok:

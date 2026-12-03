@@ -244,7 +244,41 @@ tests:
           pattern: '\[tunnel\]\s+account_id = "acc-1"\s+api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"\s+domain = "example\.com"\s+kind = "cloudflare"\s+zone_id = "zone-1"\n'
       - notMatchRegex:
           path: data["config.toml"]
-          pattern: 'cf-api-token'
+          pattern: 'cf-api-token|access'
+
+  - it: names the login methods of the Access applications, and Instant Auth only when the values set it
+    set:
+      tunnel.cloudflare:
+        enabled: true
+        accountId: acc-1
+        zoneId: zone-1
+        domain: example.com
+        apiToken: { value: cf-api-token }
+        access:
+          allowedIdentityProviders: [voidauth-id]
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[tunnel\.access\]\s+allowed_identity_providers = \["voidauth-id"\]\n'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'instant_auth'
+
+  - it: keeps Instant Auth off as the values set it
+    set:
+      tunnel.cloudflare:
+        enabled: true
+        accountId: acc-1
+        zoneId: zone-1
+        domain: example.com
+        apiToken: { value: cf-api-token }
+        access:
+          allowedIdentityProviders: [voidauth-id]
+          instantAuth: false
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[tunnel\.access\]\s+allowed_identity_providers = \["voidauth-id"\]\s+instant_auth = false\n'
 
   - it: leaves public reach to Settings when the values set none of it
     asserts:

@@ -293,10 +293,11 @@ impl From<&Exposure> for ExposedPort {
                     Origin::Https { .. } => OriginDto::Https,
                 }),
                 insecure: matches!(origin, Origin::Https { insecure: true }),
-                audience: Some(match audience {
-                    Audience::OnlyMe => AudienceDto::OnlyMe,
-                    Audience::Anyone => AudienceDto::Anyone,
-                }),
+                audience: match audience {
+                    Audience::OnlyMe => Some(AudienceDto::OnlyMe),
+                    Audience::People(_) => None,
+                    Audience::Anyone => Some(AudienceDto::Anyone),
+                },
                 pending: *pending || *removing,
                 removing: *removing,
             },

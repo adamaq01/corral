@@ -8,10 +8,10 @@ use uuid::Uuid;
 
 use super::{at, new_user, seed_user, unique};
 use crate::domain::{
-    Audience, Exposure, Exposures, Handle, Hostname, HostnameTemplates, ImageKey, ImageReference,
-    Origin, Port, ReachRequest, Repository, Role, Sandbox, SandboxDefaults, SandboxId,
-    SandboxImage, SandboxName, SecretId, SizeKey, SshKey, SshPublicKey, TokenHash, Tunnel,
-    TunnelPhase, TunnelRef, User, UserId, UserStatus,
+    Audience, Email, Exposure, Exposures, GroupName, Handle, Hostname, HostnameTemplates, ImageKey,
+    ImageReference, Origin, Port, ReachRequest, Repository, Role, Sandbox, SandboxDefaults,
+    SandboxId, SandboxImage, SandboxName, SecretId, Share, SizeKey, SshKey, SshPublicKey,
+    TokenHash, Tunnel, TunnelPhase, TunnelRef, User, UserId, UserStatus,
 };
 use crate::ports::{Changed, KeyRepo, SandboxRepo, UserRepo};
 use crate::{Error, Result};
@@ -954,7 +954,14 @@ fn every_kind_exposed(first: &Hostname, second: &Hostname, address: Ipv4Addr) ->
         Exposure::Hostname {
             port: port("9443/tcp"),
             origin: Origin::Https { insecure: false },
-            audience: Audience::OnlyMe,
+            audience: Audience::People(
+                Share::new(
+                    vec![Email::parse("bob@example.com").expect("an email address")],
+                    vec![GroupName::parse("family").expect("a group")],
+                    vec![Handle::parse("eve").expect("a handle")],
+                )
+                .expect("a share"),
+            ),
             hostname: hostname("api"),
             pending: false,
             removing: true,

@@ -280,10 +280,17 @@ api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
 account_id = "0123456789abcdef0123456789abcdef"
 zone_id = "fedcba9876543210fedcba9876543210"
 domain = "example.com"
+access.allowed_identity_providers = ["5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13"]
 
 [public]
 enabled = true
 ```
+
+`access.allowed_identity_providers` lists the login methods that Corral's Access applications
+offer, by id. A login method's id is in the URL of its page in the Zero Trust dashboard. With
+none listed, the applications offer every login method of your Zero Trust organization,
+One-time PIN included. With exactly one, Instant Auth takes visitors straight to it, unless
+`access.instant_auth = false`. `access.instant_auth = true` needs exactly one.
 
 `[public]` also takes `max_per_member` (4 by default) and `templates`. Each field it sets is
 locked in Settings, and one it leaves out is set there, under **Reach** > **Public**. Corral
@@ -291,10 +298,10 @@ refuses `[public]` with `enabled = true` when there is no `[tunnel]`.
 
 For each sandbox that exposes a port, Corral makes a tunnel named `corral-<sandbox id>`. Each
 public hostname gets a proxied DNS record to it, and an **Only me** hostname also gets an Access
-application that allows the email address on the member's account. A sandbox with a private
-port gets a route of its private address to its tunnel. Unexposing a port deletes what Corral
-made for it, unexposing the last one deletes the tunnel too, and deleting the sandbox deletes
-all of it. Sleep and wake make no call to Cloudflare.
+application, with those login methods, that allows the email address on the member's account. A
+sandbox with a private port gets a route of its private address to its tunnel. Unexposing a port
+deletes what Corral made for it, unexposing the last one deletes the tunnel too, and deleting the
+sandbox deletes all of it. Sleep and wake make no call to Cloudflare.
 
 Public hostnames come from Jinja templates that use `user`, `sandbox`, `port`, `domain`,
 `random(n)` and `hash(n, ...)`, tried first to last. The defaults are

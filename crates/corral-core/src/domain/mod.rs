@@ -55,8 +55,10 @@ macro_rules! validated_string {
 }
 
 mod catalog_key;
+mod email;
 mod entry;
 mod exposure;
+mod group_name;
 mod handle;
 mod home_file;
 mod hostname;
@@ -79,8 +81,10 @@ mod user;
 mod variable_name;
 
 pub use catalog_key::{ImageKey, SizeKey};
+pub use email::Email;
 pub use entry::{Attachment, Entry, EntryId, Owner, Shared, Target};
-pub use exposure::{Audience, Exposure, Exposures, Origin, Tunnel, TunnelPhase, TunnelRef};
+pub use exposure::{Audience, Exposure, Exposures, Origin, Share, Tunnel, TunnelPhase, TunnelRef};
+pub use group_name::GroupName;
 pub use handle::Handle;
 pub use home_file::{FileMode, HomeFile, HomeFiles, HomePath};
 pub use hostname::{Hostname, HostnamePreview, HostnameTemplates, TemplateInput, random_draw};
