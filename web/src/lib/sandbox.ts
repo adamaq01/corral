@@ -5,7 +5,8 @@ import type {
 	OfferedPorts,
 	Port,
 	Protocol,
-	Reach
+	Reach,
+	Share
 } from '#lib/api/generated/index.js';
 
 /** The repository URLs the server takes: no login in an https:// one, no password in any. */
@@ -89,6 +90,90 @@ export const AUDIENCES: Record<Audience, string> = {
 	people: 'People',
 	anyone: 'Anyone'
 };
+
+/** Whom a hostname is open to, as the confirmation of a change says. */
+export const OPEN_TO: Record<Audience, string> = {
+	'only-me': 'you',
+	people: 'the people you named',
+	anyone: 'anyone'
+};
+
+/** Who may open a hostname, as its row says: People with how many it is shared with. */
+export function audienceLabel(audience: Audience, share: Share | null): string {
+	return audience === 'people' && share ? `People (${sharedWith(share)})` : AUDIENCES[audience];
+}
+
+function sharedWith(share: Share): number {
+	return share.emails.length + share.groups.length + share.members.length;
+}
+
+const MAX_SHARED = 32;
+
+/** What a hostname is shared with as typed: each source's entries, one per line. */
+export type ShareText = Record<keyof Share, string>;
+
+/** The sources a hostname is shared from, each with the rule its entries keep. */
+export const SHARE_SOURCES: {
+	key: keyof Share;
+	label: string;
+	placeholder: string;
+	rule: string;
+	pattern: RegExp;
+}[] = [
+	{
+		key: 'emails',
+		label: 'Email addresses',
+		placeholder: 'ada@example.com',
+		rule: 'Up to 32, one per line, each a name, one @ and a domain, without spaces.',
+		pattern: /^(?=[^\p{White_Space}\p{Cc}]{1,254}$)[^@]+@[^@]+$/u
+	},
+	{
+		key: 'groups',
+		label: 'Groups',
+		placeholder: 'family',
+		rule: 'Up to 32, one per line, each a group where people sign in, up to 128 characters.',
+		pattern: /^\P{Cc}{1,128}$/u
+	},
+	{
+		key: 'members',
+		label: 'Members',
+		placeholder: 'ada',
+		rule: "Up to 32, one per line, each a Corral member's name: a to z, 0 to 9 and -.",
+		pattern: /^[a-z0-9-]{1,32}$/
+	}
+];
+
+/**
+ * The entries `text` lists one per line, each once; null when one breaks `pattern` or there are
+ * more than 32.
+ */
+export function sharedEntries(text: string, pattern: RegExp): string[] | null {
+	const entries = [...new Set(text.split('\n').map((line) => line.trim()))].filter(Boolean);
+	return entries.length <= MAX_SHARED && entries.every((entry) => pattern.test(entry))
+		? entries
+		: null;
+}
+
+/** The share `text` names; null when a source breaks its rule or it names nobody. */
+export function sharedFrom(text: ShareText): Share | null {
+	const share: Share = { emails: [], groups: [], members: [] };
+	for (const { key, pattern } of SHARE_SOURCES) {
+		const entries = sharedEntries(text[key], pattern);
+		if (!entries) {
+			return null;
+		}
+		share[key] = entries;
+	}
+	return sharedWith(share) > 0 ? share : null;
+}
+
+export function shareText(share: Share | null): ShareText {
+	return {
+		emails: share?.emails.join('\n') ?? '',
+		groups: share?.groups.join('\n') ?? '',
+		members: share?.members.join('\n') ?? ''
+	};
+}
 
 /** The one port `text` names, when it keeps the rule for `kind`. */
 export function exposedPort(text: string, kind: ExposureKind): Port | null {

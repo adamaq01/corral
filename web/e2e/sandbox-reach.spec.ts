@@ -1,5 +1,6 @@
 import type { Locator, Page } from '@playwright/test';
 import type {
+	AudienceChange,
 	ExposeChange,
 	ExposedPort,
 	Port,
@@ -8,7 +9,8 @@ import type {
 	ReachOffer,
 	ReachRequest,
 	Sandbox,
-	SandboxStatus
+	SandboxStatus,
+	Share
 } from '../src/lib/api/generated/index.js';
 import { expect, test } from './fixtures';
 
@@ -89,7 +91,7 @@ function main(status: SandboxStatus, reached: Reach | null, staleSetup = false):
 
 type Sent = { method: string; body: ReachRequest | null };
 
-type Exposed = { method: string; path: string; body: ExposeChange | null };
+type Exposed = { method: string; path: string; body: ExposeChange | AudienceChange | null };
 
 type Offers = {
 	reach?: ReachOffer;
@@ -129,7 +131,7 @@ async function open(
 		current = next;
 		return route.fulfill({ json: current });
 	});
-	await page.route(/\/api\/sandboxes\/main\/exposures(\/[^/]+)?$/, (route) => {
+	await page.route(/\/api\/sandboxes\/main\/exposures(\/[^/]+(\/audience)?)?$/, (route) => {
 		const request = route.request();
 		const path = new URL(request.url()).pathname;
 		exposed.push({ method: request.method(), path, body: request.postDataJSON() });
@@ -627,25 +629,255 @@ test('unexposing asks first, without a typed name, and the port goes', async ({ 
 	await expect(publicPart(card).getByRole('listitem')).toContainText('100.64.0.1:5432');
 });
 
-test('a member with no email address is told "Only me" needs one, and may choose Anyone', async ({
+test('a member with no email address is told "Only me" and People need one, and may choose Anyone', async ({
 	page
 }) => {
-	const { card } = await open(page, main({ state: 'running' }, null), {
+	const { card, show } = await open(page, main({ state: 'running' }, null), {
 		public: publicOffer,
 		email: null
 	});
 	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
 	const dialog = exposeDialog(page);
 	const expose = dialog.getByRole('button', { name: 'Expose', exact: true });
+	const none = 'Needs an email address on your account; this one has none.';
 	await dialog.getByLabel('Port', { exact: true }).fill('8080/tcp');
 	const onlyMe = dialog.getByRole('radio', { name: 'Only me' });
 	await expect(onlyMe).toBeChecked();
-	await expect(onlyMe).toHaveAccessibleDescription(
-		'Needs an email address on your account; this one has none.'
-	);
+	await expect(onlyMe).toHaveAccessibleDescription(none);
+	await expect(expose).toBeDisabled();
+	const people = dialog.getByRole('radio', { name: 'People', exact: true });
+	await expect(people).toHaveAccessibleDescription(none);
+	await people.click();
+	await dialog.getByLabel('Email addresses').fill('ada@example.com');
 	await expect(expose).toBeDisabled();
 	await dialog.getByRole('radio', { name: 'Anyone' }).click();
 	await expect(expose).toBeEnabled();
+
+	await show(
+		exposing({ state: 'running' }, [
+			atHostname(tcp(8080), 'bob.corral.example', { audience: 'anyone' })
+		])
+	);
+	await audienceOf(card, '8080/tcp').click();
+	const menu = page.getByRole('menu');
+	await expect(menu.getByRole('menuitemradio', { name: 'Anyone' })).toBeChecked();
+	await expect(menu.getByRole('menuitemradio', { name: 'Only me' })).toBeDisabled();
+	await expect(menu.getByRole('menuitemradio', { name: 'People…' })).toBeDisabled();
+	await expect(menu).toContainText(
+		'Only me and People need an email address on your account; this one has none.'
+	);
+});
+
+const EMAILS_RULE = 'Up to 32, one per line, each a name, one @ and a domain, without spaces.';
+const GROUPS_RULE =
+	'Up to 32, one per line, each a group where people sign in, up to 128 characters.';
+const MEMBERS_RULE = "Up to 32, one per line, each a Corral member's name: a to z, 0 to 9 and -.";
+
+/** The button on a hostname's row that names who may open it and changes that. */
+const audienceOf = (card: Locator, label: string) =>
+	publicPart(card)
+		.getByRole('listitem')
+		.filter({ hasText: label })
+		.getByRole('button', { name: `Who may open ${label}:` });
+
+const shareDialog = (page: Page) => page.getByRole('dialog', { name: 'Share 8080/tcp' });
+
+test('a hostname changes who may open it from its row, and each change says so', async ({
+	page
+}) => {
+	const web = atHostname(tcp(8080), 'bob.corral.example');
+	const { card, exposed, answer } = await open(page, exposing({ state: 'running' }, [web]), {
+		public: publicOffer
+	});
+	const audience = audienceOf(card, '8080/tcp');
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Only me');
+	await audience.click();
+	const menu = page.getByRole('menu');
+	await expect(menu.getByRole('menuitemradio')).toHaveText(['Only me', 'People…', 'Anyone']);
+	await expect(menu.getByRole('menuitemradio', { name: 'Only me' })).toBeChecked();
+	await expect(menu).not.toContainText('email address');
+	await page.keyboard.press('Escape');
+	await expect(menu).toBeHidden();
+
+	for (const [choice, value, confirmed] of [
+		['Anyone', 'anyone', '8080/tcp is now open to anyone'],
+		['Only me', 'only-me', '8080/tcp is now open to you'],
+		['Only me', 'only-me', null],
+		['Anyone', 'anyone', '8080/tcp is now open to anyone']
+	] as const) {
+		answer(exposing({ state: 'running' }, [{ ...web, audience: value }]));
+		await audience.click();
+		await page.getByRole('menuitemradio', { name: choice }).click();
+		await expect(menu).toBeHidden();
+		if (confirmed) {
+			await expect(toast(page).first()).toContainText(confirmed);
+		}
+		await expect(audience).toHaveAccessibleName(`Who may open 8080/tcp: ${choice}`);
+	}
+	const path = '/api/sandboxes/main/exposures/8080-tcp/audience';
+	expect(exposed).toEqual(
+		(['anyone', 'only-me', 'anyone'] as const).map((audience) => ({
+			method: 'PUT',
+			path,
+			body: { audience }
+		}))
+	);
+});
+
+test('People… shares a hostname with the addresses, groups and members named, each to its rule', async ({
+	page
+}) => {
+	const web = atHostname(tcp(8080), 'bob.corral.example');
+	const { card, exposed, answer } = await open(page, exposing({ state: 'running' }, [web]), {
+		public: publicOffer
+	});
+	const audience = audienceOf(card, '8080/tcp');
+	await audience.click();
+	await page.getByRole('menuitemradio', { name: 'People…' }).click();
+	const dialog = shareDialog(page);
+	await expect(dialog).toContainText(
+		'The people you name open https://bob.corral.example after signing in.'
+	);
+	await expect(dialog).toContainText(
+		'You can always open it, as bob@example.lan. Share it with at least one address, group or member.'
+	);
+	const emails = dialog.getByLabel('Email addresses');
+	const groups = dialog.getByLabel('Groups');
+	const members = dialog.getByLabel('Members');
+	const share = dialog.getByRole('button', { name: 'Share', exact: true });
+	await expect(emails).toHaveAccessibleDescription(EMAILS_RULE);
+	await expect(groups).toHaveAccessibleDescription(GROUPS_RULE);
+	await expect(members).toHaveAccessibleDescription(MEMBERS_RULE);
+	await expect(share).toBeDisabled();
+
+	const many = Array.from({ length: 33 }, (_, n) => `p${n}@example.com`).join('\n');
+	for (const [field, text, rule] of [
+		[emails, 'ada', EMAILS_RULE],
+		[emails, 'ada@example.com grace@example.com', EMAILS_RULE],
+		[emails, many, EMAILS_RULE],
+		[groups, 'g'.repeat(129), GROUPS_RULE],
+		[members, 'Eve', MEMBERS_RULE]
+	] as const) {
+		await field.fill(text);
+		await expect(dialog.getByRole('alert')).toHaveText(rule);
+		await expect(share).toBeDisabled();
+		await field.fill('');
+	}
+	await expect(dialog.getByRole('alert')).toHaveCount(0);
+	expect(exposed).toEqual([]);
+
+	const shared: Share = { emails: ['ada@example.com'], groups: ['family'], members: ['eve'] };
+	answer(exposing({ state: 'running' }, [{ ...web, audience: 'people', share: shared }]));
+	await emails.fill('ada@example.com\n\n  ada@example.com ');
+	await groups.fill('family');
+	await members.fill('eve');
+	await share.click();
+	await expect(dialog).toBeHidden();
+	expect(exposed).toEqual([
+		{
+			method: 'PUT',
+			path: '/api/sandboxes/main/exposures/8080-tcp/audience',
+			body: { audience: 'people', share: shared }
+		}
+	]);
+	await expect(toast(page)).toContainText('8080/tcp is now open to the people you named');
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: People (3)');
+
+	await audience.click();
+	const again = page.getByRole('menuitemradio', { name: 'People…' });
+	await expect(again).toBeChecked();
+	await again.click();
+	await expect(emails).toHaveValue('ada@example.com');
+	await expect(groups).toHaveValue('family');
+	await expect(members).toHaveValue('eve');
+	await expect(share).toBeEnabled();
+});
+
+test("Corral's refusal of a change shows beside its row, and of a share in the dialog", async ({
+	page
+}) => {
+	const web = atHostname(tcp(8080), 'bob.corral.example');
+	const { card } = await open(page, exposing({ state: 'running' }, [web]), {
+		public: publicOffer
+	});
+	const refusals = [
+		{ status: 404, error: 'not found: exposed port 8080/tcp' },
+		{
+			status: 400,
+			error: 'invalid: [tunnel] access.allowed_identity_providers is needed for groups'
+		}
+	];
+	let refusal = refusals[0];
+	await page.route('**/api/sandboxes/main/exposures/8080-tcp/audience', (route) =>
+		route.fulfill({ status: refusal.status, json: { error: refusal.error } })
+	);
+	const row = publicPart(card).getByRole('listitem');
+	const audience = audienceOf(card, '8080/tcp');
+	await audience.click();
+	await page.getByRole('menuitemradio', { name: 'Anyone' }).click();
+	await expect(row.getByRole('alert')).toHaveText(refusal.error);
+	await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Only me');
+	await expect(toast(page)).toHaveCount(0);
+
+	refusal = refusals[1];
+	await audience.click();
+	await page.getByRole('menuitemradio', { name: 'People…' }).click();
+	await expect(row.getByRole('alert')).toHaveCount(0);
+	const dialog = shareDialog(page);
+	await dialog.getByLabel('Groups').fill('family');
+	await dialog.getByRole('button', { name: 'Share', exact: true }).click();
+	await expect(dialog.getByRole('alert')).toHaveText(refusal.error);
+	await expect(dialog).toBeVisible();
+	await expect(toast(page)).toHaveCount(0);
+});
+
+test('a new hostname is shared with People from the expose dialog', async ({ page }) => {
+	const { card, exposed, answer } = await open(page, main({ state: 'running' }, null), {
+		public: publicOffer
+	});
+	await publicPart(card).getByRole('button', { name: 'Expose a port' }).click();
+	const dialog = exposeDialog(page);
+	const expose = dialog.getByRole('button', { name: 'Expose', exact: true });
+	const emails = dialog.getByLabel('Email addresses');
+	await dialog.getByLabel('Port', { exact: true }).fill('8080/tcp');
+	await expect(emails).toHaveCount(0);
+	const people = dialog.getByRole('radio', { name: 'People', exact: true });
+	await expect(people).toHaveAccessibleDescription(
+		'You and the people you name, after signing in.'
+	);
+	await people.click();
+	await expect(dialog).toContainText(
+		'You can always open it, as bob@example.lan. Share it with at least one address, group or member.'
+	);
+	await expect(emails).toHaveAccessibleDescription(EMAILS_RULE);
+	await expect(expose).toBeDisabled();
+	await emails.fill('ada');
+	await expect(dialog.getByRole('alert')).toHaveText(EMAILS_RULE);
+	await expect(expose).toBeDisabled();
+
+	const share: Share = { emails: ['ada@example.com'], groups: [], members: [] };
+	answer(
+		exposing({ state: 'running' }, [
+			atHostname(tcp(8080), 'bob.corral.example', { audience: 'people', share })
+		])
+	);
+	await emails.fill('ada@example.com');
+	await expose.click();
+	await expect(dialog).toBeHidden();
+	expect(exposed.map(({ body }) => body)).toEqual([
+		{
+			port: tcp(8080),
+			kind: 'hostname',
+			origin: 'http',
+			insecure: false,
+			audience: 'people',
+			share
+		}
+	]);
+	await expect(toast(page)).toContainText('Exposed 8080/tcp at https://bob.corral.example');
+	await expect(audienceOf(card, '8080/tcp')).toHaveAccessibleName(
+		'Who may open 8080/tcp: People (1)'
+	);
 });
 
 test('where Corral does not expose sandboxes, there is no Public part, and what is left can be unexposed', async ({

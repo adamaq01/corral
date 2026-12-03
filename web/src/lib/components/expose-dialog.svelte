@@ -5,6 +5,7 @@
 	import { sandboxes } from '#lib/api/sandboxes.js';
 	import FormDialog from '#lib/components/form-dialog.svelte';
 	import ReachPorts from '#lib/components/reach-ports.svelte';
+	import ShareFields from '#lib/components/share-fields.svelte';
 	import * as Field from '#lib/components/ui/field/index.js';
 	import * as RadioGroup from '#lib/components/ui/radio-group/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
@@ -13,7 +14,9 @@
 		EXPOSED_PORT_RULES,
 		exposedAt,
 		exposedPort,
-		portLabel
+		portLabel,
+		sharedFrom,
+		shareText
 	} from '#lib/sandbox.js';
 
 	let {
@@ -24,7 +27,7 @@
 	}: {
 		open: boolean;
 		name: string;
-		/** The member's email address, which "Only me" needs. */
+		/** The member's email address, which "Only me" and People need. */
 		email: string | null;
 		/** Runs once Corral answers, whether it exposed the port or refused. */
 		onexposed: () => Promise<void>;
@@ -35,6 +38,7 @@
 	let https = $state(false);
 	let insecure = $state(false);
 	let audience = $state<Audience>('only-me');
+	let sharedText = $state(shareText(null));
 
 	$effect(() => {
 		if (open) {
@@ -44,12 +48,15 @@
 				https = false;
 				insecure = false;
 				audience = 'only-me';
+				sharedText = shareText(null);
 			});
 		}
 	});
 
 	const port = $derived(exposedPort(text, kind));
-	const needsEmail = $derived(kind === 'hostname' && audience === 'only-me' && !email);
+	const shared = $derived(sharedFrom(sharedText));
+	const needsEmail = $derived(kind === 'hostname' && audience !== 'anyone' && !email);
+	const needsShare = $derived(kind === 'hostname' && audience === 'people' && !shared);
 
 	const kinds: { kind: ExposureKind; label: string; hint: string }[] = [
 		{
@@ -64,12 +71,13 @@
 		}
 	];
 
+	const NO_EMAIL = 'Needs an email address on your account; this one has none.';
+
 	const audiences = $derived<{ audience: Audience; hint: string }[]>([
+		{ audience: 'only-me', hint: email ? `You alone, signed in as ${email}.` : NO_EMAIL },
 		{
-			audience: 'only-me',
-			hint: email
-				? `You alone, signed in as ${email}.`
-				: 'Needs an email address on your account; this one has none.'
+			audience: 'people',
+			hint: email ? 'You and the people you name, after signing in.' : NO_EMAIL
 		},
 		{ audience: 'anyone', hint: 'Anyone with the address, without signing in.' }
 	]);
@@ -79,7 +87,14 @@
 			return { port: chosen, kind };
 		}
 		const origin = https ? 'https' : 'http';
-		return { port: chosen, kind, origin, insecure: https && insecure, audience };
+		const hostname: ExposeChange = {
+			port: chosen,
+			kind,
+			origin,
+			insecure: https && insecure,
+			audience
+		};
+		return audience === 'people' && shared ? { ...hostname, share: shared } : hostname;
 	}
 
 	async function expose() {
@@ -105,7 +120,7 @@
 	description="{name} answers on it outside the home network, through its tunnel."
 	submit="Expose"
 	pendingLabel="Exposing…"
-	ready={port !== null && !needsEmail}
+	ready={port !== null && !needsEmail && !needsShare}
 	onsubmit={expose}
 >
 	<ReachPorts
@@ -176,5 +191,8 @@
 				{/each}
 			</RadioGroup.Root>
 		</Field.Set>
+		{#if audience === 'people'}
+			<ShareFields bind:text={sharedText} {email} />
+		{/if}
 	{/if}
 </FormDialog>

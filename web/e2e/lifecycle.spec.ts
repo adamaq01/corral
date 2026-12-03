@@ -329,6 +329,46 @@ test('a port exposed from the Reach card shows its public hostname until it is u
 			});
 		});
 
+		await test.step('who may open it changes from its row, and Corral refuses what the account cannot have', async () => {
+			const row = part.getByRole('listitem');
+			const audience = row.getByRole('button', { name: 'Who may open 8080/tcp:' });
+			await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Anyone');
+			await audience.click();
+			const menu = page.getByRole('menu');
+			await expect(menu.getByRole('menuitemradio', { name: 'Anyone' })).toBeChecked();
+			await expect(menu.getByRole('menuitemradio', { name: 'Only me' })).toBeDisabled();
+			await expect(menu.getByRole('menuitemradio', { name: 'People…' })).toBeDisabled();
+			await page.keyboard.press('Escape');
+
+			// A local account has no email address, so the page is told one for Corral to refuse.
+			await page.route('**/api/me', async (route) => {
+				const response = await route.fetch();
+				await route.fulfill({
+					response,
+					json: { ...(await response.json()), email: 'tess@example.com' }
+				});
+			});
+			await page.reload();
+			await audience.click();
+			await page.getByRole('menuitemradio', { name: 'Only me' }).click();
+			await expect(row.getByRole('alert')).toHaveText(
+				'invalid: "Only me" needs an email address on your account; this one has none'
+			);
+			await audience.click();
+			await page.getByRole('menuitemradio', { name: 'People…' }).click();
+			const share = page.getByRole('dialog', { name: 'Share 8080/tcp' });
+			await share.getByLabel('Email addresses').fill('ada@example.com');
+			await share.getByRole('button', { name: 'Share', exact: true }).click();
+			await expect(share.getByRole('alert')).toHaveText(
+				'invalid: "People" needs an email address on your account; this one has none'
+			);
+			await share.getByRole('button', { name: 'Cancel' }).click();
+			await expect(audience).toHaveAccessibleName('Who may open 8080/tcp: Anyone');
+			expect((await exposures()).ports).toMatchObject([{ audience: 'anyone', share: null }]);
+			await page.unroute('**/api/me');
+			await page.reload();
+		});
+
 		await test.step('exposed twice, the port is refused with the reason', async () => {
 			await expose();
 			await expect(dialog.getByRole('alert')).toHaveText(

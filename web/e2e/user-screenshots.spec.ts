@@ -473,6 +473,29 @@ inEveryView((look) => {
 		await look(page, 'sandbox-expose', { fullPage: false });
 	});
 
+	test('a sandbox sharing a hostname', async ({ page }) => {
+		await serve(page, {
+			'/api/sandboxes/main': sandbox(
+				'main',
+				{ state: 'running' },
+				{ isDefault: true, reach: reached, exposures }
+			),
+			'/api/sandboxes/main/setup': [],
+			'/api/setup': [],
+			'/api/catalog': exposingPorts,
+			'/api/me': me()
+		});
+		await page.goto('/sandboxes/main');
+		await page.getByRole('button', { name: 'Who may open 8080/tcp: Only me' }).click();
+		await page.getByRole('menuitemradio', { name: 'People…' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Share 8080/tcp' });
+		await dialog.getByLabel('Email addresses').fill('ada@example.com\ngrace@example.com');
+		await dialog.getByLabel('Groups').fill('family');
+		await dialog.getByLabel('Members').fill('eve');
+		await expect(dialog.getByRole('button', { name: 'Share', exact: true })).toBeEnabled();
+		await look(page, 'sandbox-share', { fullPage: false });
+	});
+
 	test('a sandbox scheduled for deletion', async ({ page }) => {
 		const doomed = sandbox('docs', { state: 'sleeping' }, { deleteAt: '2026-11-24T18:40:00Z' });
 		await serve(page, { '/api/sandboxes/docs': doomed, '/api/catalog': catalog });
