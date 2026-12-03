@@ -10,12 +10,18 @@ SANDBOX_ID=1000
 HOME_DIR=/home/sandbox
 STAGED=/etc/corral/home-files
 # What corral-init wrote at the last start, a "<sha256> <path>" line per file, and what it has
-# to tell the sandbox user about this start, which corral-shell and `corral status` show.
+# to tell the sandbox user about this start, which corral-shell and `corral status` show and the
+# start's log has too.
 OWN_DIR=$HOME_DIR/.config/corral
 WRITTEN=$OWN_DIR/home-files
 NOTICES=$OWN_DIR/notices
 SUDOERS_LINE='sandbox ALL=(ALL:ALL) NOPASSWD: ALL'
 PROFILE_LINE='case ":$PATH:" in *:/opt/corral/bin:*) ;; *) PATH="$PATH:/opt/corral/bin:/opt/corral/fallback" ;; esac'
+
+# Says $1 in the start's log, the container's standard error.
+log() {
+  echo "corral-init: $1" >&2
+}
 
 # Replaces the content of the file $1 with what the rest of the arguments print, keeping its
 # owner and mode.
@@ -86,9 +92,9 @@ system() {
 # also hold is the one that stays. A file written at an earlier start and no longer staged is
 # removed, unless it was changed since. Every start then applies the setup's MCP servers and
 # gateway addresses to the agents' own files, and the first start clones the sandbox's
-# repository, if any. Each of those adds how it went to the notices.
+# repository, if any. Each of those adds how it went to the notices, and says it in the log.
 home() {
-  local skel first=
+  local skel first= line
   if [ ! -e "$HOME_DIR/.corral-initialized" ]; then
     skel=$O/etc/skel
     if [ -n "$($B ls -A /etc/skel 2>/dev/null)" ]; then
@@ -113,6 +119,14 @@ home() {
     write_files
   fi
   remove_unstaged <"$WRITTEN"
+  case $WROTE in
+    0) log "writes no home files" ;;
+    1) log "writes 1 home file" ;;
+    *) log "writes $WROTE home files" ;;
+  esac
+  while IFS= read -r line; do
+    log "notice: $line"
+  done <"$NOTICES.new"
   $B mv "$WRITTEN.new" "$WRITTEN"
   [ ! -f "$NOTICES" ] || $B cat "$NOTICES" >>"$NOTICES.new"
   if [ -s "$NOTICES.new" ]; then
@@ -124,8 +138,10 @@ home() {
   [ -z "$first" ] || HOME=$HOME_DIR $O/bin/corral first-start repository
 }
 
-# Writes the staged home files, starting afresh the record of what it wrote and its notices.
+# Writes the staged home files, starting afresh the record of what it wrote, its count in WROTE,
+# and its notices.
 write_files() {
+  WROTE=0
   : >"$WRITTEN.new"
   : >"$NOTICES.new"
   [ ! -f "$STAGED/manifest" ] || write_staged <"$STAGED/manifest"
@@ -153,6 +169,7 @@ write_staged() {
       continue
     fi
     echo "$sum $path" >>"$WRITTEN.new"
+    WROTE=$((WROTE + 1))
   done
 }
 
@@ -190,8 +207,10 @@ recorded_in() {
   $B awk '{ path = substr($0, index($0, " ") + 1) } path == ENVIRON["P"] { print $1; exit }' "$1"
 }
 
+# Adds $1 to the notices as one line, its own lines joined with "; ", since each line is one
+# notice to corral-shell, `corral status` and the log.
 notice() {
-  echo "$1" >>"$NOTICES.new"
+  echo "$1" | $B awk 'NR > 1 { printf "; " } { printf "%s", $0 } END { print "" }' >>"$NOTICES.new"
 }
 
 as_sandbox() {
@@ -210,6 +229,7 @@ case "${1:-}" in
     fi
     as_sandbox
     : >/run/corral/ready
+    log "ready for sessions"
     exec $B sleep 2147483647
     ;;
   prepare)
@@ -223,6 +243,7 @@ case "${1:-}" in
     (umask 0337 && echo "$SUDOERS_LINE" >"$dir/sudoers")
     echo "$PROFILE_LINE" >"$dir/profile.sh"
     as_sandbox
+    log "ready for sessions"
     ;;
   idle)
     # Kubernetes sandbox container, as the sandbox user: sessions are execs into it.
