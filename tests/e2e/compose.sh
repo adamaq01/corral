@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The Docker Compose install end to end: tests/e2e/compose.sh [smoke|all], or CORRAL_E2E_PART.
 # smoke, the default, checks the stack comes up, sign-in, SSH, refusals, reach, the setup,
-# corral-new, persistence across restarts and deletion. all adds, in the same stack, Herdr, the
-# installer on a terminal, the corral command inside a sandbox, a gate restart that leaves every
-# sandbox as it was, and a slow wake.
+# corral-new, persistence across restarts, the console on lines and deletion. all adds, in the
+# same stack, Herdr, the installer on a terminal, the corral command inside a sandbox, a gate
+# restart that leaves every sandbox as it was, and a slow wake.
 # CORRAL_SERVER_IMAGE, CORRAL_SANDBOX_IMAGE and CORRAL_OVERLAY_IMAGE name prebuilt images; when
 # unset, this checkout's are built (tests/checkout.sh). The stack, its networks and its ports are
 # CORRAL_RUN_ID's, so runs with different ids share a Docker host.
@@ -482,6 +482,32 @@ expect "the files after an API restart" "plain.txt 644 sandbox plain file
 secret.key 600 sandbox secret-key-$token
 config.toml 600 sandbox token = \"$token-main\"" "$(files)"
 ok "after docker compose restart corral, the user, key, sandbox and setup persist, and a restart delivers it"
+
+# The console ends at the end of its input, so its input stays open until q.
+mkfifo console.in
+timeout 120 ssh -F ssh_config -i keys/adam adam@corral-e2e corral-console <console.in >console.out 2>&1 &
+console=$!
+exec 3>console.in
+shown() {
+  local waited=0
+  until grep -qE "$1" console.out; do
+    ((waited < 30)) || fail "the console did not show [$1]: $(cat -v console.out)"
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+shown '1\) main +running'
+printf 's 1\n' >&3
+shown 'main is going to sleep\.'
+expect "main after s 1 in the console" sleeping "$(api adam GET api/sandboxes/main | jq -r .state)"
+printf 'q\n' >&3
+exited=0
+wait "$console" || exited=$?
+exec 3>&-
+expect "the console's exit status after q" 0 "$exited"
+api adam POST api/sandboxes/main/wake >/dev/null
+expect "main after a wake" running "$(api adam GET api/sandboxes/main | jq -r .state)"
+ok "corral-console on lines listed main, put it to sleep with s 1, and q left with status 0"
 
 if [[ "$part" == all ]]; then
   started_at() {

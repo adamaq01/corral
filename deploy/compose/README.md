@@ -95,6 +95,11 @@ block, and wakes, puts to sleep, restarts or deletes the sandbox.
   `ssh ... <sandbox>.<name>@<public_host> corral-new` makes it from a JSON spec on stdin, for
   scripts; any other command makes it from your defaults. [docs/lobby.md](../../docs/lobby.md)
   has the installer and the spec.
+- `ssh -t -p 48291 <name>@<public_host> corral-console` opens the console, whatever sandbox the
+  login names: your sandboxes and their setup on the terminal, to wake, put to sleep, restart,
+  make default, delete or make sandboxes and to attach or detach entries, through the same API as
+  the web UI. The gate runs it, so it needs nothing installed beyond an SSH client.
+  [docs/lobby.md](../../docs/lobby.md) has its keys and its commands on lines.
 - Admins set what Corral offers under **Settings**: the catalog of images and sizes and its
   defaults, the limits on sandboxes per member (5 by default) and sandboxes running at once (6),
   and registry logins. What `config.toml` sets under `[catalog]`, `[limits]` and `[[registries]]`

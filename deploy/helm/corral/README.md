@@ -20,6 +20,12 @@ connection that reaches no sandbox, such as one past that limit, to a sandbox sc
 deletion, or by a disabled user, is told why at once: a command prints the reason on its standard
 error and exits 1, a terminal shows it, and the connection ends with it.
 
+`ssh -t -p 48291 <handle>@<ssh.publicHost> corral-console` opens the console, whatever sandbox the
+login names: the user's sandboxes and their setup on the terminal, to wake, put to sleep, restart,
+make default, delete or make sandboxes and to attach or detach entries, through the same API as
+the web UI. The gate runs it, so users install nothing beyond an SSH client
+([docs/lobby.md](../../../docs/lobby.md)).
+
 The gate waits for the first thing a connection asks (a shell, a command, sftp or a forward)
 before it wakes or makes the sandbox, and counts the seconds on a terminal while it wakes. Each
 connection then runs the overlay's own OpenSSH in the sandbox's pod, as the sandbox user, through
