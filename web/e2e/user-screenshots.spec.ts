@@ -44,6 +44,8 @@ const exposures: Exposures = {
 			origin: null,
 			insecure: false,
 			audience: null,
+			share: null,
+			audiencePending: false,
 			pending: false,
 			removing: false
 		},
@@ -54,6 +56,8 @@ const exposures: Exposures = {
 			origin: 'http',
 			insecure: false,
 			audience: 'only-me',
+			share: null,
+			audiencePending: false,
 			pending: false,
 			removing: false
 		},
@@ -64,6 +68,8 @@ const exposures: Exposures = {
 			origin: 'https',
 			insecure: true,
 			audience: 'anyone',
+			share: null,
+			audiencePending: false,
 			pending: true,
 			removing: false
 		}
@@ -468,6 +474,29 @@ inEveryView((look) => {
 		await dialog.getByLabel('Port', { exact: true }).fill('3000/tcp');
 		await dialog.getByRole('switch', { name: 'HTTPS origin' }).click();
 		await look(page, 'sandbox-expose', { fullPage: false });
+	});
+
+	test('a sandbox sharing a hostname', async ({ page }) => {
+		await serve(page, {
+			'/api/sandboxes/main': sandbox(
+				'main',
+				{ state: 'running' },
+				{ isDefault: true, reach: reached, exposures }
+			),
+			'/api/sandboxes/main/setup': [],
+			'/api/setup': [],
+			'/api/catalog': exposingPorts,
+			'/api/me': me()
+		});
+		await page.goto('/sandboxes/main');
+		await page.getByRole('button', { name: 'Who may open 8080/tcp: Only me' }).click();
+		await page.getByRole('menuitemradio', { name: 'People…' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Share 8080/tcp' });
+		await dialog.getByLabel('Email addresses').fill('ada@example.com\ngrace@example.com');
+		await dialog.getByLabel('Groups').fill('family');
+		await dialog.getByLabel('Members').fill('eve');
+		await expect(dialog.getByRole('button', { name: 'Share', exact: true })).toBeEnabled();
+		await look(page, 'sandbox-share', { fullPage: false });
 	});
 
 	test('a sandbox scheduled for deletion', async ({ page }) => {

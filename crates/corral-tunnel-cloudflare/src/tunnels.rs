@@ -1,12 +1,13 @@
 use std::net::Ipv4Addr;
 
 use async_trait::async_trait;
-use corral_core::domain::{Audience, Hostname, TunnelRef};
-use corral_core::ports::{Ingress, TunnelToken, Tunnels};
+use corral_core::domain::{Hostname, TunnelRef};
+use corral_core::ports::{Allowed, Ingress, TunnelToken, Tunnels};
 use corral_core::{Error, Result};
 use reqwest::Method;
 use secrecy::SecretString;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use crate::api::Api;
@@ -19,6 +20,9 @@ pub struct CloudflareTunnels {
     account: String,
     zone: String,
     domain: String,
+    /// The login methods each Access application offers, by id.
+    providers: Vec<String>,
+    instant_auth: bool,
 }
 
 #[derive(Deserialize)]
@@ -54,12 +58,64 @@ fn target(tunnel: &TunnelRef) -> String {
 
 impl CloudflareTunnels {
     pub fn new(config: CloudflareConfig, token: SecretString) -> Result<Self> {
+        let access = config.access;
         Ok(Self {
             api: Api::new(&config.base_url, token)?,
             account: format!("/accounts/{}", config.account_id),
             zone: format!("/zones/{}", config.zone_id),
             domain: config.domain,
+            instant_auth: access
+                .instant_auth
+                .unwrap_or(access.allowed_identity_providers.len() == 1),
+            providers: access.allowed_identity_providers,
         })
+    }
+
+    /// The Access application of `hostname`, with the login methods it offers.
+    fn application_of(&self, hostname: &Hostname) -> Value {
+        let mut application = json!({
+            "name": hostname.as_str(),
+            "domain": hostname.as_str(),
+            "type": "self_hosted",
+            "session_duration": "24h",
+            "auto_redirect_to_identity": self.instant_auth,
+        });
+        if !self.providers.is_empty() {
+            application["allowed_idps"] = json!(self.providers);
+        }
+        application
+    }
+
+    /// The policy that lets `allowed` in, or None when anyone may come in without one: an
+    /// `email` rule for each address, and an `oidc` rule on the `groups` claim of each login
+    /// method for each group.
+    fn policy_for(&self, allowed: &Allowed) -> Result<Option<Value>> {
+        let (name, emails, groups) = match allowed {
+            Allowed::Owner(email) => ("Only me", std::slice::from_ref(email), &[][..]),
+            Allowed::Some { emails, groups } => ("People", emails.as_slice(), groups.as_slice()),
+            Allowed::Everyone => return Ok(None),
+        };
+        if !groups.is_empty() && self.providers.is_empty() {
+            return Err(Error::Invalid(
+                "[tunnel] access.allowed_identity_providers is needed for groups".to_owned(),
+            ));
+        }
+        let emails = emails
+            .iter()
+            .map(|email| json!({"email": {"email": email.as_str()}}));
+        let groups = groups.iter().flat_map(|group| {
+            self.providers.iter().map(move |provider| {
+                json!({"oidc": {
+                    "identity_provider_id": provider,
+                    "claim_name": "groups",
+                    "claim_value": group.as_str(),
+                }})
+            })
+        });
+        let include: Vec<Value> = emails.chain(groups).collect();
+        Ok(Some(
+            json!({"name": name, "decision": "allow", "include": include}),
+        ))
     }
 
     /// The listed items whose `field` is exactly `value`.
@@ -151,6 +207,10 @@ impl Tunnels for CloudflareTunnels {
         &self.domain
     }
 
+    fn takes_groups(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)> {
         let tunnels = format!("{}/cfd_tunnel", self.account);
         let query = [("name", name), ("is_deleted", "false")];
@@ -195,14 +255,9 @@ impl Tunnels for CloudflareTunnels {
         &self,
         tunnel: &TunnelRef,
         hostname: &Hostname,
-        audience: &Audience,
-        email: Option<&str>,
+        allowed: &Allowed,
     ) -> Result<()> {
-        if *audience == Audience::OnlyMe && email.is_none() {
-            return Err(Error::Invalid(
-                "\"Only me\" needs an email address".to_owned(),
-            ));
-        }
+        let policy = self.policy_for(allowed)?;
         match self.record(tunnel, hostname).await? {
             Claim::Ours(_) => {}
             Claim::Theirs => {
@@ -221,33 +276,35 @@ impl Tunnels for CloudflareTunnels {
                     .await?;
             }
         }
-        let (Audience::OnlyMe, Some(email)) = (audience, email) else {
+        let apps = format!("{}/access/apps", self.account);
+        let existing = self.application(hostname).await?;
+        let Some(policy) = policy else {
+            if let Some(app) = existing {
+                self.api.delete(&format!("{apps}/{app}")).await?;
+            }
             return Ok(());
         };
-        let apps = format!("{}/access/apps", self.account);
-        let app = if let Some(app) = self.application(hostname).await? {
-            let policies: Vec<Value> = self.api.get(&format!("{apps}/{app}/policies"), &[]).await?;
-            if !policies.is_empty() {
-                return Ok(());
-            }
+        let application = self.application_of(hostname);
+        let app = if let Some(app) = existing {
+            let _: IgnoredAny = self
+                .api
+                .send(Method::PUT, &format!("{apps}/{app}"), &application)
+                .await?;
             app
         } else {
-            let body = json!({
-                "name": hostname.as_str(),
-                "domain": hostname.as_str(),
-                "type": "self_hosted",
-                "session_duration": "24h",
-            });
-            self.make(&apps, &body).await?
+            self.make(&apps, &application).await?
         };
-        let policy = json!({
-            "name": "Only me",
-            "decision": "allow",
-            "include": [{"email": {"email": email}}],
-        });
-        self.make(&format!("{apps}/{app}/policies"), &policy)
-            .await
-            .map(drop)
+        let policies = format!("{apps}/{app}/policies");
+        let listed: Vec<Value> = self.api.get(&policies, &[]).await?;
+        if let Some(id) = listed.iter().find_map(|policy| policy["id"].as_str()) {
+            let _: IgnoredAny = self
+                .api
+                .send(Method::PUT, &format!("{policies}/{id}"), &policy)
+                .await?;
+            Ok(())
+        } else {
+            self.make(&policies, &policy).await.map(drop)
+        }
     }
 
     /// Acts only when the hostname's record is the tunnel's: `publish` makes the record before

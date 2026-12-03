@@ -1,9 +1,12 @@
 use std::net::Ipv4Addr;
 
-use super::{Hostname, Port, Protocol, SecretId};
+use serde::{Deserialize, Serialize};
+
+use super::{Email, GroupName, Handle, Hostname, Port, Protocol, SecretId};
 use crate::{Error, Result};
 
 const MAX_PORTS: usize = 16;
+const MAX_SHARED: usize = 32;
 
 /// What a public hostname's port speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,11 +19,92 @@ pub enum Origin {
 }
 
 /// Who may open a public hostname.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Audience {
     /// Only the sandbox's owner, by the email address of their account.
     OnlyMe,
+    /// The owner and the people it is shared with.
+    People(Share),
     Anyone,
+}
+
+/// Who a "People" hostname is shared with besides its owner: email addresses, groups of the
+/// identity provider and other members, at most 32 of each, each once, and at least one in all.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ShareInput")]
+pub struct Share {
+    emails: Vec<Email>,
+    groups: Vec<GroupName>,
+    members: Vec<Handle>,
+}
+
+#[derive(Deserialize)]
+struct ShareInput {
+    emails: Vec<Email>,
+    groups: Vec<GroupName>,
+    members: Vec<Handle>,
+}
+
+impl TryFrom<ShareInput> for Share {
+    type Error = Error;
+
+    fn try_from(input: ShareInput) -> Result<Self> {
+        Self::new(input.emails, input.groups, input.members)
+    }
+}
+
+impl Share {
+    /// Keeps the first of each repeated entry, and refuses more than 32 of a kind or none at all.
+    pub fn new(emails: Vec<Email>, groups: Vec<GroupName>, members: Vec<Handle>) -> Result<Self> {
+        let share = Self {
+            emails: once_each(emails),
+            groups: once_each(groups),
+            members: once_each(members),
+        };
+        for (count, kind) in [
+            (share.emails.len(), "email addresses"),
+            (share.groups.len(), "groups"),
+            (share.members.len(), "members"),
+        ] {
+            if count > MAX_SHARED {
+                return Err(Error::Invalid(format!(
+                    "a hostname is shared with at most {MAX_SHARED} {kind}"
+                )));
+            }
+        }
+        if share.emails.is_empty() && share.groups.is_empty() && share.members.is_empty() {
+            return Err(Error::Invalid(
+                "sharing a hostname needs an email address, a group or a member".to_owned(),
+            ));
+        }
+        Ok(share)
+    }
+
+    #[must_use]
+    pub fn emails(&self) -> &[Email] {
+        &self.emails
+    }
+
+    #[must_use]
+    pub fn groups(&self) -> &[GroupName] {
+        &self.groups
+    }
+
+    #[must_use]
+    pub fn members(&self) -> &[Handle] {
+        &self.members
+    }
+}
+
+fn once_each<T: PartialEq>(listed: Vec<T>) -> Vec<T> {
+    let mut kept = Vec::with_capacity(listed.len());
+    for item in listed {
+        if !kept.contains(&item) {
+            kept.push(item);
+        }
+    }
+    kept
 }
 
 /// A port a sandbox exposes outside the home network. A `pending` one is not set up on the
@@ -33,6 +117,9 @@ pub enum Exposure {
         audience: Audience,
         hostname: Hostname,
         pending: bool,
+        /// Its audience changed since it was last published, so the tunnel still lets in the
+        /// one before.
+        audience_pending: bool,
         removing: bool,
     },
     /// At the sandbox's private address, which members reach through WARP.
@@ -143,9 +230,128 @@ impl Exposures {
 mod tests {
     use std::fmt::Debug;
 
-    use super::{Audience, Exposure, Exposures, Origin};
-    use crate::domain::{Hostname, Port, Protocol};
+    use super::{Audience, Exposure, Exposures, Origin, Share};
+    use crate::domain::{Email, GroupName, Handle, Hostname, Port, Protocol};
     use crate::{Error, Result};
+
+    fn emails(names: &[&str]) -> Vec<Email> {
+        names
+            .iter()
+            .map(|name| Email::parse(&format!("{name}@example.com")).unwrap())
+            .collect()
+    }
+
+    fn groups(names: &[&str]) -> Vec<GroupName> {
+        names
+            .iter()
+            .map(|name| GroupName::parse(name).unwrap())
+            .collect()
+    }
+
+    fn members(names: &[&str]) -> Vec<Handle> {
+        names
+            .iter()
+            .map(|name| Handle::parse(name).unwrap())
+            .collect()
+    }
+
+    fn numbered(count: usize) -> Vec<String> {
+        (1..=count).map(|n| format!("p{n}")).collect()
+    }
+
+    #[test]
+    fn an_audience_is_shared_with_at_most_32_of_each_kind() {
+        let full = numbered(32);
+        let full: Vec<&str> = full.iter().map(String::as_str).collect();
+        let share = Share::new(emails(&full), groups(&full), members(&full)).unwrap();
+        assert_eq!(
+            (
+                share.emails().len(),
+                share.groups().len(),
+                share.members().len()
+            ),
+            (32, 32, 32)
+        );
+        let over = numbered(33);
+        let over: Vec<&str> = over.iter().map(String::as_str).collect();
+        for (share, kind) in [
+            (
+                Share::new(emails(&over), groups(&full), Vec::new()),
+                "email addresses",
+            ),
+            (Share::new(Vec::new(), groups(&over), Vec::new()), "groups"),
+            (
+                Share::new(emails(&full), Vec::new(), members(&over)),
+                "members",
+            ),
+        ] {
+            assert_eq!(
+                invalid(share),
+                format!("a hostname is shared with at most 32 {kind}")
+            );
+        }
+    }
+
+    #[test]
+    fn an_audience_shares_each_entry_once_in_the_order_given() {
+        let share = Share::new(
+            emails(&["bob", "eve", "bob"]),
+            groups(&["family", "family"]),
+            members(&["eve", "bob", "eve"]),
+        )
+        .unwrap();
+        assert_eq!(share.emails(), emails(&["bob", "eve"]));
+        assert_eq!(share.groups(), groups(&["family"]));
+        assert_eq!(share.members(), members(&["eve", "bob"]));
+        let repeated = vec!["bob"; 40];
+        let once = Share::new(emails(&repeated), Vec::new(), Vec::new()).unwrap();
+        assert_eq!(once.emails(), emails(&["bob"]));
+    }
+
+    #[test]
+    fn an_audience_shared_with_nobody_is_refused() {
+        assert_eq!(
+            invalid(Share::new(Vec::new(), Vec::new(), Vec::new())),
+            "sharing a hostname needs an email address, a group or a member"
+        );
+        for share in [
+            Share::new(emails(&["bob"]), Vec::new(), Vec::new()),
+            Share::new(Vec::new(), groups(&["family"]), Vec::new()),
+            Share::new(Vec::new(), Vec::new(), members(&["eve"])),
+        ] {
+            share.unwrap();
+        }
+    }
+
+    #[test]
+    fn an_audience_is_stored_as_json_and_read_back_under_its_rules() {
+        let people = Audience::People(
+            Share::new(emails(&["bob"]), groups(&["family"]), members(&["eve"])).unwrap(),
+        );
+        for (audience, stored) in [
+            (Audience::OnlyMe, r#""only-me""#),
+            (Audience::Anyone, r#""anyone""#),
+            (
+                people,
+                r#"{"people":{"emails":["bob@example.com"],"groups":["family"],"members":["eve"]}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&audience).unwrap(), stored);
+            assert_eq!(serde_json::from_str::<Audience>(stored).unwrap(), audience);
+        }
+        for unreadable in [
+            r#""people""#,
+            r#"{"people":{"emails":[],"groups":[],"members":[]}}"#,
+            r#"{"people":{"emails":["bob"],"groups":[],"members":[]}}"#,
+            r#"{"people":{"emails":[],"groups":[""],"members":[]}}"#,
+            r#"{"people":{"emails":[],"groups":[],"members":["Eve"]}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Audience>(unreadable).is_err(),
+                "{unreadable}"
+            );
+        }
+    }
 
     fn invalid<T: Debug>(result: Result<T>) -> String {
         match result {
@@ -165,6 +371,7 @@ mod tests {
             audience: Audience::OnlyMe,
             hostname: Hostname::parse(name).unwrap(),
             pending: true,
+            audience_pending: false,
             removing: false,
         }
     }

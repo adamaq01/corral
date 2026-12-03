@@ -644,6 +644,48 @@
             },
             "apiToken": {
               "$ref": "#/$defs/secretValue"
+            },
+            "access": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "allowedIdentityProviders": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "instantAuth": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "if": {
+                "properties": {
+                  "instantAuth": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "instantAuth"
+                ]
+              },
+              "then": {
+                "required": [
+                  "allowedIdentityProviders"
+                ],
+                "properties": {
+                  "allowedIdentityProviders": {
+                    "description": "Instant Auth takes visitors to a single login method.",
+                    "minItems": 1,
+                    "maxItems": 1
+                  }
+                }
+              }
             }
           },
           "if": {

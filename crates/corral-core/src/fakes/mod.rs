@@ -19,7 +19,7 @@ pub use repos::{MemoryKeyRepo, MemorySandboxRepo, MemoryUserRepo};
 pub use secrets::MemorySecretStore;
 pub use settings::MemorySettingsRepo;
 pub use setup::{MemorySetupRepo, shared_file, shared_variable};
-pub use tunnels::{MemoryTunnels, TunnelCall};
+pub use tunnels::{AccessApplication, MemoryTunnels, TunnelCall};
 pub use world::*;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

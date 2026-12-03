@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use ureq::Agent;
+use ureq::typestate::WithBody;
+use ureq::{Agent, RequestBuilder};
 
 use crate::sandbox_file::SandboxFile;
 
@@ -11,6 +12,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub trait Corral {
     fn get(&self, path: &str) -> Result<Reply, String>;
     fn post(&self, path: &str, body: &Value) -> Result<Reply, String>;
+    fn put(&self, path: &str, body: &Value) -> Result<Reply, String>;
     fn delete(&self, path: &str) -> Result<Reply, String>;
 }
 
@@ -65,6 +67,13 @@ impl Client {
         let body = serde_json::from_str(&text).unwrap_or(Value::Null);
         Ok(Reply { status, body })
     }
+
+    fn send_json(&self, request: RequestBuilder<WithBody>, body: &Value) -> Result<Reply, String> {
+        let request = request
+            .header("Authorization", format!("Bearer {}", self.token))
+            .content_type("application/json");
+        self.reply(request.send(body.to_string()))
+    }
 }
 
 impl Corral for Client {
@@ -77,12 +86,11 @@ impl Corral for Client {
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<Reply, String> {
-        let request = self
-            .agent
-            .post(format!("{}{path}", self.api))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .content_type("application/json");
-        self.reply(request.send(body.to_string()))
+        self.send_json(self.agent.post(format!("{}{path}", self.api)), body)
+    }
+
+    fn put(&self, path: &str, body: &Value) -> Result<Reply, String> {
+        self.send_json(self.agent.put(format!("{}{path}", self.api)), body)
     }
 
     fn delete(&self, path: &str) -> Result<Reply, String> {
@@ -171,6 +179,34 @@ mod tests {
             "{received}"
         );
         assert!(received.ends_with("\r\n{}"), "{received}");
+    }
+
+    #[test]
+    fn a_put_carries_the_token_and_json() {
+        let (api, served) = serve_once("200 OK", "{}");
+        let audience = json!({ "audience": "anyone" });
+        let reply = client(api)
+            .put("/api/sandbox/expose/8080-tcp/audience", &audience)
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        let received = served.join().unwrap();
+        let lower = received.to_ascii_lowercase();
+        assert!(
+            received.starts_with("PUT /api/sandbox/expose/8080-tcp/audience HTTP/1.1\r\n"),
+            "{received}"
+        );
+        assert!(
+            lower.contains("authorization: bearer corral_sbx_secret\r\n"),
+            "{received}"
+        );
+        assert!(
+            lower.contains("content-type: application/json\r\n"),
+            "{received}"
+        );
+        assert!(
+            received.ends_with("\r\n{\"audience\":\"anyone\"}"),
+            "{received}"
+        );
     }
 
     #[test]

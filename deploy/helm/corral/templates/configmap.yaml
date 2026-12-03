@@ -111,12 +111,19 @@
 {{- with $reach }}{{ $_ := set $config "reach" . }}{{ end }}
 {{- with $public }}{{ $_ := set $config "public" . }}{{ end }}
 {{- with .Values.tunnel.cloudflare }}{{ if .enabled }}
-{{- $_ := set $config "tunnel" (dict
+{{- $tunnel := dict
   "kind" "cloudflare"
   "api_token_env" "CORRAL_CLOUDFLARE_API_TOKEN"
   "account_id" .accountId
   "zone_id" .zoneId
-  "domain" .domain) }}
+  "domain" .domain }}
+{{- $access := dict }}
+{{- with .access }}
+{{- with .allowedIdentityProviders }}{{ $_ := set $access "allowed_identity_providers" . }}{{ end }}
+{{- if kindIs "bool" .instantAuth }}{{ $_ := set $access "instant_auth" .instantAuth }}{{ end }}
+{{- end }}
+{{- with $access }}{{ $_ := set $tunnel "access" . }}{{ end }}
+{{- $_ := set $config "tunnel" $tunnel }}
 {{- end }}{{ end }}
 {{- with $catalog }}{{ $_ := set $config "catalog" . }}{{ end }}
 {{- with $registries }}{{ $_ := set $config "registries" . }}{{ end }}

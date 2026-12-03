@@ -39,10 +39,13 @@ public_host = "corral.example.lan"
 
 # Public reach goes through one Cloudflare Tunnel per sandbox that exposes a port, with its
 # public hostnames under domain, the zone's domain. Set the API token in .env as the variable
-# api_token_env names.
+# api_token_env names. access.allowed_identity_providers lists the login methods Corral's Access
+# applications offer, by the id in the URL of each one's page in the Zero Trust dashboard: all of
+# them when empty, and Instant Auth for a single one unless access.instant_auth = false.
 # [tunnel]
 # kind = "cloudflare"
 # api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
 # account_id = "0123456789abcdef0123456789abcdef"
 # zone_id = "fedcba9876543210fedcba9876543210"
 # domain = "example.com"
+# access.allowed_identity_providers = ["5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13"]

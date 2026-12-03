@@ -21,7 +21,7 @@ macro_rules! select {
              s.reach_ports, s.reach_changed_at, s.reach_applied, s.connector_applied, \
              s.tunnel_id, s.tunnel_token_secret, s.tunnel_phase, s.private_address, \
              s.ingress_version, s.ingress_pending, e.port, e.protocol, e.kind, e.origin, \
-             e.insecure, e.audience, e.hostname, e.pending, e.removing \
+             e.insecure, e.audience, e.hostname, e.pending, e.audience_pending, e.removing \
              from sandboxes s left join exposures e on e.sandbox_id = s.id ",
             $filter,
             " order by s.created_at, s.id, e.port, e.protocol"
@@ -36,8 +36,8 @@ const SET_EXPOSURE_COLUMNS: &str = "update sandboxes set tunnel_id = $2, tunnel_
 
 /// One exposure of the sandbox `$1`.
 const INSERT_EXPOSURE: &str = "insert into exposures (sandbox_id, port, protocol, kind, origin, \
-     insecure, audience, hostname, pending, removing) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+     insecure, audience, hostname, pending, audience_pending, removing) \
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
 
 #[derive(sqlx::FromRow)]
 struct SandboxRow {
@@ -77,6 +77,7 @@ struct ExposureRow {
     audience: Option<String>,
     hostname: Option<String>,
     pending: Option<bool>,
+    audience_pending: Option<bool>,
     removing: Option<bool>,
 }
 
@@ -168,8 +169,6 @@ const HOSTNAME: &str = "hostname";
 const PRIVATE: &str = "private";
 const HTTP: &str = "http";
 const HTTPS: &str = "https";
-const ONLY_ME: &str = "only-me";
-const ANYONE: &str = "anyone";
 
 fn unreadable(column: &str, value: &str) -> Error {
     Error::internal(format!("stored {column}"), format!("unreadable {value:?}"))
@@ -177,13 +176,22 @@ fn unreadable(column: &str, value: &str) -> Error {
 
 impl ExposureRow {
     fn into_exposure(self) -> Result<Option<Exposure>> {
-        let (Some(number), Some(protocol), Some(kind), Some(pending), Some(removing)) = (
+        let (
+            Some(number),
+            Some(protocol),
+            Some(kind),
+            Some(pending),
+            Some(audience_pending),
+            Some(removing),
+        ) = (
             self.port,
             self.protocol,
             self.kind,
             self.pending,
+            self.audience_pending,
             self.removing,
-        ) else {
+        )
+        else {
             return Ok(None);
         };
         let port = parsed("exposed port", u16::try_from(number))?;
@@ -200,11 +208,10 @@ impl ExposureRow {
                     (Some(HTTPS), Some(insecure)) => Origin::Https { insecure },
                     (origin, _) => return Err(unreadable("origin", origin.unwrap_or("none"))),
                 };
-                let audience = match self.audience.as_deref() {
-                    Some(ONLY_ME) => Audience::OnlyMe,
-                    Some(ANYONE) => Audience::Anyone,
-                    other => return Err(unreadable("audience", other.unwrap_or("none"))),
-                };
+                let audience = self
+                    .audience
+                    .ok_or_else(|| unreadable("audience", "none"))?;
+                let audience: Audience = parsed("audience", serde_json::from_str(&audience))?;
                 let hostname = self
                     .hostname
                     .ok_or_else(|| unreadable("hostname", "none"))?;
@@ -214,6 +221,7 @@ impl ExposureRow {
                     audience,
                     hostname: parsed("hostname", Hostname::parse(&hostname))?,
                     pending,
+                    audience_pending,
                     removing,
                 }))
             }
@@ -223,23 +231,25 @@ impl ExposureRow {
 }
 
 /// An exposure as its row holds it.
+#[allow(clippy::struct_excessive_bools)]
 struct ExposureColumns<'a> {
     port: i32,
     protocol: String,
     kind: &'static str,
     origin: Option<&'static str>,
     insecure: bool,
-    audience: Option<&'static str>,
+    audience: Option<String>,
     hostname: Option<&'a str>,
     pending: bool,
+    audience_pending: bool,
     removing: bool,
 }
 
 impl<'a> ExposureColumns<'a> {
-    fn of(exposure: &'a Exposure) -> Self {
+    fn of(exposure: &'a Exposure) -> Result<Self> {
         let port = exposure.port();
         let (number, protocol) = (i32::from(port.number()), port.protocol().to_string());
-        match exposure {
+        Ok(match exposure {
             Exposure::Private {
                 pending, removing, ..
             } => Self {
@@ -251,6 +261,7 @@ impl<'a> ExposureColumns<'a> {
                 audience: None,
                 hostname: None,
                 pending: *pending,
+                audience_pending: false,
                 removing: *removing,
             },
             Exposure::Hostname {
@@ -258,6 +269,7 @@ impl<'a> ExposureColumns<'a> {
                 audience,
                 hostname,
                 pending,
+                audience_pending,
                 removing,
                 ..
             } => {
@@ -271,16 +283,17 @@ impl<'a> ExposureColumns<'a> {
                     kind: HOSTNAME,
                     origin: Some(origin),
                     insecure,
-                    audience: Some(match audience {
-                        Audience::OnlyMe => ONLY_ME,
-                        Audience::Anyone => ANYONE,
-                    }),
+                    audience: Some(
+                        serde_json::to_string(audience)
+                            .map_err(|err| Error::internal("storing an audience", err))?,
+                    ),
                     hostname: Some(hostname.as_str()),
                     pending: *pending,
+                    audience_pending: *audience_pending,
                     removing: *removing,
                 }
             }
-        }
+        })
     }
 }
 
@@ -309,7 +322,11 @@ impl<'a> StoredExposures<'a> {
             ingress_version: i64::try_from(exposures.ingress_version)
                 .map_err(|err| Error::internal("storing the ingress version", err))?,
             ingress_pending: exposures.ingress_pending,
-            rows: exposures.ports.iter().map(ExposureColumns::of).collect(),
+            rows: exposures
+                .ports
+                .iter()
+                .map(ExposureColumns::of)
+                .collect::<Result<_>>()?,
         })
     }
 }
@@ -430,9 +447,10 @@ impl Store {
                     .bind(row.kind)
                     .bind(row.origin)
                     .bind(row.insecure)
-                    .bind(row.audience)
+                    .bind(&row.audience)
                     .bind(row.hostname)
                     .bind(row.pending)
+                    .bind(row.audience_pending)
                     .bind(row.removing)
                     .execute(&mut *tx)
                     .await?;

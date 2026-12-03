@@ -57,6 +57,8 @@ tunnel:
     apiToken:
       existingSecret: corral-cloudflare
       key: api-token
+    access:
+      allowedIdentityProviders: [5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13]
 catalog:
   images:
     - key: ubuntu

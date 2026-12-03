@@ -164,7 +164,7 @@ fn tunnels(choice: Option<TunnelChoice>) -> Result<Option<Arc<dyn Tunnels>>> {
     Ok(match choice {
         None => None,
         Some(TunnelChoice::Cloudflare { config, api_token }) => {
-            Some(Arc::new(CloudflareTunnels::new(config, api_token)?))
+            Some(Arc::new(CloudflareTunnels::new(*config, api_token)?))
         }
         Some(TunnelChoice::Memory { domain }) => Some(Arc::new(MemoryTunnels::new(&domain))),
     })

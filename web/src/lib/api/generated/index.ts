@@ -22,9 +22,15 @@ export type AllowedPorts = "any" | Array<string>;
 export type AttachedEntry = { entry: SetupEntry, override: StoredValue | null, };
 
 /**
- * Who may open a public hostname: its owner, by the email address of their account, or anyone.
+ * Who may open a public hostname: its owner, by the email address of their account; its owner
+ * and the people it is shared with; or anyone.
  */
-export type Audience = "only-me" | "anyone";
+export type Audience = "only-me" | "people" | "anyone";
+
+/**
+ * Who may open a public hostname from now on.
+ */
+export type AudienceChange = { audience: Audience, share?: Share, };
 
 export type Catalog = { images: Array<Choice>, sizes: Array<Choice>,
 /**
@@ -139,13 +145,21 @@ export type ExposeChange = { port: Port, kind: ExposureKind, origin?: Origin,
 /**
  * For an HTTPS origin whose certificate is self-signed.
  */
-insecure?: boolean, audience?: Audience, };
+insecure?: boolean, audience?: Audience, share?: Share, };
 
 export type ExposedPort = { port: Port, kind: ExposureKind, hostname: string | null, origin: Origin | null,
 /**
  * An HTTPS origin whose certificate goes unchecked.
  */
 insecure: boolean, audience: Audience | null,
+/**
+ * Who a "people" hostname is shared with besides its owner.
+ */
+share: Share | null,
+/**
+ * Its audience changed and is not on the tunnel yet, which still lets in the one before.
+ */
+audiencePending: boolean,
 /**
  * Not set up on the tunnel yet, or not yet taken off it.
  */
@@ -572,6 +586,12 @@ applyToNew: boolean, value: StoredValue, createdAt: string,
  * For a template: the variables its own value refers to.
  */
 references: Array<VariableName>, };
+
+/**
+ * Who a "people" hostname is shared with besides its owner: email addresses, groups of the
+ * identity provider, and members by handle.
+ */
+export type Share = { emails: Array<string>, groups: Array<string>, members: Array<string>, };
 
 /**
  * How a shared entry reaches members' sandboxes.

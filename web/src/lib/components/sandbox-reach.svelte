@@ -23,7 +23,7 @@
 		sandbox: Sandbox;
 		offer: ReachOffer;
 		publicOffer: PublicOffer;
-		/** The member's email address, which "Only me" needs. */
+		/** The member's email address, which "Only me" and People need. */
 		email: string | null;
 		onchanged: () => Promise<void>;
 	} = $props();

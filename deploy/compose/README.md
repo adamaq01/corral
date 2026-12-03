@@ -193,15 +193,21 @@ it. [docs/images.md](../../docs/images.md) has what each start does.
 
 The `corral` command acts on the sandbox it runs in:
 
-- `corral status` shows the sandbox, its state, its reach and the ports it exposes.
+- `corral status` shows the sandbox, its state, its reach and the ports it exposes, each public
+  hostname with who may open it: `Only me`, `Anyone`, or `People (3)` when it is shared with
+  three email addresses, groups or members.
 - `corral reach` shows the sandbox's address on the home network and its ports, then each port it
   exposes, or `No reach` when it has neither. An interactive login prints the same lines when
   there are any.
 - `corral expose <port>` exposes a port at a public hostname that only you may open, and prints
-  the hostname. `--anyone` lets anyone open it, `--https` says the port serves HTTPS, with
-  `--insecure` when its certificate is self-signed, and `--private` exposes the port at the
-  sandbox's private address instead. A port is TCP unless it says `/udp`, such as `53/udp`.
-  `corral unexpose <port>` unexposes it. [Public reach](#public-reach) has what each needs.
+  the hostname. `--anyone` lets anyone open it, and `--share <who>[,<who>...]` lets you and the
+  people it names open it, each an email address, `group:<name>` for a group or `@<handle>` for
+  a member. On a port already at a public hostname, `--only-me`, `--anyone` and `--share`, given
+  without `--https`, change who may open it, and it keeps its hostname. `--https` says the port
+  serves HTTPS, with `--insecure` when its certificate is self-signed, and `--private` exposes
+  the port at the sandbox's private address instead. A port is TCP unless it says `/udp`, such
+  as `53/udp`. `corral unexpose <port>` unexposes it. [Public reach](#public-reach) has what each
+  needs.
 - `corral restart` restarts it, and `corral sleep` puts it to sleep. Corral accepts the request
   and does it next, so the session that asked ends as the sandbox restarts or goes to sleep.
 - `corral delete --confirm <sandbox>` puts the sandbox to sleep at once and deletes it, with its
@@ -246,10 +252,10 @@ the CA into the `corral` container and point `SSL_CERT_FILE` at it.
 Public reach exposes a sandbox's ports outside the home network through a Cloudflare Tunnel of
 the sandbox's own. The sandbox's member exposes each port from its **Reach** card or with
 `corral expose` inside it. An HTTP or HTTPS port goes at a public hostname, such as
-`https://bob.example.com`, which Cloudflare Access lets only the member open unless the member
-chooses **Anyone**. Any TCP or UDP port goes at the sandbox's private address, such as
-`172.18.0.3:5432`, which devices enrolled in your Zero Trust organization reach through WARP,
-the Cloudflare One client.
+`https://bob.example.com`, which Cloudflare Access lets only the member open, unless the member
+shares it with other people or opens it to anyone. Any TCP or UDP port goes at the sandbox's
+private address, such as `172.18.0.3:5432`, which devices enrolled in your Zero Trust
+organization reach through WARP, the Cloudflare One client.
 
 Once public reach is on, a container `corral-<sandbox id>-connector` runs beside each sandbox,
 in its network, and runs `cloudflared` for the sandbox's tunnel. A sandbox started before public
@@ -280,21 +286,49 @@ api_token_env = "CORRAL_CLOUDFLARE_API_TOKEN"
 account_id = "0123456789abcdef0123456789abcdef"
 zone_id = "fedcba9876543210fedcba9876543210"
 domain = "example.com"
+access.allowed_identity_providers = ["5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13"]
 
 [public]
 enabled = true
 ```
 
+`access.allowed_identity_providers` lists the login methods that Corral's Access applications
+offer, by id. A login method's id is in the URL of its page in the Zero Trust dashboard. List
+only OpenID Connect login methods, since a hostname shared with a group gets a rule on the
+`groups` claim of each one listed. With none listed, the applications offer every login method
+of your Zero Trust organization, One-time PIN included, and no hostname can be shared with a
+group. With exactly one, Instant Auth takes visitors straight to it, unless
+`access.instant_auth = false`. `access.instant_auth = true` needs exactly one.
+
 `[public]` also takes `max_per_member` (4 by default) and `templates`. Each field it sets is
 locked in Settings, and one it leaves out is set there, under **Reach** > **Public**. Corral
 refuses `[public]` with `enabled = true` when there is no `[tunnel]`.
 
+Each public hostname has an audience, which its member chooses when exposing the port:
+
+- **Only me**, the default, lets in the member alone, by the email address on their account.
+- **People** lets in the member and the people they share the hostname with: up to 32 email
+  addresses, 32 groups and 32 other Corral members. A group lets in whoever signs in through a
+  login method of `access.allowed_identity_providers` with the group's name in their `groups`
+  claim. VoidAuth sends that claim when the Zero Trust login method asks for the `groups` scope.
+  A member, named by handle, gets in by the email address on their account, and Corral refuses
+  a member whose account has none.
+- **Anyone** lets anyone on the internet open it, without signing in.
+
 For each sandbox that exposes a port, Corral makes a tunnel named `corral-<sandbox id>`. Each
-public hostname gets a proxied DNS record to it, and an **Only me** hostname also gets an Access
-application that allows the email address on the member's account. A sandbox with a private
-port gets a route of its private address to its tunnel. Unexposing a port deletes what Corral
-made for it, unexposing the last one deletes the tunnel too, and deleting the sandbox deletes
-all of it. Sleep and wake make no call to Cloudflare.
+public hostname gets a proxied DNS record to it, and an **Only me** or **People** hostname also
+gets an Access application, with the login methods of `access` and a policy that lets its
+audience in. A sandbox with a private port gets a route of its private address to its tunnel.
+Unexposing a port deletes what Corral made for it, unexposing the last one deletes the tunnel
+too, and deleting the sandbox deletes all of it. Sleep and wake make no call to Cloudflare.
+
+The member changes the audience of an exposed hostname in place, from its menu on the **Reach**
+card or with the `corral expose` flags of [From inside a sandbox](#from-inside-a-sandbox). The
+hostname keeps its name, its DNS record and its tunnel, and answers throughout, under the rule
+it had until Corral makes or rewrites its Access application, or deletes the application for
+**Anyone**. At every start, Corral publishes each public hostname again under its audience, so
+each Access application has the login methods that `access` lists now, and each shared member's
+email address as their account gives it now.
 
 Public hostnames come from Jinja templates that use `user`, `sandbox`, `port`, `domain`,
 `random(n)` and `hash(n, ...)`, tried first to last. The defaults are

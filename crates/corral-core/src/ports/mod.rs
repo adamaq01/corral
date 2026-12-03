@@ -23,4 +23,4 @@ pub use sandbox_streams::{SandboxIo, SandboxStream, SandboxStreams};
 pub use secrets::SecretStore;
 pub use settings::{RunningLimit, SettingsRepo};
 pub use setup::SetupRepo;
-pub use tunnels::{Ingress, TunnelToken, Tunnels};
+pub use tunnels::{Allowed, Ingress, TunnelToken, Tunnels};

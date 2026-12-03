@@ -7,7 +7,7 @@ use corral_core::domain::{ReachRequest, SandboxName};
 use corral_core::ports::Readiness;
 
 use crate::auth::CurrentUser;
-use crate::dto::{ExposeChange, PathPort, SandboxDto, Wake};
+use crate::dto::{AudienceChange, ExposeChange, PathPort, SandboxDto, Wake};
 use crate::error::ApiError;
 use crate::extract::{JsonBody, PathParam};
 use crate::state::AppState;
@@ -28,6 +28,10 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/api/sandboxes/{name}/exposures", put(expose))
         .route("/api/sandboxes/{name}/exposures/{port}", delete(unexpose))
+        .route(
+            "/api/sandboxes/{name}/exposures/{port}/audience",
+            put(set_audience),
+        )
 }
 
 async fn list(
@@ -156,5 +160,19 @@ async fn unexpose(
     PathParam((name, PathPort(port))): PathParam<(SandboxName, PathPort)>,
 ) -> Result<Json<SandboxDto>, ApiError> {
     let view = state.sandboxes.unexpose(&user, &name, port).await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
+}
+
+async fn set_audience(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    PathParam((name, PathPort(port))): PathParam<(SandboxName, PathPort)>,
+    JsonBody(change): JsonBody<AudienceChange>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let audience = change.parse()?;
+    let view = state
+        .sandboxes
+        .set_audience(&user, &name, port, audience)
+        .await?;
     Ok(Json(SandboxDto::new(view, &state.ssh)))
 }

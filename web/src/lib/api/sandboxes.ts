@@ -1,5 +1,6 @@
 import { api } from './client.js';
 import type {
+	AudienceChange,
 	Catalog,
 	CreateSandbox,
 	ExposeChange,
@@ -10,6 +11,9 @@ import type {
 } from './generated/index.js';
 
 const path = (name: string) => `/api/sandboxes/${encodeURIComponent(name)}`;
+
+const exposure = (name: string, port: Port) =>
+	`${path(name)}/exposures/${port.number}-${port.protocol}`;
 
 export const sandboxes = {
 	list: () => api.get<Sandbox[]>('/api/sandboxes'),
@@ -28,8 +32,9 @@ export const sandboxes = {
 	clearReach: (name: string) => api.delete<Sandbox>(`${path(name)}/reach`),
 	expose: (name: string, change: ExposeChange) =>
 		api.put<Sandbox>(`${path(name)}/exposures`, change),
-	unexpose: (name: string, port: Port) =>
-		api.delete<Sandbox>(`${path(name)}/exposures/${port.number}-${port.protocol}`),
+	unexpose: (name: string, port: Port) => api.delete<Sandbox>(exposure(name, port)),
+	setAudience: (name: string, port: Port, change: AudienceChange) =>
+		api.put<Sandbox>(`${exposure(name, port)}/audience`, change),
 	remove: (name: string) => api.delete(path(name)),
 	catalog: () => api.get<Catalog>('/api/catalog')
 };

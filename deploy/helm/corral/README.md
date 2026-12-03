@@ -372,7 +372,8 @@ the sandbox's own. The sandbox's member exposes each port from its **Reach** car
 `corral expose` inside it, in one of two ways:
 
 - An HTTP or HTTPS port at a public hostname, such as `https://bob.example.com`. Cloudflare
-  Access lets only the member open it, unless the member chooses **Anyone**.
+  Access lets only the member open it, unless the member shares it with other people or opens
+  it to anyone.
 - Any TCP or UDP port at the sandbox's private address on the tunnel's private network, such as
   `10.96.140.17:5432`. Devices enrolled in your Cloudflare Zero Trust organization reach it
   through WARP, the Cloudflare One client.
@@ -410,6 +411,8 @@ tunnel:
     apiToken:
       existingSecret: corral-cloudflare
       key: api-token
+    access:
+      allowedIdentityProviders: [5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13]
 public:
   enabled: true
 ```
@@ -419,6 +422,48 @@ public:
 each may expose at once (4 by default), and how public hostnames are named. Each one the values
 set is locked in Settings, and one left empty is set there, under **Reach** > **Public**.
 
+`access.allowedIdentityProviders` lists the login methods that Corral's Access applications
+offer, by id. A login method's id is in the URL of its page in the Zero Trust dashboard. List
+only OpenID Connect login methods, since a hostname shared with a group gets a rule on the
+`groups` claim of each one listed. With none listed, the applications offer every login method
+of your Zero Trust organization, One-time PIN included, and no hostname can be shared with a
+group. With exactly one, Instant Auth takes visitors straight to it, unless `access.instantAuth`
+is `false`. `access.instantAuth: true` needs exactly one.
+
+### Who may open a public hostname
+
+Each public hostname has an audience, which its member chooses when exposing the port:
+
+- **Only me**, the default, lets in the member alone, by the email address on their account.
+- **People** lets in the member and the people they share the hostname with, up to 32 of each
+  kind:
+  - Email addresses.
+  - Groups, by name. Access lets in whoever signs in through a login method of
+    `access.allowedIdentityProviders` with the name in their `groups` claim.
+  - Other Corral members, by handle. Corral lets each one in by the email address on their
+    account, and refuses a member whose account has none.
+- **Anyone** lets anyone on the internet open it, without signing in.
+
+**Only me** and **People** need an email address on the member's account. On the **Reach**
+card, each public hostname's audience is a menu, and its **People…** item opens a dialog with
+the three lists. Inside the sandbox, `corral expose <port>` takes `--only-me`, `--anyone` or
+`--share <who>[,<who>...]`, where each `<who>` is an email address, `group:<name>` or
+`@<handle>`, such as `corral expose 8080 --share bob@example.com,group:family,@eve`.
+
+The member changes the audience of an exposed hostname in place, from the menu or with
+`corral expose <port>` and one of those flags alone, without `--https` or `--insecure`. The
+hostname keeps its name, its DNS record and its tunnel, and answers throughout, under the rule
+it had until Corral writes the new one. For **Only me** and **People**, Corral makes the
+hostname's Access application when there is none, gives it the login methods of `access`, and
+rewrites its policy. For **Anyone**, Corral deletes the application. When a call to Cloudflare
+fails, Corral says so, and the next change to the sandbox's exposed ports, or Corral's next
+start, finishes the change.
+
+At every start, Corral publishes each public hostname again under its audience. Each Access
+application then has the login methods that `access` lists now, and each **People** policy has
+the email addresses that the shared members' accounts give now. A shared member who is no
+longer a member, or whose account has no email address, is left out.
+
 ### What Corral makes and deletes at Cloudflare
 
 - For each sandbox that exposes a port, a remotely managed tunnel named `corral-<sandbox id>`.
@@ -427,9 +472,11 @@ set is locked in Settings, and one left empty is set there, under **Reach** > **
   hostname unless the member marked it self-signed, when it goes unchecked. Any other hostname
   gets a 404.
 - For each public hostname, a proxied CNAME record to `<tunnel id>.cfargotunnel.com`. An
-  **Only me** hostname also gets a self-hosted Access application named after it, with 24-hour
-  sessions and one policy, **Only me**, that allows the email address on the member's account.
-  An **Anyone** hostname has no Access application, so anyone on the internet can open it.
+  **Only me** or **People** hostname also gets a self-hosted Access application named after it,
+  with 24-hour sessions, the login methods of `access`, and one policy named after its audience.
+  The policy has an `email` rule for each email address it lets in, and an `oidc` rule on the
+  `groups` claim for each group and each login method of `access`. An **Anyone** hostname has no
+  Access application, so anyone on the internet can open it.
 - For a sandbox with a private port, a route of its private address, as a `/32`, to its tunnel,
   with the comment `corral`.
 
@@ -506,11 +553,12 @@ public hostnames and the private network, and steps 2 to 5 serve the private net
 Without them, a private port is exposed on Corral's side and no device reaches it. In the Zero
 Trust dashboard:
 
-1. Add VoidAuth, or another identity provider, as a login method, with
+1. Add VoidAuth, or another identity provider, as an OpenID Connect login method, with
    `https://<team name>.cloudflareaccess.com/cdn-cgi/access/callback` as its redirect URI.
    Access signs members in with it, and WARP enrolls devices with it. The email address it
-   gives must be the one on the member's Corral account, since an **Only me** policy allows
-   that address alone.
+   gives must be the one on the member's Corral account, since **Only me** and **People**
+   policies let a member in by that address. For VoidAuth to send the `groups` claim that a
+   shared group needs, add `groups` to the login method's scopes.
 2. In Gateway's traffic settings, turn on **Allow Secure Web Gateway to proxy traffic** for
    **TCP** and **UDP**.
 3. In each device profile's **Split Tunnels**, send the cluster's Service range through WARP:
@@ -533,8 +581,8 @@ Trust dashboard:
 ### What a member does
 
 A public hostname needs only a browser. `corral expose 8080` prints `https://bob.example.com`,
-and Access asks the member to sign in before an **Only me** hostname opens. To reach a private
-address, a member takes these steps:
+and Access asks the visitor to sign in before an **Only me** or **People** hostname opens. To
+reach a private address, a member takes these steps:
 
 1. Install [WARP](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/)
    on the device.

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::Result;
-use crate::domain::{Audience, Hostname, TunnelRef};
+use crate::domain::{Email, GroupName, Hostname, TunnelRef};
 
 /// What a connector presents to run a tunnel, which only the connector ever gets.
 #[derive(Debug)]
@@ -32,6 +32,20 @@ pub struct Ingress {
     pub insecure: bool,
 }
 
+/// Who a public hostname lets in, as its audience resolves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// The sandbox's owner alone, by the email address of their account.
+    Owner(Email),
+    /// These email addresses, and the members of these groups of the identity provider.
+    Some {
+        emails: Vec<Email>,
+        groups: Vec<GroupName>,
+    },
+    /// Anyone, without signing in.
+    Everyone,
+}
+
 /// A tunnelling service that carries sandboxes' ports out of the home network. Every call is
 /// idempotent, so making the calls of a failed exposure again finishes it, and the calls that
 /// take something off a tunnel succeed once the tunnel itself is gone.
@@ -39,20 +53,25 @@ pub struct Ingress {
 pub trait Tunnels: Send + Sync {
     /// The domain every public hostname is under, such as `corral.example`.
     fn domain(&self) -> &str;
+    /// Whether `publish` can let in the members of an identity provider's group, which needs the
+    /// login methods whose groups claim it reads.
+    fn takes_groups(&self) -> bool;
     /// Creates the tunnel `name`, or returns the one that already has that name, with its token.
     async fn create(&self, name: &str) -> Result<(TunnelRef, TunnelToken)>;
     /// Sets the tunnel's ingress to `rules`, in place of the rules it had, and succeeds when the
     /// tunnel is gone.
     async fn set_ingress(&self, tunnel: &TunnelRef, rules: &[Ingress]) -> Result<()>;
-    /// Points `hostname` at the tunnel for `audience`, `email` being who "Only me" lets in. It
-    /// reuses what the tunnel already has for the hostname, and refuses with `Conflict` a
-    /// hostname that already points elsewhere.
+    /// Brings `hostname` to the state `allowed` asks for, whatever state it is in: its record
+    /// exists and points at the tunnel; its Access application exists, with the login methods
+    /// the tunnel's config names, exactly when `allowed` is not `Everyone`; and that
+    /// application's policy lets in exactly `allowed`. It keeps the record and the application
+    /// the hostname already has, so a hostname answers throughout a change, and refuses with
+    /// `Conflict` a hostname that already points elsewhere.
     async fn publish(
         &self,
         tunnel: &TunnelRef,
         hostname: &Hostname,
-        audience: &Audience,
-        email: Option<&str>,
+        allowed: &Allowed,
     ) -> Result<()>;
     /// Removes what `publish` made for `hostname` on the tunnel, leaves a hostname that points
     /// elsewhere alone, and succeeds when there is nothing to remove.

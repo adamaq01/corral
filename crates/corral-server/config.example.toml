@@ -91,6 +91,10 @@ max_running = 6
 # The tunnel public reach goes through: one Cloudflare Tunnel per sandbox that exposes a port,
 # with its public hostnames under domain, the zone's domain. [public] enabled = true needs it.
 # Corral reads the API token from the variable api_token_env names when it starts.
+# access.allowed_identity_providers lists the login methods Corral's Access applications offer,
+# by the id in the URL of each one's page in the Zero Trust dashboard: all of them when empty.
+# access.instant_auth takes visitors straight to a single one, and is on when exactly one is
+# listed unless set to false.
 # kind = "memory", with only domain, makes tunnels that reach nothing, for tests.
 # [tunnel]
 # kind = "cloudflare"
@@ -98,6 +102,8 @@ max_running = 6
 # account_id = "0123456789abcdef0123456789abcdef"
 # zone_id = "fedcba9876543210fedcba9876543210"
 # domain = "adamaq01.fr"
+# access.allowed_identity_providers = ["5e1f0c2a-7d3b-4e9a-8c61-0b2d4f6a8e13"]
+# access.instant_auth = true
 
 # The catalog entries here are locked in the web UI's Settings, where the admin adds more.
 # Users may also name images of their own from these registries, up to this download size.

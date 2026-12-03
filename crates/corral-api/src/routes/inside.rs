@@ -6,13 +6,14 @@ use axum::extract::{FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use corral_core::app::CallingSandbox;
 
 use crate::dto::{
-    ConfirmDeletion, ConnectorDto, ExposeChange, PathPort, SandboxDto, ScheduledDeletion,
+    AudienceChange, ConfirmDeletion, ConnectorDto, ExposeChange, PathPort, SandboxDto,
+    ScheduledDeletion,
 };
 use crate::error::ApiError;
 use crate::extract::{JsonBody, PathParam};
@@ -31,6 +32,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/sandbox/expose/{port}",
             axum::routing::delete(unexpose),
         )
+        .route("/api/sandbox/expose/{port}/audience", put(set_audience))
 }
 
 /// The sandbox whose current token the request carries as `Authorization: Bearer <token>`.
@@ -137,6 +139,20 @@ async fn unexpose(
     let view = state
         .sandboxes
         .unexpose(calling.owner(), calling.name(), port)
+        .await?;
+    Ok(Json(SandboxDto::new(view, &state.ssh)))
+}
+
+async fn set_audience(
+    CurrentSandbox(calling): CurrentSandbox,
+    State(state): State<AppState>,
+    PathParam(PathPort(port)): PathParam<PathPort>,
+    JsonBody(change): JsonBody<AudienceChange>,
+) -> Result<Json<SandboxDto>, ApiError> {
+    let audience = change.parse()?;
+    let view = state
+        .sandboxes
+        .set_audience(calling.owner(), calling.name(), port, audience)
         .await?;
     Ok(Json(SandboxDto::new(view, &state.ssh)))
 }

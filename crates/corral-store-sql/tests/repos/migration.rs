@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use chrono::{DateTime, Utc};
 use corral_core::domain::{
-    Attachment, Entry, EntryId, Kept, Owner, SandboxId, SandboxName, StoredValue, Target, UserId,
-    VariableName,
+    Attachment, Audience, Entry, EntryId, Exposure, Hostname, Kept, Origin, Owner, Port, SandboxId,
+    SandboxName, StoredValue, Target, UserId, VariableName,
 };
 use corral_core::ports::{SandboxRepo, SetupRepo};
 use corral_sql::testing::Databases;
@@ -19,6 +19,9 @@ const BEFORE_ENTRIES: usize = 5;
 
 /// The migrations before the entries' tables took the setup's names.
 const BEFORE_SETUP: usize = 9;
+
+/// The migrations before an audience was stored as JSON.
+const BEFORE_AUDIENCES: usize = 12;
 
 fn before(mut migrator: Migrator, count: usize) -> Migrator {
     migrator.migrations = Cow::Owned(migrator.migrations[..count].to_vec());
@@ -239,4 +242,113 @@ async fn sqlite_keeps_entries_and_attachments_under_the_setups_names() {
 #[tokio::test]
 async fn postgres_keeps_entries_and_attachments_under_the_setups_names() {
     keeps_entries_and_attachments_under_the_setups_names(Databases::postgres().await).await;
+}
+
+/// A database with hostnames exposed to "Only me" and to "Anyone" before an audience was stored
+/// as JSON reads both back with their audiences, and the private port beside them without one.
+async fn keeps_the_audiences_of_exposed_hostnames(databases: Databases) {
+    let pool = databases.pool().await;
+    migrate_before(&pool, BEFORE_AUDIENCES).await;
+    let adam = Uuid::new_v4();
+    let sandbox = format!("sbx-{}", Uuid::new_v4().simple());
+    exec(
+        &pool,
+        "insert into users (id, subject, handle, role, status, created_at) \
+         values ($1, 'local:' || $2, $2, 'member', 'active', $3)",
+        (adam, "adam", Some(at(0))),
+    )
+    .await;
+    on_pool!(pool, |pool| async {
+        sqlx::query(
+            "insert into sandboxes (id, owner, name, image, size, created_at) \
+             values ($1, $2, 'main', 'base', 'small', $3)",
+        )
+        .bind(&sandbox)
+        .bind(adam)
+        .bind(at(1))
+        .execute(pool)
+        .await?;
+        for (port, kind, origin, audience, hostname) in [
+            (
+                8080,
+                "hostname",
+                Some("http"),
+                Some("only-me"),
+                Some("adam.corral.example"),
+            ),
+            (
+                8443,
+                "hostname",
+                Some("https"),
+                Some("anyone"),
+                Some("docs.corral.example"),
+            ),
+            (5432, "private", None, None, None),
+        ] {
+            sqlx::query(
+                "insert into exposures (sandbox_id, port, protocol, kind, origin, insecure, \
+                 audience, hostname, pending, removing) \
+                 values ($1, $2, 'tcp', $3, $4, false, $5, $6, false, false)",
+            )
+            .bind(&sandbox)
+            .bind(port)
+            .bind(kind)
+            .bind(origin)
+            .bind(audience)
+            .bind(hostname)
+            .execute(pool)
+            .await?;
+        }
+        Ok::<_, sqlx::Error>(())
+    }
+    .await)
+    .unwrap();
+
+    let store = Store::open(pool).await.unwrap();
+    let main = store
+        .by_name(UserId(adam), &SandboxName::parse("main").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let hostname = |port: &str, origin, audience, name: &str| Exposure::Hostname {
+        port: Port::parse(port).unwrap(),
+        origin,
+        audience,
+        hostname: Hostname::parse(name).unwrap(),
+        pending: false,
+        audience_pending: false,
+        removing: false,
+    };
+    assert_eq!(
+        main.exposures.ports,
+        [
+            Exposure::Private {
+                port: Port::parse("5432/tcp").unwrap(),
+                pending: false,
+                removing: false,
+            },
+            hostname(
+                "8080/tcp",
+                Origin::Http,
+                Audience::OnlyMe,
+                "adam.corral.example"
+            ),
+            hostname(
+                "8443/tcp",
+                Origin::Https { insecure: false },
+                Audience::Anyone,
+                "docs.corral.example"
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_keeps_the_audiences_of_exposed_hostnames() {
+    keeps_the_audiences_of_exposed_hostnames(Databases::sqlite()).await;
+}
+
+#[tokio::test]
+async fn postgres_keeps_the_audiences_of_exposed_hostnames() {
+    keeps_the_audiences_of_exposed_hostnames(Databases::postgres().await).await;
 }

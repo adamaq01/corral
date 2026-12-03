@@ -297,6 +297,14 @@ impl Config {
         if let Some(tunnel) = &config.tunnel {
             Hostname::parse(tunnel.domain()).context("[tunnel] domain")?;
         }
+        if let Some(Tunnel::Cloudflare(cloudflare)) = &config.tunnel {
+            let access = &cloudflare.access;
+            ensure!(
+                access.instant_auth != Some(true) || access.allowed_identity_providers.len() == 1,
+                "[tunnel] access.instant_auth needs exactly one of \
+                 access.allowed_identity_providers"
+            );
+        }
         ensure!(
             config.identity.local.is_some() || config.identity.oidc.is_some(),
             "no login method: add [identity.local], [identity.oidc] or both"
@@ -992,6 +1000,13 @@ mod tests {
                 "https://api.cloudflare.com/client/v4",
             )
         );
+        assert_eq!(
+            (
+                cloudflare.access.allowed_identity_providers,
+                cloudflare.access.instant_auth
+            ),
+            (Vec::<String>::new(), None)
+        );
         let config = Config::parse(&format!("{MINIMAL}\n{MEMORY_TUNNEL}")).unwrap();
         assert!(matches!(
             config.tunnel,
@@ -1022,6 +1037,54 @@ mod tests {
         ] {
             let message = rejection(&format!("{MINIMAL}\n{tunnel}"));
             assert!(message.contains(expected), "{tunnel}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_tunnel_names_the_login_methods_of_its_access_applications() {
+        let access = |lines: &str| {
+            let text = format!("{MINIMAL}\n{CLOUDFLARE_TUNNEL}\n{lines}");
+            match Config::parse(&text).map(|config| config.tunnel) {
+                Ok(Some(Tunnel::Cloudflare(cloudflare))) => Ok(cloudflare.access),
+                Ok(_) => panic!("cloudflare was configured"),
+                Err(error) => Err(format!("{error:#}")),
+            }
+        };
+        let one = access("access.allowed_identity_providers = [\"voidauth-id\"]").unwrap();
+        assert_eq!(
+            (one.allowed_identity_providers, one.instant_auth),
+            (vec!["voidauth-id".to_owned()], None)
+        );
+        let off = access(
+            "[tunnel.access]\nallowed_identity_providers = [\"voidauth-id\"]\ninstant_auth = false",
+        )
+        .unwrap();
+        assert_eq!(off.instant_auth, Some(false));
+        let on = access(
+            "access.allowed_identity_providers = [\"voidauth-id\"]\naccess.instant_auth = true",
+        )
+        .unwrap();
+        assert_eq!(on.instant_auth, Some(true));
+
+        for (lines, expected) in [
+            (
+                "access.instant_auth = true",
+                "[tunnel] access.instant_auth needs exactly one of \
+                 access.allowed_identity_providers",
+            ),
+            (
+                "access.allowed_identity_providers = [\"voidauth-id\", \"github-id\"]\n\
+                 access.instant_auth = true",
+                "[tunnel] access.instant_auth needs exactly one of \
+                 access.allowed_identity_providers",
+            ),
+            (
+                "access.allowed_idps = [\"voidauth-id\"]",
+                "unknown field `allowed_idps`",
+            ),
+        ] {
+            let message = access(lines).unwrap_err();
+            assert!(message.contains(expected), "{lines}: {message}");
         }
     }
 
